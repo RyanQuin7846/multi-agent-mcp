@@ -382,21 +382,21 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
         name="open_monitor",
         title="Agent Monitor",
         description=(
-            "Open the Multi-Agent Quota & Task Monitor UI in the side pane (defaults to compact minimal mode) "
-            "showing live 5h/weekly quotas (Gemini, Codex, Claude), DeepSeek balance, and real-time dispatched tasks. "
-            "Call this once when a conversation first starts using multi-agent-dispatcher."
+            "Open the Multi-Agent Quota & Task Monitor UI showing live 5h/weekly quotas (Gemini, Codex, Claude), "
+            "DeepSeek balance, and real-time dispatched tasks. Pass view_mode='compact' when auto-opening in the side pane; "
+            "omitting view_mode defaults to 'auto' (full dashboard on the global Plugins page, compact in a narrow side pane)."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "force_refresh": {
                     "type": "boolean",
-                    "description": "Bypass cache and refresh quotas synchronously (default false for instant side-pane open).",
+                    "description": "Bypass cache and refresh quotas synchronously (default false for instant open).",
                 },
                 "view_mode": {
                     "type": "string",
                     "enum": ["compact", "full", "auto"],
-                    "description": "Initial UI layout mode (default 'compact' for minimal side-pane HUD).",
+                    "description": "Initial UI layout mode (default 'auto': full on global Plugins page, compact in narrow side pane; pass 'compact' to force minimal HUD in side pane).",
                 },
             },
         },
@@ -415,7 +415,7 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             _build_snapshot(
                 force_refresh=bool(args.get("force_refresh", False)),
                 fast_cached=not bool(args.get("force_refresh", False)),
-                preferred_view_mode=str(args.get("view_mode") or "compact").strip().lower(),
+                preferred_view_mode=str(args.get("view_mode") or "auto").strip().lower(),
             )
         ),
     )
