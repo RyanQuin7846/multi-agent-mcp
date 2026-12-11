@@ -296,8 +296,22 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
     benchmark_manager = BenchmarkManager(state_dir=resolved_state, dispatch_manager=manager)
     server = StdioMCPServer(name="multi-agent-dispatcher", version=__version__)
 
-    def _build_snapshot(force_refresh: bool = False) -> dict[str, Any]:
-        quotas = quota_service.get_quotas(force_refresh=force_refresh)
+    def _build_snapshot(
+        force_refresh: bool = False,
+        fast_cached: bool = False,
+        preferred_view_mode: str | None = None,
+    ) -> dict[str, Any]:
+        if fast_cached and not force_refresh:
+            cached = quota_service.get_cached_quotas()
+            if cached is not None:
+                if float(cached.get("cache_age_seconds") or 0) >= quota_service.ttl_seconds:
+                    quota_service.trigger_background_refresh()
+                quotas = cached
+            else:
+                quota_service.trigger_background_refresh()
+                quotas = {"updated_at": None, "cached": True, "cache_age_seconds": 0.0}
+        else:
+            quotas = quota_service.get_quotas(force_refresh=force_refresh)
         recent = manager.store.list_tasks(limit=25)
         tasks_view = []
         for t in recent:
@@ -335,7 +349,7 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             BenchmarkManager.format_summary(b)
             for b in benchmark_manager.store.list_recent(limit=12)
         ]
-        return {
+        snap: dict[str, Any] = {
             "quotas": quotas,
             "tasks": tasks_view,
             "benchmarks": recent_benchmarks,
@@ -349,6 +363,9 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
                 "deepseek_effort": os.environ.get("DEEPSEEK_EFFORT") or "medium",
             },
         }
+        if preferred_view_mode in ("compact", "full", "auto"):
+            snap["preferred_view_mode"] = preferred_view_mode
+        return snap
 
     # --- MCP App UI Resource ---
     server.register_resource(
@@ -365,16 +382,22 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
         name="open_monitor",
         title="Agent Monitor",
         description=(
-            "Open the Multi-Agent Quota & Task Monitor UI showing live 5h/weekly quotas "
-            "(Codex, Claude), DeepSeek API balance, and real-time dispatched tasks."
+            "Open the Multi-Agent Quota & Task Monitor UI in the side pane (defaults to compact minimal mode) "
+            "showing live 5h/weekly quotas (Gemini, Codex, Claude), DeepSeek balance, and real-time dispatched tasks. "
+            "Call this once when a conversation first starts using multi-agent-dispatcher."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "force_refresh": {
                     "type": "boolean",
-                    "description": "Bypass cache and refresh quotas immediately (default false).",
-                }
+                    "description": "Bypass cache and refresh quotas synchronously (default false for instant side-pane open).",
+                },
+                "view_mode": {
+                    "type": "string",
+                    "enum": ["compact", "full", "auto"],
+                    "description": "Initial UI layout mode (default 'compact' for minimal side-pane HUD).",
+                },
             },
         },
         meta={
@@ -388,7 +411,13 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
         },
         handler=lambda args: (
             lambda snap: ToolResult(text=_format_quota_summary(snap), structured_content=snap)
-        )(_build_snapshot(force_refresh=bool(args.get("force_refresh", False)))),
+        )(
+            _build_snapshot(
+                force_refresh=bool(args.get("force_refresh", False)),
+                fast_cached=not bool(args.get("force_refresh", False)),
+                preferred_view_mode=str(args.get("view_mode") or "compact").strip().lower(),
+            )
+        ),
     )
 
     # --- App-only Tools (hidden from Gemini model; zero model token consumption!) ---

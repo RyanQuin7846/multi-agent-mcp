@@ -18,7 +18,9 @@ description: >-
 
 ## 一、通用原则：额度感知、盲测数据驱动与参考库挂载
 
-1. **首次派单自检**：先调用 `agent_doctor` 确认各执行器就绪；若要按真实表现选主力，先调用 `check_benchmark(category=...)` 查看该类别已沉淀的**盲测能力矩阵**，优先把对应细分维度历史均分最高的执行位分配为该环节主力。
+1. **首次启动自动拉起侧边栏极简监控 + 环境自检**：
+   - **每个会话首次使用 `multi-agent-dispatcher` 时**，务必与首个 `agent_doctor` / `dispatch_task` / `blind_benchmark` 并行调用一次 **`open_monitor(view_mode="compact", force_refresh=false)`**，自动在右侧边栏以**极简模式**打开 **Agent Monitor**（毫秒级返回，不阻塞派单；每个会话只需调用一次，面板会自动每 15 秒无消耗刷新）。
+   - 先调用 `agent_doctor` 确认各执行器就绪；若要按真实表现选主力，先调用 `check_benchmark(category=...)` 查看该类别已沉淀的**盲测能力矩阵**，优先把对应细分维度历史均分最高的执行位分配为该环节主力。
 2. **动态选档与自动降级 / 自动恢复**：
    - `dispatch_task` / `revise_task` 已内置**实时额度感知、模型+强度双降级与 5h 重置自动恢复**（默认 `auto_downgrade=true`）：目标执行位 5h/周额度 `< 20%` 时会自动预警，把**模型自动降一级**（Claude `opus → sonnet → haiku`、Codex `gpt-6.2-sol → gpt-6.1-terra → gpt-6-luna`、DeepSeek `v4-pro → deepseek-flash`）并把 `high`/`xhigh`/`max` 临时降档为 `medium`；`<= 10%` 时进一步把强度降为 `low` 并推荐富裕执行位；当 5h 窗口跨过 `resets_at` 或低额度恢复健康后，派单与同线程返工会自动单路快查并**同时切回原始期望模型与强度**（返回中附带 `quota_recovered`）。
    - **总控派单铁律**：每次派单仍应按**任务真实难度**传入理想 `reasoning_effort`（或留空使用默认），**不要因为前面轮次报过低额度就在长会话里一直手动锁死 `low`**；收到 `quota_warning` 时优先把可替代任务分流给富裕执行位，收到 `quota_recovered` 后即可放心恢复主力分工；仅在必须高配的关键终审时显式传 `auto_downgrade=false`。

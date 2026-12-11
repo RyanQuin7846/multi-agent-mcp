@@ -224,6 +224,7 @@ interface MonitorSnapshot {
     categories?: Record<string, LeaderboardCategory>;
   };
   defaults?: Record<string, string>;
+  preferred_view_mode?: 'compact' | 'full' | 'auto';
 }
 
 declare const __AVATAR_GEMINI__: string;
@@ -244,6 +245,7 @@ let latestSnapshot: MonitorSnapshot | null = null;
 let panelTab: 'tasks' | 'benchmarks' = 'tasks';
 let taskFilter: 'all' | 'running' | 'completed' | 'failed' = 'all';
 let viewMode: 'auto' | 'compact' | 'full' = 'auto';
+let userToggledMode = false;
 let isRefreshing = false;
 let bannerNote = '';
 
@@ -1670,6 +1672,7 @@ function render(): void {
   const modeBtn = document.getElementById('btn-mode');
   if (modeBtn) {
     modeBtn.addEventListener('click', () => {
+      userToggledMode = true;
       viewMode = compact ? 'full' : 'compact';
       render();
     });
@@ -1937,16 +1940,31 @@ async function fetchSnapshot(forceRefresh: boolean): Promise<void> {
 }
 
 // Register MCP App handlers BEFORE connect() so no host notification is missed.
-app.ontoolinput = () => {
+app.ontoolinput = (params) => {
+  const args = (params as { arguments?: { view_mode?: string } })?.arguments;
+  const vm = args?.view_mode;
+  if (!userToggledMode && (vm === 'compact' || vm === 'full' || vm === 'auto')) {
+    viewMode = vm;
+  }
   if (!latestSnapshot) render();
 };
 
 app.ontoolresult = (result) => {
   const sc = (result as { structuredContent?: MonitorSnapshot }).structuredContent;
   if (sc) {
+    if (
+      !userToggledMode &&
+      (sc.preferred_view_mode === 'compact' || sc.preferred_view_mode === 'full' || sc.preferred_view_mode === 'auto')
+    ) {
+      viewMode = sc.preferred_view_mode;
+    }
     latestSnapshot = sc;
     bannerNote = sc.quotas?.cooldown_note || '';
     render();
+    // If open_monitor returned fast with an empty quota cache, fetch live quotas immediately in background.
+    if (!sc.quotas?.updated_at) {
+      void fetchSnapshot(false);
+    }
   }
 };
 
