@@ -31,6 +31,72 @@ DEFAULT_DEEPSEEK_CRITICAL_CNY = 2.0
 _DOWNGRADE_FROM_HIGH = {"max": "medium", "xhigh": "medium", "high": "medium"}
 _DOWNGRADE_FROM_ANY = {"max": "medium", "xhigh": "medium", "high": "medium", "medium": "low"}
 
+# Next-tier-down model downgrade map when quota is low (<20% warning or <=10% critical)
+_MODEL_DOWNGRADE_STEP: dict[str, dict[str, str]] = {
+    "claude": {
+        "fable": "opus",
+        "opus": "sonnet",
+        "sonnet": "haiku",
+    },
+    "codex": {
+        "gpt-6.2-astra": "gpt-6.2-sol",
+        "gpt-6.2-sol": "gpt-6.1-terra",
+        "gpt-6.1-terra": "gpt-6-luna",
+    },
+    "deepseek": {
+        "deepseek-v4-pro": "deepseek-flash",
+        "deepseek-reasoner": "deepseek-flash",
+    },
+}
+
+
+def resolve_worker_default_model(worker: str, effort: str | None = None) -> str | None:
+    """Resolve the effective default model name for a worker from env (never leaving it blank when configured)."""
+    w = worker.strip().lower()
+    if w == "claude":
+        return os.environ.get("CLAUDE_MODEL", "").strip() or None
+    if w == "codex":
+        return os.environ.get("CODEX_MODEL", "").strip() or None
+    if w == "deepseek":
+        eff = (effort or os.environ.get("DEEPSEEK_EFFORT", "")).strip().lower() or "medium"
+        if eff in ("high", "xhigh", "max"):
+            return os.environ.get("DEEPSEEK_REASONER_MODEL", "").strip() or "deepseek-reasoner"
+        return os.environ.get("DEEPSEEK_MODEL", "").strip() or "deepseek-chat"
+    return None
+
+
+def _next_lower_model(worker: str, current_model: str | None) -> str | None:
+    """Return the next-tier-down model for a worker, or None if already at the lowest tier."""
+    w = worker.strip().lower()
+    env_override = os.environ.get(f"{w.upper()}_FALLBACK_MODEL", "").strip()
+    cur = (current_model or "").strip()
+    cur_l = cur.lower()
+    if env_override and env_override.lower() != cur_l:
+        return env_override
+
+    ladder = _MODEL_DOWNGRADE_STEP.get(w) or {}
+    if cur_l in ladder:
+        return ladder[cur_l]
+    # Prefix / substring match for full model IDs like claude-opus-5-5, claude-sonnet-5-5
+    if w == "claude":
+        if "fable" in cur_l:
+            return "opus"
+        if "opus" in cur_l:
+            return "sonnet"
+        if "sonnet" in cur_l:
+            return "haiku"
+    elif w == "codex":
+        if "astra" in cur_l:
+            return "gpt-6.2-sol"
+        if "sol" in cur_l:
+            return "gpt-6.1-terra"
+        if "terra" in cur_l:
+            return "gpt-6-luna"
+    elif w == "deepseek":
+        if "pro" in cur_l or "reasoner" in cur_l:
+            return "deepseek-flash"
+    return None
+
 
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
@@ -110,15 +176,19 @@ def evaluate_worker_quota(
     quotas: dict[str, Any] | None,
     worker: str,
     requested_effort: str | None = None,
+    requested_model: str | None = None,
     auto_downgrade: bool = True,
     warn_percent: float | None = None,
     critical_percent: float | None = None,
     deepseek_warn_cny: float | None = None,
     deepseek_critical_cny: float | None = None,
 ) -> dict[str, Any]:
-    """Evaluate cached quota headroom for a worker and decide warning / auto-downgrade action."""
+    """Evaluate cached quota headroom for a worker and decide warning / model+effort auto-downgrade."""
     w = worker.strip().lower()
     req_effort = requested_effort.strip().lower() if isinstance(requested_effort, str) and requested_effort.strip() else None
+    req_model = requested_model.strip() if isinstance(requested_model, str) and requested_model.strip() else None
+    baseline_model = req_model or resolve_worker_default_model(w, req_effort)
+
     warn_pct = warn_percent if warn_percent is not None else _env_float("QUOTA_WARN_PERCENT", DEFAULT_QUOTA_WARN_PERCENT)
     crit_pct = critical_percent if critical_percent is not None else _env_float("QUOTA_CRITICAL_PERCENT", DEFAULT_QUOTA_CRITICAL_PERCENT)
     ds_warn = deepseek_warn_cny if deepseek_warn_cny is not None else _env_float("DEEPSEEK_WARN_CNY", DEFAULT_DEEPSEEK_WARN_CNY)
@@ -129,8 +199,12 @@ def evaluate_worker_quota(
         "worker": w,
         "requested_effort": req_effort,
         "effective_effort": req_effort,
+        "requested_model": baseline_model,
+        "effective_model": baseline_model,
         "auto_downgraded": False,
         "downgraded_from": None,
+        "model_downgraded": False,
+        "model_downgraded_from": None,
         "window": None,
         "remaining_percent": None,
         "balance": None,
@@ -138,6 +212,7 @@ def evaluate_worker_quota(
         "resets_at": None,
         "message": None,
         "suggested_effort": None,
+        "suggested_model": None,
         "alternative_workers": [],
     }
     if not isinstance(quotas, dict):
@@ -214,17 +289,35 @@ def evaluate_worker_quota(
     elif level == "warning":
         downgraded_effort = _DOWNGRADE_FROM_HIGH.get(baseline_effort)
 
+    next_model = _next_lower_model(w, baseline_model)
     result["suggested_effort"] = downgraded_effort or ("low" if baseline_effort != "low" else None)
+    result["suggested_model"] = next_model
 
-    if auto_downgrade and downgraded_effort and downgraded_effort != baseline_effort:
-        result["effective_effort"] = downgraded_effort
-        result["auto_downgraded"] = True
-        result["downgraded_from"] = baseline_effort
-        action_note = f"已自动将推理强度从 {baseline_effort} 降档为 {downgraded_effort}"
-    elif downgraded_effort and downgraded_effort != baseline_effort:
-        action_note = f"建议将推理强度从 {baseline_effort} 降至 {downgraded_effort}（本次因 auto_downgrade=false 保持原档位）"
+    actions: list[str] = []
+    if auto_downgrade:
+        if next_model and next_model != baseline_model:
+            result["effective_model"] = next_model
+            result["model_downgraded"] = True
+            result["model_downgraded_from"] = baseline_model
+            result["auto_downgraded"] = True
+            actions.append(f"模型已从 {baseline_model} 自动降级为 {next_model}")
+        if downgraded_effort and downgraded_effort != baseline_effort:
+            result["effective_effort"] = downgraded_effort
+            result["downgraded_from"] = baseline_effort
+            result["auto_downgraded"] = True
+            actions.append(f"推理强度已从 {baseline_effort} 降档为 {downgraded_effort}")
+        action_note = "，".join(actions) if actions else "当前已处于最低档位"
     else:
-        action_note = "当前已处于低强度档位"
+        sugg_parts: list[str] = []
+        if next_model and next_model != baseline_model:
+            sugg_parts.append(f"模型 {baseline_model} -> {next_model}")
+        if downgraded_effort and downgraded_effort != baseline_effort:
+            sugg_parts.append(f"强度 {baseline_effort} -> {downgraded_effort}")
+        action_note = (
+            f"建议降级（{'，'.join(sugg_parts)}；本次因 auto_downgrade=false 保持原配置）"
+            if sugg_parts
+            else "当前已处于最低档位"
+        )
 
     alt_note = f"；可考虑分流给：{' / '.join(alternatives)}" if alternatives else ""
     result["message"] = f"{reason_prefix}，{action_note}{alt_note}。"

@@ -1054,16 +1054,17 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
             self.assertIn("[BUDGET NOTICE]", last_tool_msg)
 
     def test_quota_auto_recovery_after_5h_reset(self) -> None:
-        """After a 5h reset passes, single-worker fast refresh restores requested_effort on revise & new tasks."""
+        """Low quota downgrades BOTH model tier and effort; after 5h reset, fast refresh restores both."""
         claude_mock = """
 import json, sys
 args = sys.argv[1:]
+model = args[args.index("--model") + 1] if "--model" in args else None
 effort = args[args.index("--effort") + 1] if "--effort" in args else None
-print(json.dumps({"session_id": "c-rec-1", "result": f"effort={effort}", "is_error": False}))
+print(json.dumps({"session_id": "c-rec-1", "result": f"model={model},effort={effort}", "is_error": False}))
 """
         claude_bin = self._make_python_cmd_wrapper("mock_claude_rec", claude_mock)
 
-        # Initial cached quota: Claude 5h is low (12%) with a future reset -> downgrades high -> medium
+        # Initial cached quota: Claude 5h is low (12%) with a future reset -> downgrades opus->sonnet & high->medium
         low_quotas = {
             "claude": {
                 "status": "ok",
@@ -1073,10 +1074,23 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"effort={effort}", "is_err
             },
             "codex": {
                 "status": "ok",
-                "five_hour": {"used_percent": 10.0, "remaining_percent": 90.0, "resets_at": "2099-12-11T12:00:00Z"},
+                "five_hour": {"used_percent": 88.0, "remaining_percent": 12.0, "resets_at": "2099-12-11T12:00:00Z"},
                 "weekly": {"used_percent": 5.0, "remaining_percent": 95.0, "resets_at": "2099-12-17T00:00:00Z"},
             },
+            "deepseek": {
+                "status": "ok",
+                "is_available": True,
+                "balances": [{"currency": "CNY", "total_balance": "5.00"}],
+            },
         }
+        # Verify Codex & DeepSeek model downgrade ladders too
+        g_codex = quota_mod.evaluate_worker_quota(low_quotas, "codex", requested_effort="high", requested_model="gpt-6.2-sol")
+        self.assertEqual(g_codex["effective_model"], "gpt-6.1-terra")
+        self.assertEqual(g_codex["effective_effort"], "medium")
+        g_ds = quota_mod.evaluate_worker_quota(low_quotas, "deepseek", requested_effort="high", requested_model="deepseek-v4-pro")
+        self.assertEqual(g_ds["effective_model"], "deepseek-flash")
+        self.assertEqual(g_ds["effective_effort"], "medium")
+
         refreshed_claude = {
             "status": "ok",
             "five_hour": {"used_percent": 0.0, "remaining_percent": 100.0, "resets_at": "2099-12-11T17:00:00Z"},
@@ -1088,12 +1102,12 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"effort={effort}", "is_err
         svc._cache = json.loads(json.dumps(low_quotas))
         svc._last_fetch = 1e18
 
-        with mock.patch.dict(os.environ, {"CLAUDE_BIN": str(claude_bin)}), mock.patch.object(
+        with mock.patch.dict(os.environ, {"CLAUDE_BIN": str(claude_bin), "CLAUDE_MODEL": "opus"}), mock.patch.object(
             quota_mod, "fetch_claude_quota", return_value=refreshed_claude
         ) as m_claude, mock.patch.object(quota_mod, "fetch_codex_quota") as m_codex:
             mgr = DispatchManager(self.state_dir, quota_service=svc)
 
-            # Round 1: fresh low-quota cache -> 0 network calls, downgraded high -> medium
+            # Round 1: default CLAUDE_MODEL='opus' + high -> downgraded to sonnet + medium
             r1 = mgr.dispatch_task(
                 worker="claude",
                 prompt="Draft section 1",
@@ -1102,15 +1116,17 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"effort={effort}", "is_err
                 wait_seconds=15,
             )
             self.assertEqual(r1["status"], "completed")
+            self.assertEqual(r1["model"], "sonnet")
             self.assertEqual(r1["reasoning_effort"], "medium")
-            self.assertEqual(r1["output"], "effort=medium")
+            self.assertEqual(r1["output"], "model=sonnet,effort=medium")
+            self.assertTrue(r1["quota_guard"]["model_downgraded"])
             self.assertEqual(m_claude.call_count, 0)
 
             # Simulate 5h reset timestamp passing (resets_at now in the past)
             svc._cache["claude"]["five_hour"]["resets_at"] = "2020-01-01T00:00:00Z"
 
-            # Round 2 revise_task WITHOUT passing reasoning_effort:
-            # must trigger single-worker refresh (not codex!), see 100%, and restore original requested_effort='high'!
+            # Round 2 revise_task WITHOUT passing model or reasoning_effort:
+            # must trigger single-worker refresh (not codex!), see 100%, and restore BOTH opus & high!
             r2 = mgr.revise_task(
                 task_id=r1["task_id"],
                 feedback="Refine claims",
@@ -1119,11 +1135,13 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"effort={effort}", "is_err
             self.assertEqual(r2["status"], "completed")
             self.assertEqual(m_claude.call_count, 1)
             self.assertEqual(m_codex.call_count, 0)
+            self.assertEqual(r2["model"], "opus")
             self.assertEqual(r2["reasoning_effort"], "high")
-            self.assertEqual(r2["output"], "effort=high")
+            self.assertEqual(r2["output"], "model=opus,effort=high")
             self.assertNotIn("quota_warning", r2)
             self.assertIn("quota_recovered", r2)
             self.assertIn("100.0%", r2["quota_recovered"])
+            self.assertIn("opus", r2["quota_recovered"])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .quota import QuotaService, evaluate_worker_quota, extract_worker_quota_point
+from .quota import (
+    QuotaService,
+    evaluate_worker_quota,
+    extract_worker_quota_point,
+    resolve_worker_default_model,
+)
 from .store import TaskStore
 from .workers.base import WorkerResult
 from .workers.claude_worker import check_claude_health, run_claude_task
@@ -72,24 +77,27 @@ class DispatchManager:
     def _apply_quota_guard(
         self,
         worker: str,
+        requested_model: str | None,
         requested_effort: str | None,
         auto_downgrade: bool,
         previously_downgraded: bool = False,
-    ) -> tuple[str | None, dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    ) -> tuple[str | None, str | None, dict[str, Any] | None, dict[str, Any] | None, str | None]:
         """Inspect worker quota (0ms if healthy cache; fast single-worker refresh on reset/stale-low).
 
-        Returns (effective_effort, quota_guard, quota_before_point, quota_recovered_message).
+        Returns (effective_model, effective_effort, quota_guard, quota_before_point, quota_recovered_message).
         """
+        baseline_model = (requested_model.strip() if isinstance(requested_model, str) and requested_model.strip() else None) or resolve_worker_default_model(worker, requested_effort)
         if self.quota_service is None:
-            return requested_effort, None, None, None
+            return baseline_model, requested_effort, None, None, None
         quotas = self.quota_service.get_quotas_for_worker(worker, timeout_seconds=5)
         if quotas is None:
-            return requested_effort, None, None, None
+            return baseline_model, requested_effort, None, None, None
 
         guard = evaluate_worker_quota(
             quotas=quotas,
             worker=worker,
             requested_effort=requested_effort,
+            requested_model=baseline_model,
             auto_downgrade=auto_downgrade,
         )
         point = extract_worker_quota_point(quotas, worker)
@@ -102,19 +110,21 @@ class DispatchManager:
                     was_degraded = True
             recovered_msg: str | None = None
             if was_degraded and point is not None:
-                target_label = requested_effort or "默认档位"
+                target_parts = [p for p in (baseline_model, requested_effort) if p]
+                target_label = " / ".join(target_parts) if target_parts else "默认配置"
                 if isinstance(point.get("five_hour_remaining"), (int, float)):
                     recovered_msg = (
                         f"{worker} 5h 额度已恢复（剩 {point['five_hour_remaining']:.1f}%），"
-                        f"已自动切回期望档位（{target_label}）。"
+                        f"已自动切回期望配置（{target_label}）。"
                     )
                 elif point.get("balance") is not None:
-                    recovered_msg = f"{worker} 余额已恢复充足，已自动切回期望档位（{target_label}）。"
-            return requested_effort, None, point, recovered_msg
+                    recovered_msg = f"{worker} 余额已恢复充足，已自动切回期望配置（{target_label}）。"
+            return baseline_model, requested_effort, None, point, recovered_msg
 
         with self._lock:
             self._degraded_workers.add(worker)
-        return guard.get("effective_effort"), guard, point, None
+        eff_model = guard.get("effective_model") or baseline_model
+        return eff_model, guard.get("effective_effort"), guard, point, None
 
     @staticmethod
     def _validate_read_only_dirs(read_only_dirs: list[str] | None) -> list[Path]:
@@ -163,9 +173,11 @@ class DispatchManager:
 
         validated_refs = self._validate_read_only_dirs(read_only_dirs)
         effective_max_steps = max(3, min(100, int(max_steps))) if max_steps is not None else None
+        norm_model = model.strip() if isinstance(model, str) and model.strip() else None
 
-        effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
+        effective_model, effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
             worker=w,
+            requested_model=norm_model,
             requested_effort=norm_effort,
             auto_downgrade=auto_downgrade,
         )
@@ -180,7 +192,8 @@ class DispatchManager:
                 "read_only_dirs": [str(p) for p in validated_refs],
                 "max_steps": effective_max_steps,
                 "sandbox_mode": sandbox_mode,
-                "model": model,
+                "model": effective_model,
+                "requested_model": norm_model,
                 "reasoning_effort": effective_effort,
                 "requested_effort": norm_effort,
                 "quota_guard": quota_guard,
@@ -207,7 +220,7 @@ class DispatchManager:
             prompt=prompt,
             cwd=cwd,
             session_id=None,
-            model=model,
+            model=effective_model,
             reasoning_effort=effective_effort,
             sandbox_mode=sandbox_mode,
             wait_seconds=wait_seconds,
@@ -243,7 +256,13 @@ class DispatchManager:
             raise ValueError(f"Task working_dir no longer exists: {cwd}")
 
         effective_sandbox = sandbox_mode or task.get("sandbox_mode") or "workspace-write"
-        effective_model = model if model is not None else task.get("model")
+        if model is not None:
+            requested_model = model.strip() if isinstance(model, str) and model.strip() else None
+        elif "requested_model" in task:
+            requested_model = task.get("requested_model")
+        else:
+            requested_model = task.get("model")
+
         if reasoning_effort is not None:
             norm_effort = reasoning_effort.strip().lower() if reasoning_effort.strip() else None
             if norm_effort and norm_effort not in VALID_REASONING_EFFORTS:
@@ -266,8 +285,9 @@ class DispatchManager:
         validated_refs = self._validate_read_only_dirs(raw_refs)
 
         prev_downgraded = bool((task.get("quota_guard") or {}).get("auto_downgraded"))
-        effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
+        effective_model, effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
             worker=task["worker"],
+            requested_model=requested_model,
             requested_effort=requested_effort,
             auto_downgrade=auto_downgrade,
             previously_downgraded=prev_downgraded,
@@ -281,6 +301,7 @@ class DispatchManager:
             last_feedback=feedback,
             sandbox_mode=effective_sandbox,
             model=effective_model,
+            requested_model=requested_model,
             reasoning_effort=effective_effort,
             requested_effort=requested_effort,
             max_steps=effective_max_steps,

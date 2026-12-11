@@ -71,10 +71,14 @@ interface QuotaGuard {
   auto_downgraded?: boolean;
   downgraded_from?: string | null;
   effective_effort?: string | null;
+  model_downgraded?: boolean;
+  model_downgraded_from?: string | null;
+  effective_model?: string | null;
   window?: string | null;
   remaining_percent?: number | null;
   message?: string | null;
   suggested_effort?: string | null;
+  suggested_model?: string | null;
   alternative_workers?: string[];
 }
 
@@ -1273,6 +1277,7 @@ function renderCompactTasks(
           const statusBadge = renderStatusBadge(t.status, true);
 
           const metaParts: string[] = [`R${t.rounds || 1}`];
+          if (t.model) metaParts.push(t.model);
           if (t.reasoning_effort) metaParts.push(t.reasoning_effort);
           if (t.elapsed_seconds != null) metaParts.push(`${t.elapsed_seconds}s`);
           if (t.cost_summary?.cost_usd != null) metaParts.push(`$${t.cost_summary.cost_usd.toFixed(2)}`);
@@ -1440,8 +1445,14 @@ function renderTaskDetailOverlay(): string {
   const metaChips: string[] = [];
   if (worker) metaChips.push(worker.toUpperCase());
   metaChips.push(`第 ${d.rounds || 1} 轮`);
-  if (d.model) metaChips.push(`模型: ${d.model}`);
-  if (d.reasoning_effort) metaChips.push(`强度: ${d.reasoning_effort}`);
+  if (d.model) {
+    const mFrom = d.quota_guard?.model_downgraded_from;
+    metaChips.push(mFrom && mFrom !== d.model ? `模型: ${d.model} (降自 ${mFrom})` : `模型: ${d.model}`);
+  }
+  if (d.reasoning_effort) {
+    const eFrom = d.quota_guard?.downgraded_from;
+    metaChips.push(eFrom && eFrom !== d.reasoning_effort ? `强度: ${d.reasoning_effort} (降自 ${eFrom})` : `强度: ${d.reasoning_effort}`);
+  }
   if (d.sandbox_mode) metaChips.push(`权限: ${d.sandbox_mode}`);
   if (d.elapsed_seconds != null) metaChips.push(`耗时 ${d.elapsed_seconds}s`);
   const usageChips = formatUsageSummary(d.usage);

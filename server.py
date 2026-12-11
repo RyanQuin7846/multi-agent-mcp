@@ -23,7 +23,7 @@ from dispatcher import __version__
 from dispatcher.benchmark import BenchmarkManager
 from dispatcher.manager import DispatchManager
 from dispatcher.mcp_protocol import StdioMCPServer, ToolResult
-from dispatcher.quota import QuotaService
+from dispatcher.quota import QuotaService, resolve_worker_default_model
 from dispatcher.worktree import cleanup_worktree, create_worktree, inspect_worktree_diff
 
 
@@ -206,14 +206,18 @@ def _make_output_preview(output: str | None, max_chars: int = 200) -> str:
 
 def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
     raw_logs = t.get("logs") or []
+    worker = str(t.get("worker") or "")
+    resolved_model = t.get("model") or resolve_worker_default_model(worker, t.get("reasoning_effort"))
     return {
         "task_id": t.get("task_id"),
-        "worker": t.get("worker"),
+        "worker": worker,
         "label": t.get("label"),
         "status": t.get("status"),
         "rounds": t.get("rounds"),
-        "model": t.get("model"),
+        "model": resolved_model,
+        "requested_model": t.get("requested_model"),
         "reasoning_effort": t.get("reasoning_effort"),
+        "requested_effort": t.get("requested_effort"),
         "sandbox_mode": t.get("sandbox_mode"),
         "working_dir": t.get("working_dir"),
         "session_id": t.get("session_id"),
@@ -312,7 +316,7 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
                     "label": t.get("label"),
                     "status": t.get("status"),
                     "rounds": t.get("rounds"),
-                    "model": t.get("model"),
+                    "model": t.get("model") or resolve_worker_default_model(str(t.get("worker") or ""), t.get("reasoning_effort")),
                     "reasoning_effort": t.get("reasoning_effort"),
                     "sandbox_mode": t.get("sandbox_mode"),
                     "elapsed_seconds": t.get("elapsed_seconds"),
@@ -605,8 +609,9 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
                 "auto_downgrade": {
                     "type": "boolean",
                     "description": (
-                        "Automatically downgrade reasoning_effort when the target worker's cached 5h/weekly quota is low "
-                        "(<20% downgrades high/xhigh/max->medium; <=10% also downgrades medium->low). Default true."
+                        "Automatically downgrade both model tier (e.g. opus->sonnet->haiku, gpt-6.2-sol->gpt-6.1-terra->gpt-6-luna) "
+                        "and reasoning_effort when cached 5h/weekly quota is low (<20% warning, <=10% critical), "
+                        "and automatically restore original model & effort after 5h reset. Default true."
                     ),
                 },
                 "max_steps": {
