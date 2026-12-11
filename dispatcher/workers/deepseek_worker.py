@@ -1,0 +1,480 @@
+"""DeepSeek API worker with a sandboxed tool-calling coding loop and same-thread resumption."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+from ..store import TaskStore
+from .base import LogCallback, WorkerResult
+
+
+DEFAULT_BASE_URL = "https://api.deepseek.com"
+DEFAULT_MODEL = "deepseek-chat"
+DEFAULT_REASONER_MODEL = "deepseek-reasoner"
+HIGH_EFFORTS = {"high", "xhigh", "max"}
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+
+
+def check_deepseek_health() -> dict[str, Any]:
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    base_url = os.environ.get("DEEPSEEK_BASE_URL", DEFAULT_BASE_URL).strip()
+    default_model = os.environ.get("DEEPSEEK_MODEL", DEFAULT_MODEL).strip()
+    reasoner_model = os.environ.get("DEEPSEEK_REASONER_MODEL", DEFAULT_REASONER_MODEL).strip()
+    default_effort = os.environ.get("DEEPSEEK_EFFORT", "").strip().lower() or "medium"
+    if not api_key:
+        return {
+            "available": False,
+            "base_url": base_url,
+            "default_model": default_model,
+            "reasoner_model": reasoner_model,
+            "default_effort": default_effort,
+            "hint": "未检测到环境变量 DEEPSEEK_API_KEY。请在 mcp_config.json 的 env 字段中配置 DEEPSEEK_API_KEY。",
+        }
+    return {
+        "available": True,
+        "base_url": base_url,
+        "default_model": default_model,
+        "reasoner_model": reasoner_model,
+        "default_effort": default_effort,
+        "api_key_masked": f"{api_key[:6]}...{api_key[-4:]}" if len(api_key) > 12 else "***",
+    }
+
+
+def _safe_resolve(root: Path, rel_path: str) -> Path:
+    root_resolved = root.resolve()
+    candidate = (root_resolved / rel_path).resolve()
+    if candidate != root_resolved and root_resolved not in candidate.parents:
+        raise ValueError(f"Access denied outside working directory: {rel_path}")
+    return candidate
+
+
+def _build_tool_schemas(sandbox_mode: str) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List files inside the workspace directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Relative subdirectory (default '.')"},
+                        "max_entries": {"type": "integer", "description": "Max entries to return (default 200)"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read lines from a text file in the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Relative file path"},
+                        "start_line": {"type": "integer", "description": "1-based start line (default 1)"},
+                        "end_line": {"type": "integer", "description": "1-based end line inclusive (default 300)"},
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_text",
+                "description": "Case-insensitive substring search across text files in the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Substring to search for"},
+                        "path": {"type": "string", "description": "Relative subdirectory (default '.')"},
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+    ]
+
+    if sandbox_mode != "read-only":
+        tools.extend(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "description": "Create or overwrite a file in the workspace.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Relative file path"},
+                                "content": {"type": "string", "description": "Full file content"},
+                            },
+                            "required": ["path", "content"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "description": "Replace an exact text block in an existing workspace file.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Relative file path"},
+                                "target": {"type": "string", "description": "Exact existing text to replace"},
+                                "replacement": {"type": "string", "description": "Replacement text"},
+                            },
+                            "required": ["path", "target", "replacement"],
+                        },
+                    },
+                },
+            ]
+        )
+
+    if sandbox_mode == "full-access":
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_command",
+                    "description": "Run a shell command inside the workspace (e.g. pytest, npm test).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string", "description": "Command string to execute"},
+                            "timeout_seconds": {"type": "integer", "description": "Timeout in seconds (default 60)"},
+                        },
+                        "required": ["command"],
+                    },
+                },
+            }
+        )
+
+    return tools
+
+
+def _execute_tool(
+    name: str,
+    args: dict[str, Any],
+    working_dir: Path,
+    sandbox_mode: str,
+    touched: set[str],
+) -> str:
+    try:
+        if name == "list_files":
+            rel = str(args.get("path") or ".")
+            max_entries = int(args.get("max_entries") or 200)
+            target = _safe_resolve(working_dir, rel)
+            if not target.exists():
+                return f"Path not found: {rel}"
+            results: list[str] = []
+            for dirpath, dirnames, filenames in os.walk(target):
+                dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+                for fname in sorted(filenames):
+                    full = Path(dirpath) / fname
+                    results.append(str(full.relative_to(working_dir.resolve())).replace("\\", "/"))
+                    if len(results) >= max_entries:
+                        results.append("... [truncated]")
+                        return "\n".join(results)
+            return "\n".join(results) if results else "(empty directory)"
+
+        if name == "read_file":
+            rel = str(args["path"])
+            start = max(1, int(args.get("start_line") or 1))
+            end = max(start, int(args.get("end_line") or (start + 299)))
+            target = _safe_resolve(working_dir, rel)
+            if not target.is_file():
+                return f"File not found: {rel}"
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            slice_lines = lines[start - 1 : end]
+            formatted = [f"{idx}: {text}" for idx, text in enumerate(slice_lines, start=start)]
+            header = f"File: {rel} (lines {start}-{min(end, len(lines))} of {len(lines)})"
+            return header + "\n" + "\n".join(formatted)
+
+        if name == "search_text":
+            query = str(args["query"]).lower()
+            rel = str(args.get("path") or ".")
+            target = _safe_resolve(working_dir, rel)
+            hits: list[str] = []
+            for dirpath, dirnames, filenames in os.walk(target):
+                dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+                for fname in sorted(filenames):
+                    fpath = Path(dirpath) / fname
+                    try:
+                        if fpath.stat().st_size > 512_000:
+                            continue
+                        content = fpath.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    for idx, line in enumerate(content.splitlines(), start=1):
+                        if query in line.lower():
+                            rel_str = str(fpath.relative_to(working_dir.resolve())).replace("\\", "/")
+                            hits.append(f"{rel_str}:{idx}: {line.strip()[:200]}")
+                            if len(hits) >= 80:
+                                hits.append("... [search truncated]")
+                                return "\n".join(hits)
+            return "\n".join(hits) if hits else "No matches found."
+
+        if name == "write_file":
+            if sandbox_mode == "read-only":
+                return "Error: write_file is disabled in read-only mode."
+            rel = str(args["path"])
+            content = str(args["content"])
+            target = _safe_resolve(working_dir, rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            touched.add(str(target.relative_to(working_dir.resolve())).replace("\\", "/"))
+            return f"Wrote {len(content)} chars to {rel}."
+
+        if name == "edit_file":
+            if sandbox_mode == "read-only":
+                return "Error: edit_file is disabled in read-only mode."
+            rel = str(args["path"])
+            target_str = str(args["target"])
+            replacement = str(args["replacement"])
+            target = _safe_resolve(working_dir, rel)
+            if not target.is_file():
+                return f"File not found: {rel}"
+            text = target.read_text(encoding="utf-8", errors="replace")
+            if target_str not in text:
+                return f"Error: target snippet not found in {rel}."
+            count = text.count(target_str)
+            new_text = text.replace(target_str, replacement, 1)
+            target.write_text(new_text, encoding="utf-8")
+            touched.add(str(target.relative_to(working_dir.resolve())).replace("\\", "/"))
+            note = " (replaced first occurrence)" if count > 1 else ""
+            return f"Edited {rel} successfully{note}."
+
+        if name == "run_command":
+            if sandbox_mode != "full-access":
+                return "Error: run_command requires sandbox_mode='full-access'."
+            command = str(args["command"])
+            timeout_s = min(180, max(5, int(args.get("timeout_seconds") or 60)))
+            res = subprocess.run(
+                command,
+                cwd=str(working_dir),
+                shell=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                check=False,
+            )
+            out = (res.stdout + ("\n[stderr]\n" + res.stderr if res.stderr else "")).strip()
+            if len(out) > 8000:
+                out = out[:8000] + "\n... [output truncated]"
+            return f"Exit code: {res.returncode}\n{out}"
+
+        return f"Unknown tool: {name}"
+    except Exception as exc:  # noqa: BLE001
+        return f"Tool error ({name}): {exc}"
+
+
+def _chat_completion(
+    base_url: str,
+    api_key: str,
+    payload: dict[str, Any],
+    timeout_seconds: int = 120,
+) -> dict[str, Any]:
+    url = base_url.rstrip("/") + "/chat/completions"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url=url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"DeepSeek API HTTP {exc.code}: {err_body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"DeepSeek API connection error: {exc.reason}") from exc
+
+
+def run_deepseek_task(
+    prompt: str,
+    working_dir: Path,
+    store: TaskStore,
+    cancel_event: threading.Event,
+    session_id: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    sandbox_mode: str = "workspace-write",
+    max_steps: int = 20,
+    on_log: LogCallback | None = None,
+) -> WorkerResult:
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        return WorkerResult(
+            ok=False,
+            output="",
+            session_id=session_id,
+            error="缺少 DEEPSEEK_API_KEY 环境变量，请在 mcp_config.json 中配置。",
+            raw_exit_code=1,
+        )
+
+    base_url = os.environ.get("DEEPSEEK_BASE_URL", DEFAULT_BASE_URL).strip()
+    effective_effort = (reasoning_effort or os.environ.get("DEEPSEEK_EFFORT", "")).strip().lower() or "medium"
+    if model and model.strip():
+        resolved_model = model.strip()
+    elif effective_effort in HIGH_EFFORTS:
+        resolved_model = os.environ.get("DEEPSEEK_REASONER_MODEL", DEFAULT_REASONER_MODEL).strip()
+    else:
+        resolved_model = os.environ.get("DEEPSEEK_MODEL", DEFAULT_MODEL).strip()
+    resolved_session = session_id or f"ds_{uuid.uuid4().hex[:12]}"
+
+    messages = store.load_session_messages(resolved_session)
+    if messages is None:
+        system_prompt = (
+            "You are DeepSeek, a fast, pragmatic software engineering worker agent dispatched by an Orchestrator.\n"
+            f"Workspace root: {working_dir}\n"
+            f"Sandbox mode: {sandbox_mode}\n"
+            "Use the provided workspace tools to inspect files and apply exact changes when allowed.\n"
+            "Stay strictly within the scope of the assigned task. At the end, summarize what you changed and any caveats concisely."
+        )
+        messages = [{"role": "system", "content": system_prompt}]
+    else:
+        # Per DeepSeek reasoning API spec, strip reasoning_content from previous user turns before starting a new turn.
+        for msg in messages:
+            if msg.get("role") == "assistant" and "reasoning_content" in msg:
+                msg.pop("reasoning_content", None)
+
+    messages.append({"role": "user", "content": prompt})
+    tools = _build_tool_schemas(sandbox_mode)
+    touched: set[str] = set()
+    usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "steps": 0}
+
+    if on_log:
+        on_log(
+            f"[deepseek] starting model={resolved_model} effort={effective_effort} "
+            f"session={resolved_session} sandbox={sandbox_mode}"
+        )
+
+    final_content = ""
+    for step in range(1, max_steps + 1):
+        if cancel_event.is_set():
+            store.save_session_messages(resolved_session, messages)
+            return WorkerResult(
+                ok=False,
+                output="",
+                session_id=resolved_session,
+                error="Task cancelled by user/orchestrator.",
+                usage=usage_totals,
+                files_touched=sorted(touched),
+            )
+
+        payload: dict[str, Any] = {
+            "model": resolved_model,
+            "messages": messages,
+        }
+        # Tool calling is supported on deepseek-chat (and compatible endpoints); omit tools only if disabled.
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        try:
+            resp = _chat_completion(base_url, api_key, payload)
+        except Exception as exc:  # noqa: BLE001
+            store.save_session_messages(resolved_session, messages)
+            return WorkerResult(
+                ok=False,
+                output=final_content,
+                session_id=resolved_session,
+                error=str(exc),
+                usage=usage_totals,
+                raw_exit_code=1,
+                files_touched=sorted(touched),
+            )
+
+        usage_totals["steps"] = step
+        step_usage = resp.get("usage") or {}
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            usage_totals[k] += int(step_usage.get(k) or 0)
+
+        choices = resp.get("choices") or []
+        if not choices:
+            store.save_session_messages(resolved_session, messages)
+            return WorkerResult(
+                ok=False,
+                output="",
+                session_id=resolved_session,
+                error=f"Empty response choices from DeepSeek API: {resp}",
+                usage=usage_totals,
+                raw_exit_code=1,
+                files_touched=sorted(touched),
+            )
+
+        assistant_msg = choices[0].get("message") or {}
+        tool_calls = assistant_msg.get("tool_calls") or []
+        content = assistant_msg.get("content") or ""
+        reasoning_content = assistant_msg.get("reasoning_content")
+
+        stored_assistant: dict[str, Any] = {"role": "assistant", "content": content}
+        if reasoning_content is not None:
+            stored_assistant["reasoning_content"] = reasoning_content
+        if tool_calls:
+            stored_assistant["tool_calls"] = tool_calls
+        messages.append(stored_assistant)
+
+        if not tool_calls:
+            final_content = content
+            store.save_session_messages(resolved_session, messages)
+            if on_log:
+                on_log(f"[deepseek] finished in {step} step(s), touched {len(touched)} file(s)")
+            return WorkerResult(
+                ok=True,
+                output=final_content,
+                session_id=resolved_session,
+                usage=usage_totals,
+                raw_exit_code=0,
+                files_touched=sorted(touched),
+            )
+
+        for call in tool_calls:
+            fn = call.get("function") or {}
+            fn_name = fn.get("name", "")
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            except json.JSONDecodeError:
+                parsed_args = {}
+
+            if on_log:
+                on_log(f"[deepseek] step {step} -> tool {fn_name}({list(parsed_args.keys())})")
+
+            tool_out = _execute_tool(fn_name, parsed_args, working_dir, sandbox_mode, touched)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.get("id", f"call_{step}"),
+                    "content": tool_out,
+                }
+            )
+
+    store.save_session_messages(resolved_session, messages)
+    return WorkerResult(
+        ok=True,
+        output=final_content or f"Reached max_steps ({max_steps}). Files touched: {sorted(touched)}",
+        session_id=resolved_session,
+        usage=usage_totals,
+        raw_exit_code=0,
+        files_touched=sorted(touched),
+    )
