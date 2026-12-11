@@ -53,6 +53,7 @@ class DispatchManager:
         self._lock = threading.RLock()
         self._events: dict[str, threading.Event] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._degraded_workers: set[str] = set()
 
     def doctor(self) -> dict[str, Any]:
         git_bin = shutil.which("git")
@@ -73,16 +74,18 @@ class DispatchManager:
         worker: str,
         requested_effort: str | None,
         auto_downgrade: bool,
-    ) -> tuple[str | None, dict[str, Any] | None, dict[str, Any] | None]:
-        """Inspect cached quota without blocking; downgrade effort if low and return guard + pre-task point."""
+        previously_downgraded: bool = False,
+    ) -> tuple[str | None, dict[str, Any] | None, dict[str, Any] | None, str | None]:
+        """Inspect worker quota (0ms if healthy cache; fast single-worker refresh on reset/stale-low).
+
+        Returns (effective_effort, quota_guard, quota_before_point, quota_recovered_message).
+        """
         if self.quota_service is None:
-            return requested_effort, None, None
-        quotas = self.quota_service.get_cached_quotas()
+            return requested_effort, None, None, None
+        quotas = self.quota_service.get_quotas_for_worker(worker, timeout_seconds=5)
         if quotas is None:
-            self.quota_service.trigger_background_refresh()
-            return requested_effort, None, None
-        if float(quotas.get("cache_age_seconds") or 0) >= self.quota_service.ttl_seconds:
-            self.quota_service.trigger_background_refresh()
+            return requested_effort, None, None, None
+
         guard = evaluate_worker_quota(
             quotas=quotas,
             worker=worker,
@@ -90,9 +93,28 @@ class DispatchManager:
             auto_downgrade=auto_downgrade,
         )
         point = extract_worker_quota_point(quotas, worker)
+
         if guard.get("level") == "ok":
-            return requested_effort, None, point
-        return guard.get("effective_effort"), guard, point
+            was_degraded = previously_downgraded
+            with self._lock:
+                if worker in self._degraded_workers:
+                    self._degraded_workers.discard(worker)
+                    was_degraded = True
+            recovered_msg: str | None = None
+            if was_degraded and point is not None:
+                target_label = requested_effort or "默认档位"
+                if isinstance(point.get("five_hour_remaining"), (int, float)):
+                    recovered_msg = (
+                        f"{worker} 5h 额度已恢复（剩 {point['five_hour_remaining']:.1f}%），"
+                        f"已自动切回期望档位（{target_label}）。"
+                    )
+                elif point.get("balance") is not None:
+                    recovered_msg = f"{worker} 余额已恢复充足，已自动切回期望档位（{target_label}）。"
+            return requested_effort, None, point, recovered_msg
+
+        with self._lock:
+            self._degraded_workers.add(worker)
+        return guard.get("effective_effort"), guard, point, None
 
     @staticmethod
     def _validate_read_only_dirs(read_only_dirs: list[str] | None) -> list[Path]:
@@ -142,7 +164,7 @@ class DispatchManager:
         validated_refs = self._validate_read_only_dirs(read_only_dirs)
         effective_max_steps = max(3, min(100, int(max_steps))) if max_steps is not None else None
 
-        effective_effort, quota_guard, quota_before = self._apply_quota_guard(
+        effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
             worker=w,
             requested_effort=norm_effort,
             auto_downgrade=auto_downgrade,
@@ -162,6 +184,7 @@ class DispatchManager:
                 "reasoning_effort": effective_effort,
                 "requested_effort": norm_effort,
                 "quota_guard": quota_guard,
+                "quota_recovered": quota_recovered,
                 "quota_before": quota_before,
                 "quota_after": None,
                 "status": "running",
@@ -176,6 +199,8 @@ class DispatchManager:
         )
         if quota_guard and quota_guard.get("message"):
             self.store.append_log(task_id, f"[quota] {quota_guard['message']}")
+        elif quota_recovered:
+            self.store.append_log(task_id, f"[quota] {quota_recovered}")
         return self._launch_round(
             task_id=task_id,
             worker=w,
@@ -226,6 +251,9 @@ class DispatchManager:
                     f"Unsupported reasoning_effort '{reasoning_effort}'. Must be one of: {sorted(VALID_REASONING_EFFORTS)}"
                 )
             requested_effort = norm_effort
+        elif "requested_effort" in task:
+            # Always restore the original intended effort (not a previously downgraded one) before re-evaluating quota
+            requested_effort = task.get("requested_effort")
         else:
             requested_effort = task.get("reasoning_effort")
 
@@ -237,10 +265,12 @@ class DispatchManager:
         raw_refs = read_only_dirs if read_only_dirs is not None else (task.get("read_only_dirs") or [])
         validated_refs = self._validate_read_only_dirs(raw_refs)
 
-        effective_effort, quota_guard, quota_before = self._apply_quota_guard(
+        prev_downgraded = bool((task.get("quota_guard") or {}).get("auto_downgraded"))
+        effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
             worker=task["worker"],
             requested_effort=requested_effort,
             auto_downgrade=auto_downgrade,
+            previously_downgraded=prev_downgraded,
         )
         next_round = int(task.get("rounds") or 1) + 1
 
@@ -256,12 +286,15 @@ class DispatchManager:
             max_steps=effective_max_steps,
             read_only_dirs=[str(p) for p in validated_refs],
             quota_guard=quota_guard,
+            quota_recovered=quota_recovered,
             quota_before=quota_before or task.get("quota_before"),
             error=None,
         )
         self.store.append_log(task_id, f"[orchestrator] starting revision round {next_round}")
         if quota_guard and quota_guard.get("message"):
             self.store.append_log(task_id, f"[quota] {quota_guard['message']}")
+        elif quota_recovered:
+            self.store.append_log(task_id, f"[quota] {quota_recovered}")
 
         return self._launch_round(
             task_id=task_id,
@@ -474,6 +507,8 @@ class DispatchManager:
             guard = task["quota_guard"]
             view["quota_warning"] = guard.get("message")
             view["quota_guard"] = guard
+        if task.get("quota_recovered"):
+            view["quota_recovered"] = task["quota_recovered"]
         if task.get("status") == "running":
             view["hint"] = "Task is still running asynchronously. Call check_task(task_id=..., wait_seconds=30) to poll without blocking."
         return view

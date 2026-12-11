@@ -714,6 +714,28 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
         return {"status": "error", "source": "agy usage --json", "error": str(exc)}
 
 
+def _is_reset_passed(resets_at: str | None, now_ts: float | None = None) -> bool:
+    if not resets_at or not isinstance(resets_at, str):
+        return False
+    try:
+        reset_ts = datetime.fromisoformat(resets_at.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return False
+    current = now_ts if now_ts is not None else time.time()
+    return current >= reset_ts
+
+
+def is_worker_reset_passed(worker_info: dict[str, Any] | None, now_ts: float | None = None) -> bool:
+    """Return True if a cached worker's 5h or weekly reset timestamp has already elapsed."""
+    if not isinstance(worker_info, dict) or worker_info.get("status") != "ok":
+        return False
+    for key in ("five_hour", "weekly"):
+        win = worker_info.get(key)
+        if isinstance(win, dict) and _is_reset_passed(win.get("resets_at"), now_ts=now_ts):
+            return True
+    return False
+
+
 class QuotaService:
     """Thread-safe cached aggregator for Codex, Claude, and DeepSeek quotas."""
 
@@ -723,7 +745,9 @@ class QuotaService:
         self._lock = threading.RLock()
         self._cache: dict[str, Any] | None = None
         self._last_fetch: float = 0.0
+        self._worker_last_fetch: dict[str, float] = {}
         self._inflight: threading.Event | None = None
+        self._worker_inflight: dict[str, threading.Event] = {}
 
     def get_cached_quotas(self) -> dict[str, Any] | None:
         """Return cached quota snapshot immediately without blocking on network/subprocesses."""
@@ -732,6 +756,95 @@ class QuotaService:
                 return None
             age = time.monotonic() - self._last_fetch
             return {**self._cache, "cached": True, "cache_age_seconds": round(age, 1)}
+
+    def refresh_worker_quota(self, worker: str, timeout_seconds: int = 5) -> dict[str, Any] | None:
+        """Fast single-worker refresh (~0.2-0.5s) used when reset time elapsed or low-quota cache expired."""
+        w = worker.strip().lower()
+        if w not in ("claude", "codex", "deepseek"):
+            return self.get_cached_quotas()
+
+        inflight_ev: threading.Event | None = None
+        while True:
+            wait_ev: threading.Event | None = None
+            with self._lock:
+                # Short per-worker dedup cooldown (8s) so parallel burst dispatches don't hammer the API
+                last_w = max(self._last_fetch, self._worker_last_fetch.get(w, 0.0))
+                existing_info = (self._cache or {}).get(w)
+                if (
+                    self._cache is not None
+                    and isinstance(existing_info, dict)
+                    and (time.monotonic() - last_w) < 8.0
+                    and not is_worker_reset_passed(existing_info)
+                ):
+                    return self.get_cached_quotas()
+                if w in self._worker_inflight:
+                    wait_ev = self._worker_inflight[w]
+                else:
+                    inflight_ev = threading.Event()
+                    self._worker_inflight[w] = inflight_ev
+                    break
+            wait_ev.wait(timeout=float(timeout_seconds) + 2.0)
+            return self.get_cached_quotas()
+
+        try:
+            if w == "claude":
+                fresh = fetch_claude_quota(timeout_seconds=timeout_seconds)
+            elif w == "codex":
+                fresh = fetch_codex_quota(timeout_seconds=timeout_seconds)
+            else:
+                fresh = fetch_deepseek_balance(timeout_seconds=timeout_seconds)
+
+            with self._lock:
+                base = dict(self._cache) if self._cache else {}
+                prev_w = base.get(w) if isinstance(base.get(w), dict) else None
+                # Keep previous Claude OAuth window on temporary 429 ONLY if its reset time hasn't passed
+                if (
+                    w == "claude"
+                    and fresh.get("status") != "ok"
+                    and isinstance(prev_w, dict)
+                    and prev_w.get("status") == "ok"
+                    and not is_worker_reset_passed(prev_w)
+                ):
+                    fresh = {
+                        **prev_w,
+                        "stale_note": f"沿用上次成功缓存（本次请求：{fresh.get('error', 'rate limited')}）",
+                        "local_usage": fresh.get("local_usage"),
+                    }
+                base[w] = fresh
+                base["updated_at"] = _now_iso()
+                self._cache = base
+                self._worker_last_fetch[w] = time.monotonic()
+                return {**base, "cached": False, "cache_age_seconds": 0.0}
+        finally:
+            with self._lock:
+                if self._worker_inflight.get(w) is inflight_ev:
+                    self._worker_inflight.pop(w, None)
+            if inflight_ev is not None:
+                inflight_ev.set()
+
+    def get_quotas_for_worker(self, worker: str, timeout_seconds: int = 5) -> dict[str, Any] | None:
+        """Smart pre-dispatch quota check: 0ms when healthy & fresh; fast single-worker sync refresh on reset/stale-low."""
+        w = worker.strip().lower()
+        with self._lock:
+            cache = dict(self._cache) if self._cache is not None else None
+            last_w = max(self._last_fetch, self._worker_last_fetch.get(w, 0.0))
+            age = (time.monotonic() - last_w) if last_w > 0 else float("inf")
+
+        if cache is None or not isinstance(cache.get(w), dict):
+            return self.refresh_worker_quota(w, timeout_seconds=timeout_seconds)
+
+        worker_info = cache.get(w)
+        reset_passed = is_worker_reset_passed(worker_info)
+        was_low = evaluate_worker_quota(cache, worker=w, auto_downgrade=False).get("level") != "ok"
+
+        # Immediately refresh the single target worker when 5h/7d reset passed OR when a low-quota cache expired
+        if reset_passed or (was_low and age >= self.ttl_seconds):
+            return self.refresh_worker_quota(w, timeout_seconds=timeout_seconds)
+
+        # Healthy & stale -> 0ms return + background refresh
+        if age >= self.ttl_seconds:
+            self.trigger_background_refresh()
+        return {**cache, "cached": True, "cache_age_seconds": round(age, 1)}
 
     def trigger_background_refresh(self) -> None:
         """Refresh expired/empty quota cache asynchronously without blocking the caller."""
@@ -799,6 +912,7 @@ class QuotaService:
                     claude_data.get("status") != "ok"
                     and isinstance(prev_claude, dict)
                     and prev_claude.get("status") == "ok"
+                    and not is_worker_reset_passed(prev_claude)
                 ):
                     claude_data = {
                         **prev_claude,
@@ -816,7 +930,10 @@ class QuotaService:
                     "cache_age_seconds": 0.0,
                 }
                 self._cache = result
-                self._last_fetch = time.monotonic()
+                now_mono = time.monotonic()
+                self._last_fetch = now_mono
+                for wk in ("claude", "codex", "deepseek"):
+                    self._worker_last_fetch[wk] = now_mono
                 return dict(result)
         finally:
             with self._lock:
