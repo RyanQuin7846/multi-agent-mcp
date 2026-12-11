@@ -23,6 +23,213 @@ from .workers.base import _build_windows_safe_cmd, find_executable
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 
+DEFAULT_QUOTA_WARN_PERCENT = 20.0
+DEFAULT_QUOTA_CRITICAL_PERCENT = 10.0
+DEFAULT_DEEPSEEK_WARN_CNY = 10.0
+DEFAULT_DEEPSEEK_CRITICAL_CNY = 2.0
+
+_DOWNGRADE_FROM_HIGH = {"max": "medium", "xhigh": "medium", "high": "medium"}
+_DOWNGRADE_FROM_ANY = {"max": "medium", "xhigh": "medium", "high": "medium", "medium": "low"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _default_worker_effort(worker: str) -> str:
+    env_map = {
+        "claude": "CLAUDE_EFFORT",
+        "codex": "CODEX_EFFORT",
+        "deepseek": "DEEPSEEK_EFFORT",
+    }
+    raw = os.environ.get(env_map.get(worker, ""), "").strip().lower()
+    return raw or "medium"
+
+
+def _pick_deepseek_primary_balance(ds: dict[str, Any]) -> tuple[float | None, str]:
+    balances = ds.get("balances") or []
+    if not isinstance(balances, list) or not balances:
+        return None, "CNY"
+    # Prefer CNY if present, otherwise highest total_balance
+    for b in balances:
+        if isinstance(b, dict) and str(b.get("currency") or "").upper() == "CNY":
+            try:
+                return float(b.get("total_balance", 0)), "CNY"
+            except (TypeError, ValueError):
+                pass
+    best_val: float | None = None
+    best_cur = "CNY"
+    for b in balances:
+        if not isinstance(b, dict):
+            continue
+        try:
+            v = float(b.get("total_balance", 0))
+        except (TypeError, ValueError):
+            continue
+        if best_val is None or v > best_val:
+            best_val = v
+            best_cur = str(b.get("currency") or "CNY").upper()
+    return best_val, best_cur
+
+
+def extract_worker_quota_point(quotas: dict[str, Any] | None, worker: str) -> dict[str, Any] | None:
+    """Extract a compact point-in-time quota snapshot for before/after task delta tracking."""
+    if not isinstance(quotas, dict):
+        return None
+    w = worker.strip().lower()
+    info = quotas.get(w)
+    if not isinstance(info, dict) or info.get("status") != "ok":
+        return None
+
+    if w in ("claude", "codex"):
+        fh = info.get("five_hour") or {}
+        wk = info.get("weekly") or {}
+        return {
+            "five_hour_remaining": fh.get("remaining_percent"),
+            "weekly_remaining": wk.get("remaining_percent"),
+            "captured_at": info.get("fetched_at") or quotas.get("updated_at"),
+        }
+    if w == "deepseek":
+        bal, cur = _pick_deepseek_primary_balance(info)
+        return {
+            "balance": bal,
+            "currency": cur,
+            "is_available": bool(info.get("is_available")),
+            "captured_at": info.get("fetched_at") or quotas.get("updated_at"),
+        }
+    return None
+
+
+def evaluate_worker_quota(
+    quotas: dict[str, Any] | None,
+    worker: str,
+    requested_effort: str | None = None,
+    auto_downgrade: bool = True,
+    warn_percent: float | None = None,
+    critical_percent: float | None = None,
+    deepseek_warn_cny: float | None = None,
+    deepseek_critical_cny: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate cached quota headroom for a worker and decide warning / auto-downgrade action."""
+    w = worker.strip().lower()
+    req_effort = requested_effort.strip().lower() if isinstance(requested_effort, str) and requested_effort.strip() else None
+    warn_pct = warn_percent if warn_percent is not None else _env_float("QUOTA_WARN_PERCENT", DEFAULT_QUOTA_WARN_PERCENT)
+    crit_pct = critical_percent if critical_percent is not None else _env_float("QUOTA_CRITICAL_PERCENT", DEFAULT_QUOTA_CRITICAL_PERCENT)
+    ds_warn = deepseek_warn_cny if deepseek_warn_cny is not None else _env_float("DEEPSEEK_WARN_CNY", DEFAULT_DEEPSEEK_WARN_CNY)
+    ds_crit = deepseek_critical_cny if deepseek_critical_cny is not None else _env_float("DEEPSEEK_CRITICAL_CNY", DEFAULT_DEEPSEEK_CRITICAL_CNY)
+
+    result: dict[str, Any] = {
+        "level": "ok",
+        "worker": w,
+        "requested_effort": req_effort,
+        "effective_effort": req_effort,
+        "auto_downgraded": False,
+        "downgraded_from": None,
+        "window": None,
+        "remaining_percent": None,
+        "balance": None,
+        "currency": None,
+        "resets_at": None,
+        "message": None,
+        "suggested_effort": None,
+        "alternative_workers": [],
+    }
+    if not isinstance(quotas, dict):
+        return result
+
+    info = quotas.get(w)
+    if not isinstance(info, dict) or info.get("status") != "ok":
+        return result
+
+    # Collect healthier alternatives from the same cached snapshot
+    alternatives: list[str] = []
+    for alt in ("codex", "claude", "deepseek"):
+        if alt == w:
+            continue
+        alt_info = quotas.get(alt)
+        if not isinstance(alt_info, dict) or alt_info.get("status") != "ok":
+            continue
+        if alt in ("codex", "claude"):
+            fh_rem = (alt_info.get("five_hour") or {}).get("remaining_percent")
+            wk_rem = (alt_info.get("weekly") or {}).get("remaining_percent")
+            vals = [v for v in (fh_rem, wk_rem) if isinstance(v, (int, float))]
+            if vals and min(vals) >= warn_pct:
+                alternatives.append(f"{alt} (5h 剩 {fh_rem:.0f}%)" if isinstance(fh_rem, (int, float)) else f"{alt} (周剩 {wk_rem:.0f}%)")
+        elif alt == "deepseek" and alt_info.get("is_available"):
+            bal, cur = _pick_deepseek_primary_balance(alt_info)
+            if bal is None or bal >= ds_warn:
+                sym = "¥" if cur == "CNY" else ("$" if cur == "USD" else "")
+                alternatives.append(f"deepseek (余额 {sym}{bal:.2f})" if bal is not None else "deepseek (余额充足)")
+
+    level = "ok"
+    reason_prefix = ""
+    if w in ("claude", "codex"):
+        fh = info.get("five_hour") or {}
+        wk = info.get("weekly") or {}
+        candidates: list[tuple[float, str, str | None]] = []
+        if isinstance(fh.get("remaining_percent"), (int, float)):
+            candidates.append((float(fh["remaining_percent"]), "5h", fh.get("resets_at")))
+        if isinstance(wk.get("remaining_percent"), (int, float)):
+            candidates.append((float(wk["remaining_percent"]), "7d", wk.get("resets_at")))
+        if not candidates:
+            return result
+        min_rem, min_win, min_reset = min(candidates, key=lambda x: x[0])
+        result["remaining_percent"] = round(min_rem, 1)
+        result["window"] = min_win
+        result["resets_at"] = min_reset
+        if min_rem <= crit_pct:
+            level = "critical"
+            reason_prefix = f"{w} {min_win} 额度紧张（仅剩 {min_rem:.1f}% ≤ {crit_pct:.0f}%）"
+        elif min_rem < warn_pct:
+            level = "warning"
+            reason_prefix = f"{w} {min_win} 额度偏低（剩余 {min_rem:.1f}% < {warn_pct:.0f}%）"
+    elif w == "deepseek":
+        bal, cur = _pick_deepseek_primary_balance(info)
+        result["balance"] = bal
+        result["currency"] = cur
+        sym = "¥" if cur == "CNY" else ("$" if cur == "USD" else "")
+        if not info.get("is_available") or (bal is not None and bal <= ds_crit):
+            level = "critical"
+            reason_prefix = f"deepseek 余额紧张（剩余 {sym}{bal:.2f}）" if bal is not None else "deepseek 余额不足"
+        elif bal is not None and bal < ds_warn:
+            level = "warning"
+            reason_prefix = f"deepseek 余额偏低（剩余 {sym}{bal:.2f} < {sym}{ds_warn:.0f}）"
+
+    if level == "ok":
+        return result
+
+    result["level"] = level
+    result["alternative_workers"] = alternatives
+
+    baseline_effort = req_effort or _default_worker_effort(w)
+    downgraded_effort: str | None = None
+    if level == "critical":
+        downgraded_effort = _DOWNGRADE_FROM_ANY.get(baseline_effort)
+    elif level == "warning":
+        downgraded_effort = _DOWNGRADE_FROM_HIGH.get(baseline_effort)
+
+    result["suggested_effort"] = downgraded_effort or ("low" if baseline_effort != "low" else None)
+
+    if auto_downgrade and downgraded_effort and downgraded_effort != baseline_effort:
+        result["effective_effort"] = downgraded_effort
+        result["auto_downgraded"] = True
+        result["downgraded_from"] = baseline_effort
+        action_note = f"已自动将推理强度从 {baseline_effort} 降档为 {downgraded_effort}"
+    elif downgraded_effort and downgraded_effort != baseline_effort:
+        action_note = f"建议将推理强度从 {baseline_effort} 降至 {downgraded_effort}（本次因 auto_downgrade=false 保持原档位）"
+    else:
+        action_note = "当前已处于低强度档位"
+
+    alt_note = f"；可考虑分流给：{' / '.join(alternatives)}" if alternatives else ""
+    result["message"] = f"{reason_prefix}，{action_note}{alt_note}。"
+    return result
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -153,9 +360,15 @@ def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
             except subprocess.TimeoutExpired:
                 proc.kill()
         if proc.stdout:
-            proc.stdout.close()
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
         if proc.stderr:
-            proc.stderr.close()
+            try:
+                proc.stderr.close()
+            except (OSError, ValueError):
+                pass
 
         if rpc_error:
             return {"status": "error", "source": "codex app-server", "error": rpc_error}
@@ -510,56 +723,104 @@ class QuotaService:
         self._lock = threading.RLock()
         self._cache: dict[str, Any] | None = None
         self._last_fetch: float = 0.0
+        self._inflight: threading.Event | None = None
+
+    def get_cached_quotas(self) -> dict[str, Any] | None:
+        """Return cached quota snapshot immediately without blocking on network/subprocesses."""
+        with self._lock:
+            if self._cache is None:
+                return None
+            age = time.monotonic() - self._last_fetch
+            return {**self._cache, "cached": True, "cache_age_seconds": round(age, 1)}
+
+    def trigger_background_refresh(self) -> None:
+        """Refresh expired/empty quota cache asynchronously without blocking the caller."""
+        with self._lock:
+            if self._inflight is not None:
+                return
+            if self._cache is not None and (time.monotonic() - self._last_fetch) < self.ttl_seconds:
+                return
+
+        def _bg() -> None:
+            try:
+                self.get_quotas(force_refresh=False)
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=_bg, name="quota-bg-refresh", daemon=True).start()
 
     def get_quotas(self, force_refresh: bool = False) -> dict[str, Any]:
-        with self._lock:
-            now = time.monotonic()
-            age = now - self._last_fetch
-            if self._cache is not None:
-                if not force_refresh and age < self.ttl_seconds:
+        inflight_event: threading.Event | None = None
+        while True:
+            wait_event: threading.Event | None = None
+            with self._lock:
+                now = time.monotonic()
+                age = now - self._last_fetch
+                if self._cache is not None:
+                    if not force_refresh and age < self.ttl_seconds:
+                        return {**self._cache, "cached": True, "cache_age_seconds": round(age, 1)}
+                    if force_refresh and age < self.min_force_interval:
+                        return {
+                            **self._cache,
+                            "cached": True,
+                            "cache_age_seconds": round(age, 1),
+                            "cooldown_note": f"为防止触发官方频率限制，请 {int(self.min_force_interval - age) + 1}s 后再强制刷新。",
+                        }
+                if self._inflight is not None:
+                    wait_event = self._inflight
+                else:
+                    inflight_event = threading.Event()
+                    self._inflight = inflight_event
+                    break
+
+            # Another caller is already fetching fresh quotas; wait and reuse its result.
+            wait_event.wait(timeout=20.0)
+            with self._lock:
+                if self._cache is not None:
+                    age = time.monotonic() - self._last_fetch
                     return {**self._cache, "cached": True, "cache_age_seconds": round(age, 1)}
-                if force_refresh and age < self.min_force_interval:
-                    return {
-                        **self._cache,
-                        "cached": True,
-                        "cache_age_seconds": round(age, 1),
-                        "cooldown_note": f"为防止触发官方频率限制，请 {int(self.min_force_interval - age) + 1}s 后再强制刷新。",
+
+        try:
+            # Fetch all 4 providers in parallel outside the lock
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                f_gemini = pool.submit(fetch_gemini_quota)
+                f_codex = pool.submit(fetch_codex_quota)
+                f_claude = pool.submit(fetch_claude_quota)
+                f_deepseek = pool.submit(fetch_deepseek_balance)
+                gemini_data = f_gemini.result()
+                codex_data = f_codex.result()
+                claude_data = f_claude.result()
+                deepseek_data = f_deepseek.result()
+
+            # If Claude temporarily hit 429 but previous cache had valid OAuth windows, keep previous OAuth numbers with a note
+            with self._lock:
+                prev_claude = (self._cache or {}).get("claude") if self._cache else None
+                if (
+                    claude_data.get("status") != "ok"
+                    and isinstance(prev_claude, dict)
+                    and prev_claude.get("status") == "ok"
+                ):
+                    claude_data = {
+                        **prev_claude,
+                        "stale_note": f"沿用上次成功缓存（本次请求：{claude_data.get('error', 'rate limited')}）",
+                        "local_usage": claude_data.get("local_usage"),
                     }
 
-        # Fetch all 4 providers in parallel outside the lock
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            f_gemini = pool.submit(fetch_gemini_quota)
-            f_codex = pool.submit(fetch_codex_quota)
-            f_claude = pool.submit(fetch_claude_quota)
-            f_deepseek = pool.submit(fetch_deepseek_balance)
-            gemini_data = f_gemini.result()
-            codex_data = f_codex.result()
-            claude_data = f_claude.result()
-            deepseek_data = f_deepseek.result()
-
-        # If Claude temporarily hit 429 but previous cache had valid OAuth windows, keep previous OAuth numbers with a note
-        with self._lock:
-            prev_claude = (self._cache or {}).get("claude") if self._cache else None
-            if (
-                claude_data.get("status") != "ok"
-                and isinstance(prev_claude, dict)
-                and prev_claude.get("status") == "ok"
-            ):
-                claude_data = {
-                    **prev_claude,
-                    "stale_note": f"沿用上次成功缓存（本次请求：{claude_data.get('error', 'rate limited')}）",
-                    "local_usage": claude_data.get("local_usage"),
+                result = {
+                    "gemini": gemini_data,
+                    "codex": codex_data,
+                    "claude": claude_data,
+                    "deepseek": deepseek_data,
+                    "updated_at": _now_iso(),
+                    "cached": False,
+                    "cache_age_seconds": 0.0,
                 }
-
-            result = {
-                "gemini": gemini_data,
-                "codex": codex_data,
-                "claude": claude_data,
-                "deepseek": deepseek_data,
-                "updated_at": _now_iso(),
-                "cached": False,
-                "cache_age_seconds": 0.0,
-            }
-            self._cache = result
-            self._last_fetch = time.monotonic()
-            return dict(result)
+                self._cache = result
+                self._last_fetch = time.monotonic()
+                return dict(result)
+        finally:
+            with self._lock:
+                if self._inflight is inflight_event:
+                    self._inflight = None
+            if inflight_event is not None:
+                inflight_event.set()

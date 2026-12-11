@@ -19,8 +19,19 @@ from .base import LogCallback, WorkerResult
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_REASONER_MODEL = "deepseek-reasoner"
+DEFAULT_MAX_STEPS = 40
 HIGH_EFFORTS = {"high", "xhigh", "max"}
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+
+
+def _default_max_steps() -> int:
+    raw = os.environ.get("DEEPSEEK_MAX_STEPS", "").strip()
+    if raw:
+        try:
+            return max(3, min(100, int(raw)))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_STEPS
 
 
 def check_deepseek_health() -> dict[str, Any]:
@@ -54,6 +65,50 @@ def _safe_resolve(root: Path, rel_path: str) -> Path:
     if candidate != root_resolved and root_resolved not in candidate.parents:
         raise ValueError(f"Access denied outside working directory: {rel_path}")
     return candidate
+
+
+def _safe_resolve_read(
+    working_dir: Path,
+    raw_path: str,
+    read_only_dirs: list[Path],
+) -> tuple[Path, Path, str]:
+    """Resolve a path for read-only tools inside working_dir or mounted read_only_dirs.
+
+    Returns (resolved_target, display_root, display_prefix).
+    """
+    cleaned = (raw_path or ".").strip()
+    norm = cleaned.replace("\\", "/")
+
+    # Support @ref1, @ref1/subpath aliases for mounted read-only reference dirs
+    if norm.startswith("@ref"):
+        head, _, tail = norm.partition("/")
+        idx_str = head[4:]
+        if idx_str.isdigit():
+            idx = int(idx_str) - 1
+            if 0 <= idx < len(read_only_dirs):
+                ref_root = read_only_dirs[idx].resolve()
+                candidate = (ref_root / tail).resolve() if tail else ref_root
+                if candidate != ref_root and ref_root not in candidate.parents:
+                    raise ValueError(f"Access denied outside reference directory {head}: {raw_path}")
+                return candidate, ref_root, f"{head}/"
+        raise ValueError(f"Unknown read-only reference alias: {head}")
+
+    # Support absolute paths inside working_dir or any mounted read-only dir
+    p = Path(cleaned)
+    if p.is_absolute():
+        resolved = p.resolve()
+        ws_root = working_dir.resolve()
+        if resolved == ws_root or ws_root in resolved.parents:
+            return resolved, ws_root, ""
+        for idx, ref_dir in enumerate(read_only_dirs, start=1):
+            ref_root = ref_dir.resolve()
+            if resolved == ref_root or ref_root in resolved.parents:
+                return resolved, ref_root, f"@ref{idx}/"
+        raise ValueError(f"Access denied outside workspace and read-only reference directories: {raw_path}")
+
+    # Default: relative path inside working_dir
+    ws_root = working_dir.resolve()
+    return _safe_resolve(ws_root, cleaned), ws_root, ""
 
 
 def _build_tool_schemas(sandbox_mode: str) -> list[dict[str, Any]]:
@@ -170,12 +225,14 @@ def _execute_tool(
     working_dir: Path,
     sandbox_mode: str,
     touched: set[str],
+    read_only_dirs: list[Path] | None = None,
 ) -> str:
+    ref_dirs = read_only_dirs or []
     try:
         if name == "list_files":
             rel = str(args.get("path") or ".")
             max_entries = int(args.get("max_entries") or 200)
-            target = _safe_resolve(working_dir, rel)
+            target, disp_root, disp_prefix = _safe_resolve_read(working_dir, rel, ref_dirs)
             if not target.exists():
                 return f"Path not found: {rel}"
             results: list[str] = []
@@ -183,7 +240,8 @@ def _execute_tool(
                 dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
                 for fname in sorted(filenames):
                     full = Path(dirpath) / fname
-                    results.append(str(full.relative_to(working_dir.resolve())).replace("\\", "/"))
+                    rel_out = str(full.relative_to(disp_root)).replace("\\", "/")
+                    results.append(f"{disp_prefix}{rel_out}")
                     if len(results) >= max_entries:
                         results.append("... [truncated]")
                         return "\n".join(results)
@@ -193,7 +251,7 @@ def _execute_tool(
             rel = str(args["path"])
             start = max(1, int(args.get("start_line") or 1))
             end = max(start, int(args.get("end_line") or (start + 299)))
-            target = _safe_resolve(working_dir, rel)
+            target, _disp_root, _disp_prefix = _safe_resolve_read(working_dir, rel, ref_dirs)
             if not target.is_file():
                 return f"File not found: {rel}"
             lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -205,7 +263,7 @@ def _execute_tool(
         if name == "search_text":
             query = str(args["query"]).lower()
             rel = str(args.get("path") or ".")
-            target = _safe_resolve(working_dir, rel)
+            target, disp_root, disp_prefix = _safe_resolve_read(working_dir, rel, ref_dirs)
             hits: list[str] = []
             for dirpath, dirnames, filenames in os.walk(target):
                 dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
@@ -219,8 +277,8 @@ def _execute_tool(
                         continue
                     for idx, line in enumerate(content.splitlines(), start=1):
                         if query in line.lower():
-                            rel_str = str(fpath.relative_to(working_dir.resolve())).replace("\\", "/")
-                            hits.append(f"{rel_str}:{idx}: {line.strip()[:200]}")
+                            rel_str = str(fpath.relative_to(disp_root)).replace("\\", "/")
+                            hits.append(f"{disp_prefix}{rel_str}:{idx}: {line.strip()[:200]}")
                             if len(hits) >= 80:
                                 hits.append("... [search truncated]")
                                 return "\n".join(hits)
@@ -318,7 +376,8 @@ def run_deepseek_task(
     model: str | None = None,
     reasoning_effort: str | None = None,
     sandbox_mode: str = "workspace-write",
-    max_steps: int = 20,
+    max_steps: int | None = None,
+    read_only_dirs: list[Path] | None = None,
     on_log: LogCallback | None = None,
 ) -> WorkerResult:
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
@@ -331,6 +390,15 @@ def run_deepseek_task(
             raw_exit_code=1,
         )
 
+    effective_max_steps = (
+        max(3, min(100, int(max_steps))) if max_steps is not None else _default_max_steps()
+    )
+    resolved_ref_dirs: list[Path] = []
+    for rd in read_only_dirs or []:
+        rp = Path(rd).resolve()
+        if rp.exists() and rp.is_dir() and rp not in resolved_ref_dirs:
+            resolved_ref_dirs.append(rp)
+
     base_url = os.environ.get("DEEPSEEK_BASE_URL", DEFAULT_BASE_URL).strip()
     effective_effort = (reasoning_effort or os.environ.get("DEEPSEEK_EFFORT", "")).strip().lower() or "medium"
     if model and model.strip():
@@ -341,12 +409,23 @@ def run_deepseek_task(
         resolved_model = os.environ.get("DEEPSEEK_MODEL", DEFAULT_MODEL).strip()
     resolved_session = session_id or f"ds_{uuid.uuid4().hex[:12]}"
 
+    ref_dir_note = ""
+    if resolved_ref_dirs:
+        ref_lines = "\n".join(f"  - @ref{i} -> {p}" for i, p in enumerate(resolved_ref_dirs, start=1))
+        ref_dir_note = (
+            "\nMounted read-only reference directories (inspect via list_files/read_file/search_text using "
+            "@refN/... or absolute paths; strictly read-only, never writable):\n"
+            f"{ref_lines}\n"
+        )
+
     messages = store.load_session_messages(resolved_session)
     if messages is None:
         system_prompt = (
-            "You are DeepSeek, a fast, pragmatic software engineering worker agent dispatched by an Orchestrator.\n"
+            "You are DeepSeek, a fast, pragmatic software engineering and research worker agent dispatched by an Orchestrator.\n"
             f"Workspace root: {working_dir}\n"
             f"Sandbox mode: {sandbox_mode}\n"
+            f"Tool-step budget: {effective_max_steps} steps (reserve the final step for a concise, complete summary).\n"
+            f"{ref_dir_note}"
             "Use the provided workspace tools to inspect files and apply exact changes when allowed.\n"
             "Stay strictly within the scope of the assigned task. At the end, summarize what you changed and any caveats concisely."
         )
@@ -357,19 +436,22 @@ def run_deepseek_task(
             if msg.get("role") == "assistant" and "reasoning_content" in msg:
                 msg.pop("reasoning_content", None)
 
-    messages.append({"role": "user", "content": prompt})
+    user_prompt = f"{prompt}\n{ref_dir_note}" if (ref_dir_note and session_id) else prompt
+    messages.append({"role": "user", "content": user_prompt})
     tools = _build_tool_schemas(sandbox_mode)
     touched: set[str] = set()
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "steps": 0}
 
     if on_log:
+        ref_tag = f" refs={len(resolved_ref_dirs)}" if resolved_ref_dirs else ""
         on_log(
             f"[deepseek] starting model={resolved_model} effort={effective_effort} "
-            f"session={resolved_session} sandbox={sandbox_mode}"
+            f"session={resolved_session} sandbox={sandbox_mode} max_steps={effective_max_steps}{ref_tag}"
         )
 
     final_content = ""
-    for step in range(1, max_steps + 1):
+    last_nonempty_content = ""
+    for step in range(1, effective_max_steps + 1):
         if cancel_event.is_set():
             store.save_session_messages(resolved_session, messages)
             return WorkerResult(
@@ -381,14 +463,15 @@ def run_deepseek_task(
                 files_touched=sorted(touched),
             )
 
+        is_final_step = step == effective_max_steps
         payload: dict[str, Any] = {
             "model": resolved_model,
             "messages": messages,
         }
-        # Tool calling is supported on deepseek-chat (and compatible endpoints); omit tools only if disabled.
+        # On the final step, force a text summary (tool_choice='none') so work is never lost to a hard cap.
         if tools:
             payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+            payload["tool_choice"] = "none" if is_final_step else "auto"
 
         try:
             resp = _chat_completion(base_url, api_key, payload)
@@ -396,7 +479,7 @@ def run_deepseek_task(
             store.save_session_messages(resolved_session, messages)
             return WorkerResult(
                 ok=False,
-                output=final_content,
+                output=final_content or last_nonempty_content,
                 session_id=resolved_session,
                 error=str(exc),
                 usage=usage_totals,
@@ -414,7 +497,7 @@ def run_deepseek_task(
             store.save_session_messages(resolved_session, messages)
             return WorkerResult(
                 ok=False,
-                output="",
+                output=last_nonempty_content,
                 session_id=resolved_session,
                 error=f"Empty response choices from DeepSeek API: {resp}",
                 usage=usage_totals,
@@ -423,8 +506,10 @@ def run_deepseek_task(
             )
 
         assistant_msg = choices[0].get("message") or {}
-        tool_calls = assistant_msg.get("tool_calls") or []
+        tool_calls = [] if is_final_step else (assistant_msg.get("tool_calls") or [])
         content = assistant_msg.get("content") or ""
+        if content.strip():
+            last_nonempty_content = content
         reasoning_content = assistant_msg.get("reasoning_content")
 
         stored_assistant: dict[str, Any] = {"role": "assistant", "content": content}
@@ -435,10 +520,11 @@ def run_deepseek_task(
         messages.append(stored_assistant)
 
         if not tool_calls:
-            final_content = content
+            final_content = content or last_nonempty_content
             store.save_session_messages(resolved_session, messages)
             if on_log:
-                on_log(f"[deepseek] finished in {step} step(s), touched {len(touched)} file(s)")
+                suffix = " (soft wrap-up)" if is_final_step else ""
+                on_log(f"[deepseek] finished in {step} step(s), touched {len(touched)} file(s){suffix}")
             return WorkerResult(
                 ok=True,
                 output=final_content,
@@ -448,7 +534,7 @@ def run_deepseek_task(
                 files_touched=sorted(touched),
             )
 
-        for call in tool_calls:
+        for idx_call, call in enumerate(tool_calls):
             fn = call.get("function") or {}
             fn_name = fn.get("name", "")
             raw_args = fn.get("arguments") or "{}"
@@ -460,7 +546,24 @@ def run_deepseek_task(
             if on_log:
                 on_log(f"[deepseek] step {step} -> tool {fn_name}({list(parsed_args.keys())})")
 
-            tool_out = _execute_tool(fn_name, parsed_args, working_dir, sandbox_mode, touched)
+            tool_out = _execute_tool(
+                fn_name,
+                parsed_args,
+                working_dir,
+                sandbox_mode,
+                touched,
+                read_only_dirs=resolved_ref_dirs,
+            )
+            # Soft wrap-up nudge on the penultimate step so the final turn delivers a complete conclusion
+            if step == effective_max_steps - 1 and idx_call == len(tool_calls) - 1:
+                tool_out += (
+                    f"\n\n[BUDGET NOTICE] Step {step}/{effective_max_steps} completed. "
+                    "Only 1 final step remains and tool calls will be disabled next turn. "
+                    "Synthesize and output your complete, structured final answer and summary of files touched now."
+                )
+                if on_log:
+                    on_log(f"[deepseek] step {step}/{effective_max_steps} -> injecting soft wrap-up notice")
+
             messages.append(
                 {
                     "role": "tool",
@@ -472,7 +575,7 @@ def run_deepseek_task(
     store.save_session_messages(resolved_session, messages)
     return WorkerResult(
         ok=True,
-        output=final_content or f"Reached max_steps ({max_steps}). Files touched: {sorted(touched)}",
+        output=final_content or last_nonempty_content or f"Reached max_steps ({effective_max_steps}). Files touched: {sorted(touched)}",
         session_id=resolved_session,
         usage=usage_totals,
         raw_exit_code=0,

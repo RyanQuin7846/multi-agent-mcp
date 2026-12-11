@@ -73,19 +73,22 @@ class TestMultiAgentMCP(unittest.TestCase):
 
             responses = [json.loads(line) for line in proc.stdout.read().splitlines() if line.strip()]
             self.assertEqual(len(responses), 5)
+            by_id = {r["id"]: r for r in responses}
 
-            # 1. initialize (must declare both tools and resources for MCP Apps)
+            # 1. initialize (must be first and declare both tools and resources for MCP Apps)
             self.assertEqual(responses[0]["id"], 1)
-            self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "multi-agent-dispatcher")
-            self.assertIn("resources", responses[0]["result"]["capabilities"])
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "multi-agent-dispatcher")
+            self.assertIn("resources", by_id[1]["result"]["capabilities"])
 
             # 2. tools/list
-            tools_by_name = {t["name"]: t for t in responses[1]["result"]["tools"]}
+            tools_by_name = {t["name"]: t for t in by_id[2]["result"]["tools"]}
             expected = {
                 "agent_doctor",
                 "get_quotas",
                 "open_monitor",
                 "monitor_snapshot",
+                "monitor_task_detail",
+                "monitor_benchmark_detail",
                 "monitor_cancel_task",
                 "worktree_create",
                 "worktree_diff",
@@ -94,6 +97,8 @@ class TestMultiAgentMCP(unittest.TestCase):
                 "revise_task",
                 "check_task",
                 "cancel_task",
+                "blind_benchmark",
+                "check_benchmark",
             }
             self.assertEqual(set(tools_by_name.keys()), expected)
 
@@ -105,15 +110,15 @@ class TestMultiAgentMCP(unittest.TestCase):
             self.assertEqual(tools_by_name["monitor_snapshot"]["_meta"]["ui"]["visibility"], ["app"])
 
             # 3. agent_doctor
-            doctor_payload = json.loads(responses[2]["result"]["content"][0]["text"])
+            doctor_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
             self.assertIn("workers", doctor_payload)
             self.assertEqual(set(doctor_payload["workers"].keys()), {"claude", "codex", "deepseek"})
 
             # 4. resources/list & 5. resources/read
-            res_list = responses[3]["result"]["resources"]
+            res_list = by_id[4]["result"]["resources"]
             self.assertEqual(len(res_list), 1)
             self.assertEqual(res_list[0]["mimeType"], "text/html;profile=mcp-app")
-            read_item = responses[4]["result"]["contents"][0]
+            read_item = by_id[5]["result"]["contents"][0]
             self.assertEqual(read_item["mimeType"], "text/html;profile=mcp-app")
             self.assertIn("Multi-Agent Monitor", read_item["text"])
             self.assertGreater(len(read_item["text"]), 5000)
@@ -200,9 +205,11 @@ if "-o" in args:
     out_file = Path(args[args.index("-o") + 1])
 
 if len(args) >= 3 and args[0] == "exec" and args[1] == "resume":
+    assert "--skip-git-repo-check" in args, f"resume missing --skip-git-repo-check: {args}"
     tid = args[2]
     msg = f"CODEX_REVISED({tid}): {prompt}"
 else:
+    assert "--skip-git-repo-check" in args, f"exec missing --skip-git-repo-check: {args}"
     tid = "codex-thread-999"
     msg = f"CODEX_DONE: {prompt}"
 
@@ -586,6 +593,465 @@ print(json.dumps({
             q3 = svc.get_quotas(force_refresh=True)
             self.assertTrue(q3["cached"])
             self.assertIn("cooldown_note", q3)
+
+    def test_mcp_stdio_concurrent_nonblocking(self) -> None:
+        """A slow blocking tool call (like check_task wait) must not block fast monitor calls."""
+        server_script = f"""
+import sys, time
+sys.path.insert(0, {str(ROOT)!r})
+from dispatcher.mcp_protocol import StdioMCPServer
+
+srv = StdioMCPServer("test-concurrent", "1.0.0")
+srv.register_tool("slow_wait", "sleep", {{"type": "object"}}, lambda _a: (time.sleep(1.2), {{"ok": "slow"}})[1])
+srv.register_tool("fast_snap", "fast", {{"type": "object"}}, lambda _a: {{"ok": "fast"}})
+srv.run_stdio()
+"""
+        script_path = self.base / "concurrent_srv.py"
+        script_path.write_text(server_script, encoding="utf-8")
+
+        proc = subprocess.Popen(
+            [sys.executable, str(script_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert proc.stdin and proc.stdout
+        try:
+            proc.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+            )
+            proc.stdin.flush()
+            init_resp = json.loads(proc.stdout.readline())
+            self.assertEqual(init_resp["id"], 1)
+
+            # Fire slow request first, then fast request immediately after
+            proc.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "slow_wait", "arguments": {}}})
+                + "\n"
+                + json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "fast_snap", "arguments": {}}})
+                + "\n"
+            )
+            proc.stdin.flush()
+            proc.stdin.close()
+
+            first = json.loads(proc.stdout.readline())
+            second = json.loads(proc.stdout.readline())
+            # Fast request (id=11) must overtake slow request (id=10)
+            self.assertEqual(first["id"], 11)
+            self.assertEqual(second["id"], 10)
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            proc.wait(timeout=10)
+
+    def test_quota_service_single_flight_deduplication(self) -> None:
+        """Concurrent cold/expired quota refreshes must coalesce into a single upstream fetch."""
+        import concurrent.futures
+        import threading
+        import time
+
+        calls = {"gemini": 0, "codex": 0, "claude": 0, "deepseek": 0}
+        count_lock = threading.Lock()
+
+        def _make_fake(name: str):
+            def _fn() -> dict:
+                with count_lock:
+                    calls[name] += 1
+                time.sleep(0.25)
+                return {"status": "ok", "source": name}
+            return _fn
+
+        with mock.patch.object(quota_mod, "fetch_gemini_quota", side_effect=_make_fake("gemini")), mock.patch.object(
+            quota_mod, "fetch_codex_quota", side_effect=_make_fake("codex")
+        ), mock.patch.object(
+            quota_mod, "fetch_claude_quota", side_effect=_make_fake("claude")
+        ), mock.patch.object(
+            quota_mod, "fetch_deepseek_balance", side_effect=_make_fake("deepseek")
+        ):
+            svc = quota_mod.QuotaService(ttl_seconds=60, min_force_interval=15)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                futs = [pool.submit(svc.get_quotas, False) for _ in range(5)]
+                results = [f.result(timeout=5) for f in futs]
+
+            self.assertEqual(len(results), 5)
+            for res in results:
+                self.assertEqual(res["gemini"]["status"], "ok")
+            # Each upstream provider must only have been queried once across all 5 callers
+            self.assertEqual(calls, {"gemini": 1, "codex": 1, "claude": 1, "deepseek": 1})
+
+    def test_monitor_task_detail_and_log_humanizer(self) -> None:
+        import server as server_mod
+
+        # Verify raw JSON & truncated JSON worker logs become readable Chinese summaries
+        h_claude = server_mod._humanize_log_line(
+            '[out] {"duration_api_ms":287205,"stop_reason":"end_turn","total_cost_usd":1.0579,"usage":{"output_tokens":44446,"truncated'
+        )
+        self.assertIn("287.2s", h_claude)
+        self.assertIn("44,446", h_claude)
+        self.assertIn("$1.06", h_claude)
+        self.assertNotIn("[out]", h_claude)
+
+        h_codex_turn = server_mod._humanize_log_line(
+            '[out] {"type":"turn.completed","usage":{"input_tokens":52017,"output_tokens":170}}'
+        )
+        self.assertIn("本轮完成", h_codex_turn)
+        self.assertIn("52,017", h_codex_turn)
+
+        h_codex_msg = server_mod._humanize_log_line(
+            '[out] {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"分析完成，准备生成脚本'
+        )
+        self.assertIn("分析完成，准备生成脚本", h_codex_msg)
+        self.assertNotIn("[out]", h_codex_msg)
+
+        # Verify monitor_task_detail app-only tool returns full output, prompt & formatted logs
+        srv = server_mod.build_server(state_dir=self.state_dir)
+        from dispatcher.store import TaskStore
+
+        store = TaskStore(self.state_dir)
+        store.create_task(
+            "codex_demo1234",
+            {
+                "worker": "codex",
+                "label": "Demo Stylometry",
+                "working_dir": str(self.workspace),
+                "sandbox_mode": "workspace-write",
+                "status": "completed",
+                "prompt": "Compute sentence length stats",
+                "output": "## Summary\nMean length is 21.4 words.",
+                "files_touched": ["scripts/stylometry.py"],
+                "logs": [
+                    '[out] {"type":"turn.started"}',
+                    '[out] {"type":"turn.completed","usage":{"input_tokens":1000,"output_tokens":200}}',
+                ],
+            },
+        )
+        # Rebuild server so it reads the persisted task from state_dir
+        srv = server_mod.build_server(state_dir=self.state_dir)
+        resp = srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "monitor_task_detail", "arguments": {"task_id": "codex_demo1234"}},
+            }
+        )
+        assert resp is not None
+        sc = resp["result"]["structuredContent"]
+        self.assertEqual(sc["task_id"], "codex_demo1234")
+        self.assertEqual(sc["output"], "## Summary\nMean length is 21.4 words.")
+        self.assertEqual(sc["prompt"], "Compute sentence length stats")
+        self.assertEqual(sc["files_touched"], ["scripts/stylometry.py"])
+        self.assertEqual(sc["formatted_logs"][0], "开始思考与执行")
+        self.assertIn("本轮完成", sc["formatted_logs"][1])
+
+    def test_quota_guard_warning_and_auto_downgrade(self) -> None:
+        fake_quotas = {
+            "claude": {
+                "status": "ok",
+                "five_hour": {"used_percent": 86.0, "remaining_percent": 14.0, "resets_at": "2026-12-11T12:00:00Z"},
+                "weekly": {"used_percent": 20.0, "remaining_percent": 80.0, "resets_at": "2026-12-17T00:00:00Z"},
+                "fetched_at": "2026-12-11T10:00:00Z",
+            },
+            "codex": {
+                "status": "ok",
+                "five_hour": {"used_percent": 15.0, "remaining_percent": 85.0, "resets_at": "2026-12-11T12:00:00Z"},
+                "weekly": {"used_percent": 5.0, "remaining_percent": 95.0, "resets_at": "2026-12-17T00:00:00Z"},
+                "fetched_at": "2026-12-11T10:00:00Z",
+            },
+            "deepseek": {
+                "status": "ok",
+                "is_available": True,
+                "balances": [{"currency": "CNY", "total_balance": "320.00"}],
+                "fetched_at": "2026-12-11T10:00:00Z",
+            },
+        }
+
+        # 1. Warning (<20%): high -> medium automatically, recommends codex & deepseek
+        g_warn = quota_mod.evaluate_worker_quota(fake_quotas, "claude", requested_effort="high", auto_downgrade=True)
+        self.assertEqual(g_warn["level"], "warning")
+        self.assertTrue(g_warn["auto_downgraded"])
+        self.assertEqual(g_warn["downgraded_from"], "high")
+        self.assertEqual(g_warn["effective_effort"], "medium")
+        self.assertTrue(any("codex" in a for a in g_warn["alternative_workers"]))
+        self.assertTrue(any("deepseek" in a for a in g_warn["alternative_workers"]))
+
+        # 2. Warning with auto_downgrade=False: warns without changing effort
+        g_keep = quota_mod.evaluate_worker_quota(fake_quotas, "claude", requested_effort="high", auto_downgrade=False)
+        self.assertEqual(g_keep["level"], "warning")
+        self.assertFalse(g_keep["auto_downgraded"])
+        self.assertEqual(g_keep["effective_effort"], "high")
+
+        # 3. Critical (<=10%): medium -> low automatically
+        crit_quotas = {
+            **fake_quotas,
+            "claude": {
+                **fake_quotas["claude"],
+                "five_hour": {"used_percent": 92.0, "remaining_percent": 8.0, "resets_at": "2026-12-11T12:00:00Z"},
+            },
+        }
+        g_crit = quota_mod.evaluate_worker_quota(crit_quotas, "claude", requested_effort="medium", auto_downgrade=True)
+        self.assertEqual(g_crit["level"], "critical")
+        self.assertTrue(g_crit["auto_downgraded"])
+        self.assertEqual(g_crit["effective_effort"], "low")
+
+        # 4. End-to-end with DispatchManager + QuotaService: verifies actual CLI --effort is downgraded
+        claude_mock = """
+import json, sys
+args = sys.argv[1:]
+effort = args[args.index("--effort") + 1] if "--effort" in args else None
+print(json.dumps({
+    "session_id": "c-guard-1",
+    "result": f"ran_effort={effort}",
+    "is_error": False,
+    "total_cost_usd": 0.123,
+    "num_turns": 3,
+    "usage": {"input_tokens": 100, "cache_read_input_tokens": 900, "output_tokens": 250}
+}))
+"""
+        claude_bin = self._make_python_cmd_wrapper("mock_claude_guard", claude_mock)
+        svc = quota_mod.QuotaService(ttl_seconds=600, min_force_interval=15)
+        svc._cache = fake_quotas
+        svc._last_fetch = 1e18  # keep cache fresh so no subprocess refresh runs
+
+        with mock.patch.dict(os.environ, {"CLAUDE_BIN": str(claude_bin)}):
+            mgr = DispatchManager(self.state_dir, quota_service=svc)
+            res = mgr.dispatch_task(
+                worker="claude",
+                prompt="Audit architecture",
+                working_dir=str(self.workspace),
+                reasoning_effort="high",
+                wait_seconds=15,
+                auto_downgrade=True,
+            )
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["reasoning_effort"], "medium")
+            self.assertEqual(res["output"], "ran_effort=medium")
+            self.assertIn("quota_warning", res)
+            self.assertTrue(res["quota_guard"]["auto_downgraded"])
+
+        import server as server_mod
+
+        cost = server_mod._summarize_task_cost(mgr.store.get_task(res["task_id"]) or {})
+        self.assertEqual(cost["cost_usd"], 0.123)
+        self.assertEqual(cost["cache_hit_percent"], 90.0)
+        self.assertEqual(cost["turns_or_steps"], 3)
+
+    def test_blind_benchmark_e2e_and_leaderboard(self) -> None:
+        from dispatcher.benchmark import BenchmarkManager
+
+        claude_mock = """
+import json
+print(json.dumps({
+    "session_id": "bench-c-1",
+    "result": "Natural prose without stiff AI boilerplate. Concise and faithful to the physics.",
+    "is_error": False
+}))
+"""
+        codex_mock = """
+import json
+print(json.dumps({"type": "thread.started", "thread_id": "bench-x-1"}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Delve into this comprehensive tapestry of innovative methodology."}}))
+"""
+        claude_bin = self._make_python_cmd_wrapper("mock_bench_claude", claude_mock)
+        codex_bin = self._make_python_cmd_wrapper("mock_bench_codex", codex_mock)
+
+        seen_judge_prompts: list[str] = []
+
+        def fake_judge_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120) -> dict:
+            user_msg = next(m["content"] for m in reversed(payload["messages"]) if m.get("role") == "user")
+            seen_judge_prompts.append(user_msg)
+            # Identify which blind candidate produced the natural prose without knowing model names
+            winner = "Candidate A"
+            loser = "Candidate B"
+            if "=== Candidate B ===" in user_msg:
+                part_b = user_msg.split("=== Candidate B ===", 1)[1]
+                if "Natural prose without stiff AI boilerplate" in part_b:
+                    winner, loser = "Candidate B", "Candidate A"
+            verdict = {
+                "winner": winner,
+                "summary": f"{winner} 更自然且忠实原文，{loser} AI 腔较重。",
+                "evaluations": [
+                    {
+                        "candidate": winner,
+                        "overall_score": 9.2,
+                        "dimension_scores": {"自然度与去AI腔": 9.5, "学术表达精准度": 8.9},
+                        "strengths": ["措辞自然克制"],
+                        "weaknesses": ["可补充一条量化细节"],
+                    },
+                    {
+                        "candidate": loser,
+                        "overall_score": 6.8,
+                        "dimension_scores": {"自然度与去AI腔": 6.0, "学术表达精准度": 7.6},
+                        "strengths": ["结构完整"],
+                        "weaknesses": ["出现明显 AI 套话"],
+                    },
+                ],
+            }
+            return {
+                "usage": {"prompt_tokens": 300, "completion_tokens": 120, "total_tokens": 420},
+                "choices": [{"message": {"role": "assistant", "content": f"```json\n{json.dumps(verdict, ensure_ascii=False)}\n```"}}],
+            }
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CLAUDE_BIN": str(claude_bin),
+                "CODEX_BIN": str(codex_bin),
+                "DEEPSEEK_API_KEY": "sk-test-key",
+            },
+        ), mock.patch.object(deepseek_worker, "_chat_completion", side_effect=fake_judge_chat):
+            mgr = DispatchManager(self.state_dir)
+            bench = BenchmarkManager(self.state_dir, mgr)
+
+            r1 = bench.start_benchmark(
+                prompt="Polish this MREPT abstract sentence without AI clichés.",
+                working_dir=str(self.workspace),
+                category="academic_writing",
+                title="MREPT 去AI腔盲测 #1",
+                candidates=[
+                    {"worker": "claude", "reasoning_effort": "medium"},
+                    {"worker": "codex", "reasoning_effort": "medium"},
+                ],
+                rubric=["自然度与去AI腔", "学术表达精准度"],
+                judge_worker="deepseek",
+                judge_effort="high",
+                wait_seconds=30,
+            )
+            self.assertEqual(r1["status"], "completed")
+            # Regardless of random A/B assignment, claude:medium must be unblinded as the winner!
+            self.assertEqual(r1["winner_profile"], "claude:medium")
+            self.assertEqual(len(r1["results"]), 2)
+            self.assertEqual(r1["results"][0]["profile"], "claude:medium")
+            self.assertEqual(r1["results"][0]["overall_score"], 9.2)
+            self.assertEqual(r1["results"][1]["profile"], "codex:medium")
+            # Verify judge prompt strictly anonymized identities
+            self.assertEqual(len(seen_judge_prompts), 1)
+            self.assertIn("=== Candidate A ===", seen_judge_prompts[0])
+            self.assertIn("=== Candidate B ===", seen_judge_prompts[0])
+            self.assertNotIn("claude:medium", seen_judge_prompts[0])
+            self.assertNotIn("codex:medium", seen_judge_prompts[0])
+
+            # Check persisted leaderboard aggregation
+            board = bench.check_benchmark(category="academic_writing")
+            cat_stats = board["leaderboard"]["categories"]["academic_writing"]
+            self.assertEqual(cat_stats["rounds"], 1)
+            self.assertEqual(cat_stats["top_profile"], "claude:medium")
+            self.assertEqual(cat_stats["best_by_dimension"]["自然度与去AI腔"]["profile"], "claude:medium")
+            self.assertEqual(cat_stats["ranking"][0]["win_rate_percent"], 100.0)
+
+    def test_deepseek_soft_wrapup_and_readonly_reference_dirs(self) -> None:
+        ref_dir = self.base / "shared_templates"
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        (ref_dir / "style_template.md").write_text("# Golden Template\nKeep prose crisp.\n", encoding="utf-8")
+
+        seen_payloads: list[dict] = []
+        turns = [
+            # Step 1: read @ref1 & attempt illegal write into ref_dir
+            {
+                "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130},
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "c1",
+                                    "type": "function",
+                                    "function": {"name": "list_files", "arguments": json.dumps({"path": "@ref1"})},
+                                },
+                                {
+                                    "id": "c2",
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": json.dumps({"path": "@ref1/style_template.md"})},
+                                },
+                                {
+                                    "id": "c3",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": json.dumps({"path": str(ref_dir / "illegal.txt"), "content": "nope"}),
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ],
+            },
+            # Step 2 (penultimate step of max_steps=3): write workspace deliverable
+            {
+                "usage": {"prompt_tokens": 150, "completion_tokens": 35, "total_tokens": 185},
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "c4",
+                                    "type": "function",
+                                    "function": {"name": "write_file", "arguments": json.dumps({"path": "summary.md", "content": "Done.\n"})},
+                                }
+                            ],
+                        }
+                    }
+                ],
+            },
+            # Step 3 (final step): must receive tool_choice='none' and [BUDGET NOTICE] in prior tool message
+            {
+                "usage": {"prompt_tokens": 200, "completion_tokens": 50, "total_tokens": 250},
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "## Final Summary\nRead `@ref1/style_template.md` and wrote `summary.md`.",
+                        }
+                    }
+                ],
+            },
+        ]
+        idx = {"i": 0}
+
+        def fake_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120) -> dict:
+            seen_payloads.append(json.loads(json.dumps(payload)))
+            resp = turns[idx["i"]]
+            idx["i"] += 1
+            return resp
+
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test-key"}), mock.patch.object(
+            deepseek_worker, "_chat_completion", side_effect=fake_chat
+        ):
+            mgr = DispatchManager(self.state_dir)
+            res = mgr.dispatch_task(
+                worker="deepseek",
+                prompt="Inspect reference templates and produce summary.md",
+                working_dir=str(self.workspace),
+                max_steps=3,
+                read_only_dirs=[str(ref_dir)],
+                wait_seconds=15,
+            )
+            self.assertEqual(res["status"], "completed")
+            self.assertIn("Final Summary", res["output"])
+            self.assertNotIn("Reached max_steps", res["output"])
+            self.assertEqual(res["files_touched"], ["summary.md"])
+            # Reference directory must stay strictly read-only
+            self.assertFalse((ref_dir / "illegal.txt").exists())
+
+            # Verify step 1 read from @ref1 succeeded and step 2 injected [BUDGET NOTICE]
+            step2_msgs = seen_payloads[1]["messages"]
+            tool_contents_s1 = [m["content"] for m in step2_msgs if m.get("role") == "tool"]
+            self.assertTrue(any("@ref1/style_template.md" in c for c in tool_contents_s1))
+            self.assertTrue(any("Keep prose crisp." in c for c in tool_contents_s1))
+            self.assertTrue(any("Access denied" in c for c in tool_contents_s1))
+
+            # Verify final step forced tool_choice='none' and received budget wrap-up notice
+            self.assertEqual(seen_payloads[2]["tool_choice"], "none")
+            last_tool_msg = [m["content"] for m in seen_payloads[2]["messages"] if m.get("role") == "tool"][-1]
+            self.assertIn("[BUDGET NOTICE]", last_tool_msg)
 
 
 if __name__ == "__main__":

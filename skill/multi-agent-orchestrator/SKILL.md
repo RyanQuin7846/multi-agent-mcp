@@ -1,51 +1,98 @@
 ---
 name: multi-agent-orchestrator
 description: >-
-  Orchestrate parallel software development across Claude Code CLI, OpenAI Codex CLI,
-  and DeepSeek API using the multi-agent-dispatcher MCP server. Use when the user asks
-  Gemini to act as Tech Lead / Orchestrator and dispatch tasks directly to Claude, Codex,
-  and DeepSeek with git worktree isolation, tiered model/reasoning-effort control, and
-  same-thread review loops.
+  Orchestrate parallel software engineering, academic writing/polishing, scientific
+  plotting, blind A/B benchmarking, and Skill self-evolution across Claude Code CLI,
+  OpenAI Codex CLI, and DeepSeek API using the multi-agent-dispatcher MCP server.
+  Use when the user asks Gemini to act as Orchestrator / Tech Lead and dispatch tasks
+  with quota-aware tiering, git worktree isolation (for code), read-only reference
+  libraries (for writing/plotting), same-thread review loops, blind evaluation, and
+  post-task Skill refinement.
 ---
 
 # Multi-Agent Orchestrator SOP (Gemini 总控规范)
 
-当用户要求你作为总控（Orchestrator）调度 **Claude、Codex、DeepSeek** 协同开发时，严格遵循以下五步闭环：
+当用户要求你作为总控（Orchestrator）调度 **Claude、Codex、DeepSeek** 协同完成**软件开发**或**学术写作 / 科研绘图 / Skill 迭代**任务时，按场景选择对应模式并遵循闭环规范：
 
-## 1. 环境自检与契约冻结（串行）
-1. 首次派单前先调用 `agent_doctor`，确认可用执行器与默认模型/强度配置（若有缺失，立即告知用户或重分配）。
-2. 在派发任何代码修改前，先在主仓库产出并确认一份**单一事实来源契约**（例如 `CONTRACT.md`、`SPEC.md` 或项目已有规范文档），明确：
-   - 核心数据结构 / API 接口契约；
-   - 每个 Agent 的**目录所有权边界**（禁止越界修改其他 Agent 负责的文件）；
-   - 客观验收命令（如 `unittest` / `pytest` / `npm test` / `ruff`）。
+---
 
-## 2. 按特长与难度精准选档 + Worktree 隔离（并行）
+## 一、通用原则：额度感知、盲测数据驱动与参考库挂载
+
+1. **首次派单自检**：先调用 `agent_doctor` 确认各执行器就绪；若要按真实表现选主力，先调用 `check_benchmark(category=...)` 查看该类别已沉淀的**盲测能力矩阵**，优先把对应细分维度历史均分最高的执行位分配为该环节主力。
+2. **动态选档与自动降级**：
+   - `dispatch_task` / `revise_task` 已内置**额度感知预警与自动降级**（默认 `auto_downgrade=true`）：目标执行位 5h/周额度 `< 20%` 时会自动预警并把 `high`/`xhigh`/`max` 降档为 `medium`；`<= 10%` 时进一步降为 `low` 并推荐富裕执行位。
+   - 收到 `quota_warning` 时优先把后续任务分流给剩余额度更高的执行位；仅在必须高配的关键终审时显式传 `auto_downgrade=false`。
+3. **只读参考目录直连（免拷贝）**：涉及历史论文、样图库、文献模板或公共规范目录（含本地同步盘目录）时，直接通过 `read_only_dirs=[...]` 挂载给 Worker（DeepSeek 以 `@ref1/@ref2` 严格只读访问），不要把参考素材复制到每个 Worktree 里。
+
+| 执行器 (`worker`) | 常规任务（省额度） | 高难/关键任务（拉满质量） | 默认参考工位（有盲测数据时以榜单为准） |
+| :--- | :--- | :--- | :--- |
+| `claude` | `reasoning_effort="medium"`（可选 `model="sonnet"`） | `reasoning_effort="high"`（可选 `model="opus"`） | 架构/研究方案设计、学术写作主笔与叙事润色、核心重构、终审 |
+| `codex` | `reasoning_effort="medium"` | `reasoning_effort="high"`（极难可用 `xhigh`） | 独立后端/科研计算与绘图脚本、指标汇总、疑难 Bug 修复、边界测试 |
+| `deepseek` | `reasoning_effort="medium"`（`deepseek-chat`，工具调用稳且快） | `reasoning_effort="high"`（自动切 `deepseek-reasoner`） | 低成本批量脚本/单测（`medium`）；深度红队审计、盲测评委、数学/防泄露/去 AI 腔审查（`high` + `read-only`） |
+
+---
+
+## 二、模式 A：软件工程协同（五步闭环）
+
+### 1. 契约冻结（串行）
+在派发代码修改前，先在主仓库产出并确认一份**单一事实来源契约**（如 `CONTRACT.md` / `SPEC.md`），明确：
+- 核心数据结构 / API 接口契约；
+- 每个 Agent 的**目录所有权边界**（禁止越界修改他人负责的文件）；
+- 客观验收命令（如 `unittest` / `pytest` / `npm test` / `ruff`）。
+
+### 2. Worktree 隔离并行派单
 为每个并行写代码任务先调用 `worktree_create` 创建独立 Git Worktree 与分支，再使用 `dispatch_task(..., wait_seconds=0)` 并行派发。
 
-**务必按任务难度选择 `reasoning_effort` 与 `model`（避免全程高配烧光 5 小时/周额度）：**
+**派单提示词必须包含四要素**：
+1. **任务目标**：一句话说清交付物（派给 DeepSeek 且仓库有 `AGENTS.md` 时，首条要求先用 `read_file` 读取 `AGENTS.md`）。
+2. **必读契约**：列出契约文件与相关接口文件（外部只读资料走 `read_only_dirs`）。
+3. **修改边界**：明确允许修改的目录/文件，禁止越界。
+4. **验收标准**：具体检查项或测试命令。
 
-| 执行器 (`worker`) | 常规任务（省额度） | 高难/关键任务（拉满质量） | 典型工位 |
-| :--- | :--- | :--- | :--- |
-| `claude` | `reasoning_effort="medium"`（可选 `model="sonnet"`） | `reasoning_effort="high"`（可选 `model="opus"`） | 架构/研究方案设计、核心业务逻辑、复杂重构、架构终审 |
-| `codex` | `reasoning_effort="medium"` | `reasoning_effort="high"`（极难可用 `xhigh`） | 独立后端/科研脚本、指标汇总、疑难 Bug 修复、集成/边界测试 |
-| `deepseek` | `reasoning_effort="medium"`（自动用 `deepseek-chat`，工具调用稳且快） | `reasoning_effort="high"`（自动切 `deepseek-reasoner`） | 低成本批量 CRUD/脚本/基础单测（`medium`）；深度红队审计、泄露与数学漏洞审查（`high` + `read-only`） |
+### 3. 异步汇总与双轨复检
+1. 用 `check_task(task_id=..., wait_seconds=30)` 收集并行任务结果。
+2. 调用 `worktree_diff(worktree_path=...)` 做**越界检查**与**定量检查**（单测/lint/typecheck）。
+3. 高风险模块执行**异构交叉复检**：禁止写代码的 Agent 自审，用 `sandbox_mode="read-only"` 派给另一位 Agent（如 DeepSeek `high` 红队审计、Codex 查边界漏洞、Claude 审架构一致性）。
 
-**派单提示词模板（必须包含四要素）：**
-1. **任务目标**：一句话说清要交付什么（若派给 DeepSeek 且仓库有 `AGENTS.md`，首条强制要求先用 `read_file` 读取 `AGENTS.md`）。
-2. **必读契约**：列出契约文件路径与相关接口文件。
-3. **修改边界**：明确允许修改的目录/文件，禁止改动其他模块。
-4. **验收标准**：写明完成后需要满足的具体检查项或测试命令。
+### 4. 同线程返工
+复检不达标时，**务必调用 `revise_task(task_id=..., feedback=...)`** 原线程发回具体 diff 问题和报错日志修订（不要新开会话重讲背景），直到通过门禁。
 
-## 3. 异步汇总与双轨复检
-1. 使用 `check_task(task_id=..., wait_seconds=30)` 收集并行任务结果。
-2. 任务完成后，调用 `worktree_diff(worktree_path=...)` 检查实际改动：
-   - **越界检查**：是否修改了边界外的文件；
-   - **定量检查**：是否通过项目约定的单测 / lint / typecheck；
-   - **交叉语义复检（高风险模块）**：不要让写代码的 Agent 自己审自己，可用 `sandbox_mode="read-only"` 派给另一位 Agent（如 DeepSeek `high` 红队审计、Codex 查边界漏洞、Claude 审架构一致性）。
+### 5. 集成与清理
+向用户汇总各分支改动、验收结果与风险点，确认合并后调用 `worktree_cleanup` 清理临时 Worktree。
 
-## 4. 同线程返工（禁止新开会话重讲背景）
-复检发现问题时，**务必使用 `revise_task(task_id=..., feedback=...)`**，把具体的 diff 问题、报错日志和修改要求发回原线程修订（必要时可在返工轮次临时把 `reasoning_effort` 升到 `high`），直到通过所有验收门禁。
+---
 
-## 5. 集成与清理
-1. 向用户汇总各分支改动、验收结果与风险点，确认后合并分支；
-2. 合并完成后，调用 `worktree_cleanup` 清理临时 Worktree。
+## 三、模式 B：学术写作 / 科研绘图 / 方案审稿协同（免强制 Worktree）
+
+适用于论文写作与润色、实验方案定稿、科研图表仿绘/审校、PPT/本子打磨等**非多分支代码开发**场景（无需强建 Git Worktree）：
+
+1. **风格与事实契约**：先明确目标体裁、字数/版式要求、禁止编造的数据边界、以及要遵循的写作/绘图 Skill（如 `qin-academic-writing`）；通过 `read_only_dirs` 挂载历史论文、实验输出或样图库目录。
+2. **主笔生成（按榜单选型）**：查 `check_benchmark(category=...)` 选出该类别均分最高的模型/档位作为主笔产出初稿（绘图脚本优先派给 Codex，叙事与润色优先看盲测榜单）。
+3. **异构红队审校（专治防御性写作 / AI 腔 / 图表瑕疵）**：
+   - 派发给**与主笔不同家族的模型**（`sandbox_mode="read-only"`，推荐 `deepseek` `high` 或另一订阅模型）执行红队审计，重点核查：
+     - **去防御性写作**：是否堆砌空洞免责套话、过度保守削弱核心贡献、或出现“delve / comprehensive tapestry”等 AI 腔；
+     - **数据忠实度**：文中数字、结论、公式符号是否与真实实验结果/源数据逐一对齐；
+     - **图表规范**（绘图任务）：字号、图例遮挡、色盲友好配色、坐标轴单位与量纲。
+4. **同线程收敛返工**：将红队审计的具体问题清单通过 `revise_task(task_id=..., feedback=...)` 发回主笔原线程收敛修订，避免重头重写引入新偏差。
+
+---
+
+## 四、盲测选型（Blind A/B Benchmark）与能力矩阵沉淀
+
+当需要用客观数据判断“在自己的某类任务上，到底哪个模型/哪一档在哪个细分维度最强”时：
+1. 调用 `blind_benchmark(prompt=..., working_dir=..., category=..., candidates=[...], rubric=[...])`：
+   - 并发执行 2~6 个候选（可跨家族或同家族比不同 `model`/`reasoning_effort`，默认 `read-only` 避免互相写冲突）；
+   - 系统自动随机打乱并匿名成 `Candidate A/B/C`，由独立评委（默认 `deepseek-reasoner` 只读）按维度盲评打分后自动揭晓真身并写入 `.state/benchmarks.json`。
+2. 连续 2~5 轮不同真实样本后，调用 `check_benchmark(category=...)`（或在右侧 **Agent Monitor → 盲测能力榜**）查看按类别和细分维度沉淀的胜率与均分矩阵，据此更新后续默认派单分工。
+
+---
+
+## 五、Skill 自进化闭环（每次关键任务或盲测后）
+
+Skill 不是一劳永逸的静态提示词。每次完成重要交付、红队复检或盲测后，执行一次轻量 **Skill 复盘**：
+1. **提炼可复用的失败模式或高分经验（最多 1~3 条）**：
+   - 例如：人工/红队指出的共性问题（“仿绘图默认字号小于 9pt 看不清”“英文摘要易出现过度防御性从句”），或盲测榜单持续验证的分工规律（“某类别下 Claude 在去 AI 腔领先 Codex +1.4 分，Codex 在 LaTeX 指标脚本更稳”）。
+   - 过滤掉一次性偶发上下文，只保留**跨任务可复用的硬规则**。
+2. **先建议、后落盘（严禁静默改写）**：
+   - 在向用户交付结果时，附带一份简短的 **「Skill 进化建议」**（指明建议更新哪份 `SKILL.md`，例如 `qin-academic-writing` 或 `multi-agent-orchestrator`，以及精确要新增/修订的 1~3 条规则）。
+   - **经用户确认后**，用最小增量 edit 精准写入对应 `SKILL.md`（并避免重复堆砌导致提示词膨胀），形成“实战发现缺陷 → 盲测验证规律 → 沉淀回 Skill → 下一轮协同更强”的正循环。

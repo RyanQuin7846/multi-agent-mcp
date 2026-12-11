@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .quota import QuotaService, evaluate_worker_quota, extract_worker_quota_point
 from .store import TaskStore
 from .workers.base import WorkerResult
 from .workers.claude_worker import check_claude_health, run_claude_task
@@ -46,8 +47,9 @@ def _git_status_files(working_dir: Path) -> list[str]:
 class DispatchManager:
     """Runs Claude, Codex, and DeepSeek tasks asynchronously with persistent state."""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, quota_service: QuotaService | None = None) -> None:
         self.store = TaskStore(state_dir)
+        self.quota_service = quota_service
         self._lock = threading.RLock()
         self._events: dict[str, threading.Event] = {}
         self._cancel_events: dict[str, threading.Event] = {}
@@ -66,6 +68,45 @@ class DispatchManager:
             },
         }
 
+    def _apply_quota_guard(
+        self,
+        worker: str,
+        requested_effort: str | None,
+        auto_downgrade: bool,
+    ) -> tuple[str | None, dict[str, Any] | None, dict[str, Any] | None]:
+        """Inspect cached quota without blocking; downgrade effort if low and return guard + pre-task point."""
+        if self.quota_service is None:
+            return requested_effort, None, None
+        quotas = self.quota_service.get_cached_quotas()
+        if quotas is None:
+            self.quota_service.trigger_background_refresh()
+            return requested_effort, None, None
+        if float(quotas.get("cache_age_seconds") or 0) >= self.quota_service.ttl_seconds:
+            self.quota_service.trigger_background_refresh()
+        guard = evaluate_worker_quota(
+            quotas=quotas,
+            worker=worker,
+            requested_effort=requested_effort,
+            auto_downgrade=auto_downgrade,
+        )
+        point = extract_worker_quota_point(quotas, worker)
+        if guard.get("level") == "ok":
+            return requested_effort, None, point
+        return guard.get("effective_effort"), guard, point
+
+    @staticmethod
+    def _validate_read_only_dirs(read_only_dirs: list[str] | None) -> list[Path]:
+        validated: list[Path] = []
+        for raw in read_only_dirs or []:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            p = Path(raw).resolve()
+            if not p.exists() or not p.is_dir():
+                raise ValueError(f"read_only_dir does not exist or is not a directory: {p}")
+            if p not in validated:
+                validated.append(p)
+        return validated
+
     def dispatch_task(
         self,
         worker: str,
@@ -77,6 +118,9 @@ class DispatchManager:
         task_label: str | None = None,
         wait_seconds: int = 25,
         timeout_seconds: int = 900,
+        auto_downgrade: bool = True,
+        max_steps: int | None = None,
+        read_only_dirs: list[str] | None = None,
     ) -> dict[str, Any]:
         w = worker.strip().lower()
         if w not in VALID_WORKERS:
@@ -95,6 +139,15 @@ class DispatchManager:
         if not cwd.exists() or not cwd.is_dir():
             raise ValueError(f"working_dir does not exist or is not a directory: {cwd}")
 
+        validated_refs = self._validate_read_only_dirs(read_only_dirs)
+        effective_max_steps = max(3, min(100, int(max_steps))) if max_steps is not None else None
+
+        effective_effort, quota_guard, quota_before = self._apply_quota_guard(
+            worker=w,
+            requested_effort=norm_effort,
+            auto_downgrade=auto_downgrade,
+        )
+
         task_id = f"{w}_{uuid.uuid4().hex[:8]}"
         self.store.create_task(
             task_id,
@@ -102,9 +155,15 @@ class DispatchManager:
                 "worker": w,
                 "label": task_label or task_id,
                 "working_dir": str(cwd),
+                "read_only_dirs": [str(p) for p in validated_refs],
+                "max_steps": effective_max_steps,
                 "sandbox_mode": sandbox_mode,
                 "model": model,
-                "reasoning_effort": norm_effort,
+                "reasoning_effort": effective_effort,
+                "requested_effort": norm_effort,
+                "quota_guard": quota_guard,
+                "quota_before": quota_before,
+                "quota_after": None,
                 "status": "running",
                 "session_id": None,
                 "prompt": prompt,
@@ -115,6 +174,8 @@ class DispatchManager:
                 "files_touched": [],
             },
         )
+        if quota_guard and quota_guard.get("message"):
+            self.store.append_log(task_id, f"[quota] {quota_guard['message']}")
         return self._launch_round(
             task_id=task_id,
             worker=w,
@@ -122,10 +183,12 @@ class DispatchManager:
             cwd=cwd,
             session_id=None,
             model=model,
-            reasoning_effort=norm_effort,
+            reasoning_effort=effective_effort,
             sandbox_mode=sandbox_mode,
             wait_seconds=wait_seconds,
             timeout_seconds=timeout_seconds,
+            max_steps=effective_max_steps,
+            read_only_dirs=validated_refs,
         )
 
     def revise_task(
@@ -137,6 +200,9 @@ class DispatchManager:
         sandbox_mode: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        auto_downgrade: bool = True,
+        max_steps: int | None = None,
+        read_only_dirs: list[str] | None = None,
     ) -> dict[str, Any]:
         """Same-thread revision: resume the original worker session with orchestrator review feedback."""
         task = self.store.get_task(task_id)
@@ -159,9 +225,23 @@ class DispatchManager:
                 raise ValueError(
                     f"Unsupported reasoning_effort '{reasoning_effort}'. Must be one of: {sorted(VALID_REASONING_EFFORTS)}"
                 )
-            effective_effort = norm_effort
+            requested_effort = norm_effort
         else:
-            effective_effort = task.get("reasoning_effort")
+            requested_effort = task.get("reasoning_effort")
+
+        effective_max_steps = (
+            max(3, min(100, int(max_steps)))
+            if max_steps is not None
+            else task.get("max_steps")
+        )
+        raw_refs = read_only_dirs if read_only_dirs is not None else (task.get("read_only_dirs") or [])
+        validated_refs = self._validate_read_only_dirs(raw_refs)
+
+        effective_effort, quota_guard, quota_before = self._apply_quota_guard(
+            worker=task["worker"],
+            requested_effort=requested_effort,
+            auto_downgrade=auto_downgrade,
+        )
         next_round = int(task.get("rounds") or 1) + 1
 
         self.store.update_task(
@@ -172,9 +252,16 @@ class DispatchManager:
             sandbox_mode=effective_sandbox,
             model=effective_model,
             reasoning_effort=effective_effort,
+            requested_effort=requested_effort,
+            max_steps=effective_max_steps,
+            read_only_dirs=[str(p) for p in validated_refs],
+            quota_guard=quota_guard,
+            quota_before=quota_before or task.get("quota_before"),
             error=None,
         )
         self.store.append_log(task_id, f"[orchestrator] starting revision round {next_round}")
+        if quota_guard and quota_guard.get("message"):
+            self.store.append_log(task_id, f"[quota] {quota_guard['message']}")
 
         return self._launch_round(
             task_id=task_id,
@@ -187,6 +274,8 @@ class DispatchManager:
             sandbox_mode=effective_sandbox,
             wait_seconds=wait_seconds,
             timeout_seconds=timeout_seconds,
+            max_steps=effective_max_steps,
+            read_only_dirs=validated_refs,
         )
 
     def _launch_round(
@@ -201,6 +290,8 @@ class DispatchManager:
         sandbox_mode: str,
         wait_seconds: int,
         timeout_seconds: int,
+        max_steps: int | None = None,
+        read_only_dirs: list[Path] | None = None,
     ) -> dict[str, Any]:
         done_event = threading.Event()
         cancel_event = threading.Event()
@@ -211,12 +302,22 @@ class DispatchManager:
         def _on_log(line: str) -> None:
             self.store.append_log(task_id, line)
 
+        ref_dirs = list(read_only_dirs or [])
+        cli_prompt = prompt
+        if ref_dirs and worker in ("claude", "codex"):
+            ref_list = "\n".join(f"- {p}" for p in ref_dirs)
+            cli_prompt = (
+                f"{prompt}\n\n"
+                "[Read-only reference directories (do NOT modify files inside these paths)]:\n"
+                f"{ref_list}"
+            )
+
         def _runner() -> None:
             started = time.monotonic()
             try:
                 if worker == "claude":
                     res = run_claude_task(
-                        prompt=prompt,
+                        prompt=cli_prompt,
                         working_dir=cwd,
                         cancel_event=cancel_event,
                         session_id=session_id,
@@ -228,7 +329,7 @@ class DispatchManager:
                     )
                 elif worker == "codex":
                     res = run_codex_task(
-                        prompt=prompt,
+                        prompt=cli_prompt,
                         working_dir=cwd,
                         cancel_event=cancel_event,
                         session_id=session_id,
@@ -248,6 +349,8 @@ class DispatchManager:
                         model=model,
                         reasoning_effort=reasoning_effort,
                         sandbox_mode=sandbox_mode,
+                        max_steps=max_steps,
+                        read_only_dirs=ref_dirs,
                         on_log=_on_log,
                     )
                 else:
@@ -256,6 +359,11 @@ class DispatchManager:
                 elapsed = round(time.monotonic() - started, 2)
                 git_files = _git_status_files(cwd)
                 status = "cancelled" if cancel_event.is_set() else ("completed" if res.ok else "failed")
+                quota_after = (
+                    extract_worker_quota_point(self.quota_service.get_cached_quotas(), worker)
+                    if self.quota_service is not None
+                    else None
+                )
                 self.store.update_task(
                     task_id,
                     status=status,
@@ -263,10 +371,13 @@ class DispatchManager:
                     output=res.output,
                     error=res.error,
                     usage=res.usage,
+                    quota_after=quota_after,
                     elapsed_seconds=elapsed,
                     git_status=git_files,
                     files_touched=res.files_touched,
                 )
+                if self.quota_service is not None:
+                    self.quota_service.trigger_background_refresh()
             except Exception as exc:  # noqa: BLE001
                 elapsed = round(time.monotonic() - started, 2)
                 self.store.update_task(
@@ -359,6 +470,10 @@ class DispatchManager:
             "git_status": task.get("git_status"),
             "recent_logs": (task.get("logs") or [])[-15:],
         }
+        if task.get("quota_guard"):
+            guard = task["quota_guard"]
+            view["quota_warning"] = guard.get("message")
+            view["quota_guard"] = guard
         if task.get("status") == "running":
             view["hint"] = "Task is still running asynchronously. Call check_task(task_id=..., wait_seconds=30) to poll without blocking."
         return view

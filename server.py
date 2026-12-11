@@ -7,7 +7,9 @@ Zero third-party Python dependencies (pure Python 3.10+ stdlib).
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from dispatcher import __version__
+from dispatcher.benchmark import BenchmarkManager
 from dispatcher.manager import DispatchManager
 from dispatcher.mcp_protocol import StdioMCPServer, ToolResult
 from dispatcher.quota import QuotaService
@@ -39,6 +42,198 @@ def _load_monitor_html() -> str:
         f"<p>Expected bundle at: <code>{path}</code></p>"
         "</body></html>"
     )
+
+
+def _humanize_log_line(line: str) -> str:
+    """Convert raw worker stdout/stderr JSON lines into concise, human-readable status text."""
+    s = (line or "").strip()
+    if not s:
+        return ""
+
+    if s.startswith("[out]"):
+        raw = s[5:].strip()
+        if raw.startswith("{"):
+            parsed: dict[str, Any] | None = None
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except json.JSONDecodeError:
+                parsed = None
+
+            if parsed is not None:
+                ev_type = parsed.get("type")
+                if ev_type == "thread.started":
+                    return "会话已建立"
+                if ev_type == "turn.started":
+                    return "开始思考与执行"
+                if ev_type == "turn.completed":
+                    u = parsed.get("usage") or {}
+                    in_tok = u.get("input_tokens")
+                    out_tok = u.get("output_tokens")
+                    parts = []
+                    if in_tok is not None:
+                        parts.append(f"输入 {int(in_tok):,}")
+                    if out_tok is not None:
+                        parts.append(f"输出 {int(out_tok):,}")
+                    return f"本轮完成（{' · '.join(parts)} tok）" if parts else "本轮完成"
+                if ev_type in ("item.completed", "item.started"):
+                    item = parsed.get("item") or {}
+                    itype = item.get("type")
+                    if itype == "agent_message" and item.get("text"):
+                        txt = " ".join(str(item["text"]).split())
+                        return f"💬 {txt[:160]}"
+                    if itype == "command_execution" and item.get("command"):
+                        cmd = " ".join(str(item["command"]).split())
+                        return f"⚙️ 执行命令: {cmd[:140]}"
+                    if itype == "reasoning":
+                        return "💭 推理分析中..."
+                    if itype == "file_change":
+                        return "📝 修改文件"
+                if "duration_api_ms" in parsed or "total_cost_usd" in parsed:
+                    parts = []
+                    if parsed.get("duration_api_ms") is not None:
+                        parts.append(f"API {round(float(parsed['duration_api_ms']) / 1000, 1)}s")
+                    u = parsed.get("usage") or {}
+                    if u.get("output_tokens") is not None:
+                        parts.append(f"输出 {int(u['output_tokens']):,} tok")
+                    if parsed.get("total_cost_usd") is not None:
+                        parts.append(f"${float(parsed['total_cost_usd']):.2f}")
+                    return f"执行完成（{' · '.join(parts)}）" if parts else "执行完成"
+
+            # Fallback regex extraction for truncated JSON log lines
+            m_text = re.search(r'"type"\s*:\s*"agent_message".*?"text"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+            if m_text:
+                try:
+                    txt = json.loads(f'"{m_text.group(1)}"')
+                except json.JSONDecodeError:
+                    txt = m_text.group(1)
+                return f"💬 {' '.join(txt.split())[:160]}"
+            m_cmd = re.search(r'"type"\s*:\s*"command_execution".*?"command"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+            if m_cmd:
+                try:
+                    cmd = json.loads(f'"{m_cmd.group(1)}"')
+                except json.JSONDecodeError:
+                    cmd = m_cmd.group(1)
+                return f"⚙️ 执行命令: {' '.join(cmd.split())[:140]}"
+            if '"duration_api_ms"' in raw or '"total_cost_usd"' in raw:
+                parts = []
+                m_ms = re.search(r'"duration_api_ms"\s*:\s*(\d+)', raw)
+                if m_ms:
+                    parts.append(f"API {round(int(m_ms.group(1)) / 1000, 1)}s")
+                m_out = re.search(r'"output_tokens"\s*:\s*(\d+)', raw)
+                if m_out:
+                    parts.append(f"输出 {int(m_out.group(1)):,} tok")
+                m_cost = re.search(r'"total_cost_usd"\s*:\s*([0-9.]+)', raw)
+                if m_cost:
+                    parts.append(f"${float(m_cost.group(1)):.2f}")
+                return f"执行完成（{' · '.join(parts)}）" if parts else "执行完成"
+            if '"turn.completed"' in raw:
+                return "本轮执行完成"
+
+    if s.startswith("[err]"):
+        return f"⚠️ {s[5:].strip()[:160]}"
+    if s.startswith("[quota]"):
+        return f"⚡ 额度保护: {s[7:].strip()[:180]}"
+    return s[:180]
+
+
+def _summarize_task_cost(t: dict[str, Any]) -> dict[str, Any]:
+    """Compute a clean per-task cost & token review summary for the Monitor UI."""
+    usage = t.get("usage") or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    worker = str(t.get("worker") or "")
+    in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+    out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+    cache_read = int(usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens") or 0)
+    cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+    out_details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
+    thinking = int(usage.get("reasoning_output_tokens") or out_details.get("thinking_tokens") or 0)
+
+    total_in = in_tok + cache_create + cache_read if worker == "claude" else in_tok
+    cache_hit_pct = round((cache_read / total_in) * 100.0, 1) if total_in > 0 and cache_read > 0 else None
+
+    cost_usd = float(usage["total_cost_usd"]) if isinstance(usage.get("total_cost_usd"), (int, float)) else None
+    est_cny: float | None = None
+    if worker == "deepseek" and (in_tok > 0 or out_tok > 0):
+        # Approximate DeepSeek official CNY pricing (chat ~2/8 CNY per 1M, reasoner ~4/16 CNY per 1M)
+        model_name = str(t.get("model") or "").lower()
+        effort = str(t.get("reasoning_effort") or "").lower()
+        is_reasoner = "reasoner" in model_name or (not model_name and effort in ("high", "xhigh", "max"))
+        in_rate = 4.0 if is_reasoner else 2.0
+        out_rate = 16.0 if is_reasoner else 8.0
+        est_cny = round((in_tok * in_rate + out_tok * out_rate) / 1_000_000.0, 4)
+
+    q_before = t.get("quota_before") if isinstance(t.get("quota_before"), dict) else None
+    q_after = t.get("quota_after") if isinstance(t.get("quota_after"), dict) else None
+    five_hour_delta: float | None = None
+    if (
+        q_before
+        and q_after
+        and isinstance(q_before.get("five_hour_remaining"), (int, float))
+        and isinstance(q_after.get("five_hour_remaining"), (int, float))
+    ):
+        diff = round(float(q_before["five_hour_remaining"]) - float(q_after["five_hour_remaining"]), 1)
+        if diff >= 0:
+            five_hour_delta = diff
+
+    return {
+        "input_tokens": total_in,
+        "output_tokens": out_tok,
+        "cache_read_tokens": cache_read,
+        "cache_hit_percent": cache_hit_pct,
+        "thinking_tokens": thinking,
+        "turns_or_steps": usage.get("num_turns") or usage.get("steps"),
+        "cost_usd": round(cost_usd, 4) if cost_usd is not None else None,
+        "estimated_cny": est_cny,
+        "five_hour_delta_percent": five_hour_delta,
+    }
+
+
+def _make_output_preview(output: str | None, max_chars: int = 200) -> str:
+    if not output:
+        return ""
+    for raw_line in output.splitlines():
+        cleaned = raw_line.strip().lstrip("#*-•> ").strip()
+        if cleaned:
+            if len(cleaned) > max_chars:
+                return cleaned[: max_chars - 1] + "…"
+            return cleaned
+    compact = " ".join(output.split())
+    return (compact[: max_chars - 1] + "…") if len(compact) > max_chars else compact
+
+
+def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
+    raw_logs = t.get("logs") or []
+    return {
+        "task_id": t.get("task_id"),
+        "worker": t.get("worker"),
+        "label": t.get("label"),
+        "status": t.get("status"),
+        "rounds": t.get("rounds"),
+        "model": t.get("model"),
+        "reasoning_effort": t.get("reasoning_effort"),
+        "sandbox_mode": t.get("sandbox_mode"),
+        "working_dir": t.get("working_dir"),
+        "session_id": t.get("session_id"),
+        "elapsed_seconds": t.get("elapsed_seconds"),
+        "created_at": t.get("created_at"),
+        "updated_at": t.get("updated_at"),
+        "prompt": t.get("prompt") or "",
+        "last_feedback": t.get("last_feedback") or "",
+        "output": t.get("output") or "",
+        "error": t.get("error"),
+        "usage": t.get("usage") or {},
+        "cost_summary": _summarize_task_cost(t),
+        "quota_guard": t.get("quota_guard"),
+        "quota_before": t.get("quota_before"),
+        "quota_after": t.get("quota_after"),
+        "files_touched": t.get("files_touched") or [],
+        "git_status": t.get("git_status") or [],
+        "formatted_logs": [_humanize_log_line(x) for x in raw_logs],
+        "raw_logs": raw_logs,
+    }
 
 
 def _format_quota_summary(snapshot: dict[str, Any]) -> str:
@@ -92,34 +287,55 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
         os.environ.get("MULTI_AGENT_STATE_DIR", str(ROOT_DIR / ".state"))
     ).resolve()
 
-    manager = DispatchManager(state_dir=resolved_state)
     quota_service = QuotaService(ttl_seconds=90, min_force_interval=20)
+    manager = DispatchManager(state_dir=resolved_state, quota_service=quota_service)
+    benchmark_manager = BenchmarkManager(state_dir=resolved_state, dispatch_manager=manager)
     server = StdioMCPServer(name="multi-agent-dispatcher", version=__version__)
 
     def _build_snapshot(force_refresh: bool = False) -> dict[str, Any]:
         quotas = quota_service.get_quotas(force_refresh=force_refresh)
         recent = manager.store.list_tasks(limit=25)
-        tasks_view = [
-            {
-                "task_id": t.get("task_id"),
-                "worker": t.get("worker"),
-                "label": t.get("label"),
-                "status": t.get("status"),
-                "rounds": t.get("rounds"),
-                "model": t.get("model"),
-                "reasoning_effort": t.get("reasoning_effort"),
-                "sandbox_mode": t.get("sandbox_mode"),
-                "elapsed_seconds": t.get("elapsed_seconds"),
-                "updated_at": t.get("updated_at"),
-                "files_touched": t.get("files_touched") or [],
-                "error": t.get("error"),
-                "recent_logs": (t.get("logs") or [])[-4:],
-            }
-            for t in recent
+        tasks_view = []
+        for t in recent:
+            raw_logs = t.get("logs") or []
+            out_preview = _make_output_preview(t.get("output"))
+            formatted_tail = [_humanize_log_line(x) for x in raw_logs[-4:]]
+            last_activity = ""
+            for item in reversed(formatted_tail):
+                if item:
+                    last_activity = item
+                    break
+            tasks_view.append(
+                {
+                    "task_id": t.get("task_id"),
+                    "worker": t.get("worker"),
+                    "label": t.get("label"),
+                    "status": t.get("status"),
+                    "rounds": t.get("rounds"),
+                    "model": t.get("model"),
+                    "reasoning_effort": t.get("reasoning_effort"),
+                    "sandbox_mode": t.get("sandbox_mode"),
+                    "elapsed_seconds": t.get("elapsed_seconds"),
+                    "updated_at": t.get("updated_at"),
+                    "files_touched": t.get("files_touched") or [],
+                    "error": t.get("error"),
+                    "quota_guard": t.get("quota_guard"),
+                    "cost_summary": _summarize_task_cost(t),
+                    "has_output": bool((t.get("output") or "").strip()),
+                    "output_preview": out_preview,
+                    "activity_preview": last_activity,
+                    "recent_logs": raw_logs[-4:],
+                }
+            )
+        recent_benchmarks = [
+            BenchmarkManager.format_summary(b)
+            for b in benchmark_manager.store.list_recent(limit=12)
         ]
         return {
             "quotas": quotas,
             "tasks": tasks_view,
+            "benchmarks": recent_benchmarks,
+            "leaderboard": benchmark_manager.get_leaderboard(),
             "defaults": {
                 "claude_model": os.environ.get("CLAUDE_MODEL") or "(CLI default)",
                 "claude_effort": os.environ.get("CLAUDE_EFFORT") or "(CLI default)",
@@ -186,6 +402,46 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
         handler=lambda args: (
             lambda snap: ToolResult(text="ok", structured_content=snap)
         )(_build_snapshot(force_refresh=bool(args.get("force_refresh", False)))),
+    )
+
+    server.register_tool(
+        name="monitor_task_detail",
+        title="Inspect Task Detail",
+        description="Internal app-only tool to fetch full output, prompt, usage, files, and readable logs for a task.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Task ID to inspect."},
+            },
+            "required": ["task_id"],
+        },
+        meta={"ui": {"visibility": ["app"]}},
+        handler=lambda args: (
+            (lambda t: ToolResult(text="ok", structured_content=_build_task_detail(t)) if t else ToolResult(text=f"Task not found: {args['task_id']}", is_error=True))(
+                manager.store.get_task(args["task_id"])
+            )
+        ),
+    )
+
+    server.register_tool(
+        name="monitor_benchmark_detail",
+        title="Inspect Blind Benchmark Detail",
+        description="Internal app-only tool to fetch full blind benchmark scores, judge verdict, and candidate outputs.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "benchmark_id": {"type": "string", "description": "Benchmark ID to inspect."},
+            },
+            "required": ["benchmark_id"],
+        },
+        meta={"ui": {"visibility": ["app"]}},
+        handler=lambda args: (
+            (
+                lambda b: ToolResult(text="ok", structured_content=BenchmarkManager.format_view(b))
+                if b
+                else ToolResult(text=f"Benchmark not found: {args['benchmark_id']}", is_error=True)
+            )(benchmark_manager.store.get(args["benchmark_id"]))
+        ),
     )
 
     server.register_tool(
@@ -346,6 +602,28 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
                     "type": "integer",
                     "description": "Hard worker timeout in seconds (default 900).",
                 },
+                "auto_downgrade": {
+                    "type": "boolean",
+                    "description": (
+                        "Automatically downgrade reasoning_effort when the target worker's cached 5h/weekly quota is low "
+                        "(<20% downgrades high/xhigh/max->medium; <=10% also downgrades medium->low). Default true."
+                    ),
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "description": (
+                        "Optional max tool-loop steps for DeepSeek worker (default 40, range 3-100). "
+                        "Final step automatically forces a structured summary so output is never lost."
+                    ),
+                },
+                "read_only_dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional absolute paths to external read-only reference directories (e.g., figure libraries, "
+                        "literature templates, shared specs). DeepSeek mounts them as @ref1/@ref2 strictly read-only."
+                    ),
+                },
             },
             "required": ["worker", "prompt", "working_dir"],
         },
@@ -359,6 +637,9 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             task_label=args.get("task_label"),
             wait_seconds=int(args["wait_seconds"]) if "wait_seconds" in args else 25,
             timeout_seconds=int(args.get("timeout_seconds") or 900),
+            auto_downgrade=bool(args["auto_downgrade"]) if "auto_downgrade" in args else True,
+            max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
+            read_only_dirs=args.get("read_only_dirs"),
         ),
     )
 
@@ -385,6 +666,19 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
                     "enum": ["low", "medium", "high", "xhigh", "max"],
                     "description": "Optional reasoning effort override for this revision round.",
                 },
+                "auto_downgrade": {
+                    "type": "boolean",
+                    "description": "Automatically downgrade reasoning_effort when target worker quota is low (default true).",
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "description": "Optional max tool-loop steps override for DeepSeek revision (range 3-100).",
+                },
+                "read_only_dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional read-only reference directories override for this revision round.",
+                },
             },
             "required": ["task_id", "feedback"],
         },
@@ -395,6 +689,9 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             sandbox_mode=args.get("sandbox_mode"),
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
+            auto_downgrade=bool(args["auto_downgrade"]) if "auto_downgrade" in args else True,
+            max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
+            read_only_dirs=args.get("read_only_dirs"),
         ),
     )
 
@@ -430,6 +727,113 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             "required": ["task_id"],
         },
         handler=lambda args: manager.cancel_task(task_id=args["task_id"]),
+    )
+
+    server.register_tool(
+        name="blind_benchmark",
+        description=(
+            "Run an anonymized blind A/B/C benchmark across 2-6 worker/model/effort candidates on the same task, "
+            "cryptographically shuffle outputs into Candidate A/B/C, have a blind judge (default deepseek-reasoner) "
+            "score every rubric dimension objectively, then unblind and save to the persistent capability leaderboard."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Identical task prompt sent to all blind candidates."},
+                "working_dir": {"type": "string", "description": "Absolute directory where candidates read context."},
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Task domain category for leaderboard aggregation (e.g. 'academic_writing', 'writing', "
+                        "'code', 'review', 'plotting', or a custom domain tag)."
+                    ),
+                },
+                "title": {"type": "string", "description": "Optional short human-readable benchmark title."},
+                "candidates": {
+                    "type": "array",
+                    "description": (
+                        "Optional list of 2-6 candidate specs (default: claude medium, codex medium, deepseek medium). "
+                        "Each item: {worker: 'claude'|'codex'|'deepseek', model?: string, reasoning_effort?: string}."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "worker": {"type": "string", "enum": ["claude", "codex", "deepseek"]},
+                            "model": {"type": "string"},
+                            "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
+                        },
+                        "required": ["worker"],
+                    },
+                },
+                "rubric": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional evaluation dimensions (auto-selected from category if omitted).",
+                },
+                "judge_worker": {
+                    "type": "string",
+                    "enum": ["claude", "codex", "deepseek"],
+                    "description": "Blind judge worker (default 'deepseek').",
+                },
+                "judge_model": {"type": "string", "description": "Optional judge model override."},
+                "judge_effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "xhigh", "max"],
+                    "description": "Blind judge reasoning effort (default 'high' -> deepseek-reasoner).",
+                },
+                "sandbox_mode": {
+                    "type": "string",
+                    "enum": ["read-only", "workspace-write", "full-access"],
+                    "description": "Sandbox mode for candidates (default 'read-only' to avoid file conflicts).",
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "Seconds to wait before returning asynchronously (0 for immediate return; default 25, max 120).",
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": "Per-phase timeout in seconds (default 600).",
+                },
+            },
+            "required": ["prompt", "working_dir"],
+        },
+        handler=lambda args: benchmark_manager.start_benchmark(
+            prompt=args["prompt"],
+            working_dir=args["working_dir"],
+            category=args.get("category") or "general",
+            title=args.get("title"),
+            candidates=args.get("candidates"),
+            rubric=args.get("rubric"),
+            judge_worker=args.get("judge_worker") or "deepseek",
+            judge_model=args.get("judge_model"),
+            judge_effort=args.get("judge_effort") or "high",
+            sandbox_mode=args.get("sandbox_mode") or "read-only",
+            wait_seconds=int(args["wait_seconds"]) if "wait_seconds" in args else 25,
+            timeout_seconds=int(args.get("timeout_seconds") or 600),
+        ),
+    )
+
+    server.register_tool(
+        name="check_benchmark",
+        description=(
+            "Check status and unblinded scores of a specific benchmark_id (with optional wait_seconds), "
+            "or omit benchmark_id to inspect the aggregated per-category capability leaderboard across all blind rounds."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "benchmark_id": {"type": "string", "description": "Benchmark ID to inspect (omit for leaderboard + recent list)."},
+                "category": {"type": "string", "description": "Optional category filter when listing leaderboard."},
+                "wait_seconds": {"type": "integer", "description": "Optional seconds to wait for benchmark completion (default 0, max 120)."},
+                "limit": {"type": "integer", "description": "Max recent benchmarks to return (default 15)."},
+            },
+        },
+        handler=lambda args: benchmark_manager.check_benchmark(
+            benchmark_id=args.get("benchmark_id"),
+            wait_seconds=int(args.get("wait_seconds") or 0),
+            category=args.get("category"),
+            limit=int(args.get("limit") or 15),
+        ),
     )
 
     return server

@@ -145,6 +145,7 @@ def run_codex_task(
                 "resume",
                 session_id,
                 "--json",
+                "--skip-git-repo-check",
                 "-c",
                 'approval_policy="never"',
                 "-o",

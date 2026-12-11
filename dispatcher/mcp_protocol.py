@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import sys
+import threading
 import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 
 SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
+_STDERR_LOCK = threading.Lock()
 
 
 @dataclass
@@ -44,11 +47,13 @@ class ResourceDef:
 class StdioMCPServer:
     """Minimal, spec-compliant MCP server over stdin/stdout (newline-delimited JSON)."""
 
-    def __init__(self, name: str, version: str = "1.0.0") -> None:
+    def __init__(self, name: str, version: str = "1.0.0", max_workers: int = 32) -> None:
         self.name = name
         self.version = version
+        self.max_workers = max(2, int(max_workers))
         self._tools: dict[str, ToolDef] = {}
         self._resources: dict[str, ResourceDef] = {}
+        self._write_lock = threading.Lock()
 
     def register_tool(
         self,
@@ -220,8 +225,23 @@ class StdioMCPServer:
             self._log(f"Unhandled error in {method}: {exc}\n{traceback.format_exc()}")
             return self._error(req_id, -32603, f"Internal error: {exc}")
 
+    def _write_response(self, resp: dict[str, Any], use_content_length: bool) -> None:
+        encoded = json.dumps(resp, ensure_ascii=False)
+        with self._write_lock:
+            if use_content_length:
+                byte_len = len(encoded.encode("utf-8"))
+                sys.stdout.write(f"Content-Length: {byte_len}\r\n\r\n{encoded}")
+            else:
+                sys.stdout.write(encoded + "\n")
+            sys.stdout.flush()
+
+    def _dispatch_and_write(self, msg: dict[str, Any], use_content_length: bool) -> None:
+        resp = self.handle_message(msg)
+        if resp is not None:
+            self._write_response(resp, use_content_length)
+
     def run_stdio(self) -> None:
-        """Main loop reading JSON-RPC messages from stdin and writing responses to stdout."""
+        """Main loop reading JSON-RPC messages from stdin and dispatching requests concurrently."""
         if hasattr(sys.stdin, "reconfigure"):
             sys.stdin.reconfigure(encoding="utf-8", errors="replace")
         if hasattr(sys.stdout, "reconfigure"):
@@ -231,47 +251,51 @@ class StdioMCPServer:
 
         self._log(f"[{self.name} v{self.version}] MCP stdio server started.")
 
-        while True:
-            raw_line = sys.stdin.readline()
-            if not raw_line:
-                break
-            line = raw_line.strip()
-            if not line:
-                continue
-
-            if line.lower().startswith("content-length:"):
-                try:
-                    length = int(line.split(":", 1)[1].strip())
-                except ValueError:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="mcp-rpc",
+        ) as pool:
+            while True:
+                raw_line = sys.stdin.readline()
+                if not raw_line:
+                    break
+                line = raw_line.strip()
+                if not line:
                     continue
-                while True:
-                    hdr = sys.stdin.readline()
-                    if not hdr or hdr.strip() == "":
-                        break
-                payload_text = sys.stdin.read(length)
-                use_content_length = True
-            else:
-                payload_text = line
-                use_content_length = False
 
-            try:
-                msg = json.loads(payload_text)
-            except json.JSONDecodeError as exc:
-                self._log(f"Invalid JSON received: {exc}")
-                continue
-
-            if not isinstance(msg, dict):
-                continue
-
-            resp = self.handle_message(msg)
-            if resp is not None:
-                encoded = json.dumps(resp, ensure_ascii=False)
-                if use_content_length:
-                    byte_len = len(encoded.encode("utf-8"))
-                    sys.stdout.write(f"Content-Length: {byte_len}\r\n\r\n{encoded}")
+                if line.lower().startswith("content-length:"):
+                    try:
+                        length = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        continue
+                    while True:
+                        hdr = sys.stdin.readline()
+                        if not hdr or hdr.strip() == "":
+                            break
+                    payload_text = sys.stdin.read(length)
+                    use_content_length = True
                 else:
-                    sys.stdout.write(encoded + "\n")
-                sys.stdout.flush()
+                    payload_text = line
+                    use_content_length = False
+
+                try:
+                    msg = json.loads(payload_text)
+                except json.JSONDecodeError as exc:
+                    self._log(f"Invalid JSON received: {exc}")
+                    continue
+
+                if not isinstance(msg, dict):
+                    continue
+
+                # Notifications expect no response.
+                if msg.get("id") is None:
+                    continue
+
+                # Keep initialize synchronous so handshake completes before subsequent RPCs.
+                if msg.get("method") == "initialize":
+                    self._dispatch_and_write(msg, use_content_length)
+                else:
+                    pool.submit(self._dispatch_and_write, msg, use_content_length)
 
     @staticmethod
     def _ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -287,5 +311,6 @@ class StdioMCPServer:
 
     @staticmethod
     def _log(message: str) -> None:
-        sys.stderr.write(message + "\n")
-        sys.stderr.flush()
+        with _STDERR_LOCK:
+            sys.stderr.write(message + "\n")
+            sys.stderr.flush()
