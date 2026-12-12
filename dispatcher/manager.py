@@ -19,7 +19,7 @@ from .quota import (
     resolve_worker_default_model,
 )
 from .store import TaskStore
-from .workers.base import WorkerResult
+from .workers.base import WorkerResult, windows_no_window_kwargs
 from .workers.claude_worker import check_claude_health, run_claude_task
 from .workers.codex_worker import check_codex_health, run_codex_task
 from .workers.deepseek_worker import check_deepseek_health, run_deepseek_task
@@ -41,6 +41,7 @@ def _git_status_files(working_dir: Path) -> list[str]:
             errors="replace",
             timeout=5,
             check=False,
+            **windows_no_window_kwargs(),
         )
         if res.returncode != 0:
             return []

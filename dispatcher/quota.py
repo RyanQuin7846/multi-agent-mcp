@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .workers.base import _build_windows_safe_cmd, find_executable
+from .workers.base import _build_windows_safe_cmd, find_executable, windows_no_window_kwargs
 
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
@@ -422,6 +422,7 @@ def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            **windows_no_window_kwargs(),
         )
         assert proc.stdin and proc.stdout
         proc.stdin.write(requests_payload)
@@ -569,6 +570,7 @@ def _refresh_claude_oauth_via_cli(timeout_seconds: int = 20) -> bool:
             errors="replace",
             timeout=timeout_seconds,
             check=False,
+            **windows_no_window_kwargs(),
         )
         return res.returncode == 0
     except Exception:  # noqa: BLE001
@@ -806,6 +808,7 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
             errors="replace",
             timeout=timeout_seconds,
             check=False,
+            **windows_no_window_kwargs(),
         )
         raw = (res.stdout or "").strip()
         if not raw:

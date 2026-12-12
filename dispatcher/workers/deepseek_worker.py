@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..store import TaskStore
-from .base import LogCallback, WorkerResult
+from .base import LogCallback, WorkerResult, windows_no_window_kwargs
 
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
@@ -329,6 +329,7 @@ def _execute_tool(
                 errors="replace",
                 timeout=timeout_s,
                 check=False,
+                **windows_no_window_kwargs(),
             )
             out = (res.stdout + ("\n[stderr]\n" + res.stderr if res.stderr else "")).strip()
             if len(out) > 8000:

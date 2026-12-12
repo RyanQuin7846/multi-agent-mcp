@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .base import LogCallback, WorkerResult, find_executable, run_subprocess_cancellable
+from .base import LogCallback, WorkerResult, find_executable, run_subprocess_cancellable, windows_no_window_kwargs
 
 
 SANDBOX_MAP = {
@@ -44,7 +44,16 @@ def check_codex_health() -> dict[str, Any]:
         }
     try:
         cmd = ["cmd.exe", "/c", binary, "--version"] if (os.name == "nt" and binary.lower().endswith((".cmd", ".bat"))) else [binary, "--version"]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+            **windows_no_window_kwargs(),
+        )
         version = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr).strip() else "unknown"
         return {
             "available": res.returncode == 0,

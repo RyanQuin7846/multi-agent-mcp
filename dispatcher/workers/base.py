@@ -76,6 +76,19 @@ def _build_windows_safe_cmd(cmd: list[str]) -> list[str]:
     return cmd
 
 
+def windows_no_window_kwargs() -> dict[str, Any]:
+    """Return subprocess kwargs that suppress flashing console windows on Windows."""
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = subprocess.SW_HIDE
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
+
+
 def run_subprocess_cancellable(
     cmd: list[str],
     cwd: Path,
@@ -102,6 +115,7 @@ def run_subprocess_cancellable(
         encoding="utf-8",
         errors="replace",
         env=proc_env,
+        **windows_no_window_kwargs(),
     )
 
     stdout_chunks: list[str] = []
@@ -165,6 +179,7 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
             capture_output=True,
             check=False,
+            **windows_no_window_kwargs(),
         )
     else:
         try:
