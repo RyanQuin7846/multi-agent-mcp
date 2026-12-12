@@ -26,6 +26,42 @@ class WorkerResult:
     files_touched: list[str] = field(default_factory=list)
 
 
+def _unwrap_windows_npm_shim(name: str, resolved_path: str) -> str:
+    """Resolve npm .cmd shims for codex/claude directly to their native .exe on Windows.
+
+    Launching cmd.exe -> node.exe -> native.exe causes Windows to pop up a visible console
+    window for the grandchild .exe even when cmd.exe has CREATE_NO_WINDOW. Invoking the
+    native .exe directly eliminates the console flash and speeds up startup.
+    """
+    if os.name != "nt":
+        return resolved_path
+    p = Path(resolved_path)
+    if p.suffix.lower() not in (".cmd", ".bat"):
+        return resolved_path
+
+    npm_dir = p.parent
+    nm = npm_dir / "node_modules"
+    lower_name = name.strip().lower()
+    native_candidates: list[Path] = []
+    if lower_name == "codex":
+        native_candidates = [
+            nm / "@openai" / "codex" / "node_modules" / "@openai" / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe",
+            nm / "@openai" / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe",
+            nm / "@openai" / "codex" / "node_modules" / "@openai" / "codex-win32-arm64" / "vendor" / "aarch64-pc-windows-msvc" / "bin" / "codex.exe",
+            nm / "@openai" / "codex-win32-arm64" / "vendor" / "aarch64-pc-windows-msvc" / "bin" / "codex.exe",
+            nm / "@openai" / "codex" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe",
+        ]
+    elif lower_name == "claude":
+        native_candidates = [
+            nm / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe",
+        ]
+
+    for cand in native_candidates:
+        if cand.is_file():
+            return str(cand)
+    return resolved_path
+
+
 def find_executable(name: str, env_var: str) -> str | None:
     """Resolve an executable on PATH, env override, or common Windows user locations."""
     override = os.environ.get(env_var, "").strip()
@@ -39,7 +75,7 @@ def find_executable(name: str, env_var: str) -> str | None:
 
     found = shutil.which(name)
     if found:
-        return found
+        return _unwrap_windows_npm_shim(name, found)
 
     home = Path.home()
     appdata = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
@@ -63,7 +99,7 @@ def find_executable(name: str, env_var: str) -> str | None:
     ]
     for path in candidates:
         if path.exists():
-            return str(path)
+            return _unwrap_windows_npm_shim(name, str(path))
     return None
 
 
