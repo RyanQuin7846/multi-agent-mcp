@@ -28,6 +28,7 @@ description: >-
 4. **完工必报：会话表格汇报（强制）**：每当派单任务完成后（无论是软件开发、写作润色、红队审校还是盲测），除右侧 **Agent Monitor** 派单列表自动记录外，**必须在当前会话回复中输出一张清晰的 Markdown 汇总表**，逐条交代“哪个 Agent、实际用了什么模型与推理强度、做了什么事、结果与耗时如何”：
    - 推荐列：`任务 / 模块 | 执行 Agent | 实际模型 | 推理强度 | 状态 / 耗时 | 完成内容与核心产出`
    - 若触发了低额度自动降级或 5h 自动恢复，需在表中明确标注（例如 `sonnet（降自 opus）`、`gpt-6.2-sol（降自 gpt-6.3-astra）`）。
+5. **Windows 跨目录与外部脚本派单规则**：在 Windows 下，当任务需要读取工作区外的 Skill 目录（如 `.gemini/config/skills/`）或调用外部 Python / 审计脚本时，`claude` 与 `codex` **首次 `dispatch_task` 必须直接传入 `sandbox_mode="full-access"`**（避免 `workspace-write` 拦截外部 Skill 目录及 Codex Windows 沙箱 helper 初始化失败，且 `revise_task` 无法在已有 Codex 会话中热切沙箱模式）。
 
 | 执行器 (`worker`) | 日常/常规任务（默认 `medium`） | 大量推理/高难任务（`high`） | 默认参考工位（有盲测数据时以榜单为准） |
 | :--- | :--- | :--- | :--- |
