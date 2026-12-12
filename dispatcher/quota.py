@@ -39,6 +39,7 @@ _MODEL_DOWNGRADE_STEP: dict[str, dict[str, str]] = {
         "sonnet": "haiku",
     },
     "codex": {
+        "gpt-6.3-astra": "gpt-6.2-sol",
         "gpt-6.2-astra": "gpt-6.2-sol",
         "gpt-6.2-sol": "gpt-6.1-terra",
         "gpt-6.1-terra": "gpt-6-luna",
@@ -54,8 +55,18 @@ def resolve_worker_default_model(worker: str, effort: str | None = None) -> str 
     """Resolve the effective default model name for a worker from env (never leaving it blank when configured)."""
     w = worker.strip().lower()
     if w == "claude":
+        eff = (effort or os.environ.get("CLAUDE_EFFORT", "")).strip().lower() or "medium"
+        if eff in ("high", "xhigh", "max"):
+            high_m = os.environ.get("CLAUDE_HIGH_MODEL", "").strip()
+            if high_m:
+                return high_m
         return os.environ.get("CLAUDE_MODEL", "").strip() or None
     if w == "codex":
+        eff = (effort or os.environ.get("CODEX_EFFORT", "")).strip().lower() or "medium"
+        if eff in ("high", "xhigh", "max"):
+            high_m = os.environ.get("CODEX_HIGH_MODEL", "").strip()
+            if high_m:
+                return high_m
         return os.environ.get("CODEX_MODEL", "").strip() or None
     if w == "deepseek":
         eff = (effort or os.environ.get("DEEPSEEK_EFFORT", "")).strip().lower() or "medium"

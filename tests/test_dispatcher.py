@@ -1083,7 +1083,13 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"model={model},effort={eff
                 "balances": [{"currency": "CNY", "total_balance": "5.00"}],
             },
         }
-        # Verify Codex & DeepSeek model downgrade ladders too
+        # Verify Codex & DeepSeek model downgrade ladders + CODEX_HIGH_MODEL auto-switching
+        with mock.patch.dict(os.environ, {"CODEX_MODEL": "gpt-6.2-sol", "CODEX_HIGH_MODEL": "gpt-6.3-astra"}):
+            self.assertEqual(quota_mod.resolve_worker_default_model("codex", "medium"), "gpt-6.2-sol")
+            self.assertEqual(quota_mod.resolve_worker_default_model("codex", "high"), "gpt-6.3-astra")
+            g_codex_hi = quota_mod.evaluate_worker_quota(low_quotas, "codex", requested_effort="high")
+            self.assertEqual(g_codex_hi["effective_model"], "gpt-6.2-sol")
+            self.assertEqual(g_codex_hi["effective_effort"], "medium")
         g_codex = quota_mod.evaluate_worker_quota(low_quotas, "codex", requested_effort="high", requested_model="gpt-6.2-sol")
         self.assertEqual(g_codex["effective_model"], "gpt-6.1-terra")
         self.assertEqual(g_codex["effective_effort"], "medium")
