@@ -25,6 +25,9 @@ description: >-
    - `dispatch_task` / `revise_task` 已内置**实时额度感知、模型+强度双降级与 5h 重置自动恢复**（默认 `auto_downgrade=true`）：目标执行位 5h/周额度 `< 20%` 时会自动预警，把**模型自动降一级**（Claude `opus → sonnet → haiku`、Codex `gpt-6.3-astra → gpt-6.2-sol → gpt-6.1-terra → gpt-6-luna`、DeepSeek `v4-pro → deepseek-flash`）并把 `high`/`xhigh`/`max` 临时降档为 `medium`；`<= 10%` 时进一步把强度降为 `low` 并推荐富裕执行位；当 5h 窗口跨过 `resets_at` 或低额度恢复健康后，派单与同线程返工会自动单路快查并**同时切回原始期望模型与强度**（返回中附带 `quota_recovered`）。
    - **总控派单铁律**：每次派单仍应按**任务真实难度**传入理想 `reasoning_effort`（或留空使用默认），**不要因为前面轮次报过低额度就在长会话里一直手动锁死 `low`**；收到 `quota_warning` 时优先把可替代任务分流给富裕执行位，收到 `quota_recovered` 后即可放心恢复主力分工；仅在必须高配的关键终审时显式传 `auto_downgrade=false`。
 3. **只读参考目录直连（免拷贝）**：涉及历史论文、样图库、文献模板或公共规范目录（含本地同步盘目录）时，直接通过 `read_only_dirs=[...]` 挂载给 Worker（DeepSeek 以 `@ref1/@ref2` 严格只读访问），不要把参考素材复制到每个 Worktree 里。
+4. **完工必报：会话表格汇报（强制）**：每当派单任务完成后（无论是软件开发、写作润色、红队审校还是盲测），除右侧 **Agent Monitor** 派单列表自动记录外，**必须在当前会话回复中输出一张清晰的 Markdown 汇总表**，逐条交代“哪个 Agent、实际用了什么模型与推理强度、做了什么事、结果与耗时如何”：
+   - 推荐列：`任务 / 模块 | 执行 Agent | 实际模型 | 推理强度 | 状态 / 耗时 | 完成内容与核心产出`
+   - 若触发了低额度自动降级或 5h 自动恢复，需在表中明确标注（例如 `sonnet（降自 opus）`、`gpt-6.2-sol（降自 gpt-6.3-astra）`）。
 
 | 执行器 (`worker`) | 日常/常规任务（默认 `medium`） | 大量推理/高难任务（`high`） | 默认参考工位（有盲测数据时以榜单为准） |
 | :--- | :--- | :--- | :--- |
