@@ -52,7 +52,8 @@ description: >-
 - 客观验收命令（如 `unittest` / `pytest` / `npm test` / `ruff`）。
 
 ### 2. Worktree 隔离并行派单
-为每个并行写代码任务先调用 `worktree_create` 创建独立 Git Worktree 与分支，再使用 `dispatch_task(..., wait_seconds=0)` 并行派发。
+- **Worktree 前置基线快照**：调用 `worktree_create` 前，若主仓库存在未提交的新功能文件，务必先切出集成特性分支并提交基线与 `CONTRACT.md`，再从该分支创建各 Worker Worktree，避免并行 Worker 看不到未跟踪源码。
+- 为每个并行写代码任务先调用 `worktree_create` 创建独立 Git Worktree 与分支，再使用 `dispatch_task(..., wait_seconds=0)` 并行派发。
 
 **派单提示词必须包含四要素**：
 1. **任务目标**：一句话说清交付物（派给 DeepSeek 且仓库有 `AGENTS.md` 时，首条要求先用 `read_file` 读取 `AGENTS.md`）。
@@ -62,7 +63,7 @@ description: >-
 
 ### 3. 异步汇总与双轨复检
 1. 用 `check_task(task_id=..., wait_seconds=30)` 收集并行任务结果。
-2. 调用 `worktree_diff(worktree_path=...)` 做**越界检查**与**定量检查**（单测/lint/typecheck）。
+2. 调用 `worktree_diff(worktree_path=...)` 做**越界检查**与**定量检查**（单测/lint/typecheck）；在 Windows 沙箱中执行 `pytest` 验收测试时，统一传 `--basetemp=.pytest_tmp`（跑完即删），避免 `tmp_path` 访问 `AppData\Local\Temp` 触发 `PermissionError`。
 3. 高风险模块执行**异构交叉复检**：禁止写代码的 Agent 自审，用 `sandbox_mode="read-only"` 派给另一位 Agent（如 DeepSeek `high` 红队审计、Codex 查边界漏洞、Claude 审架构一致性）。
 
 ### 4. 同线程返工
