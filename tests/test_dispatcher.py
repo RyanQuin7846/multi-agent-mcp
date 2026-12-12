@@ -1149,6 +1149,44 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"model={model},effort={eff
             self.assertIn("100.0%", r2["quota_recovered"])
             self.assertIn("opus", r2["quota_recovered"])
 
+    def test_claude_quota_auto_refresh_on_expired_token(self) -> None:
+        """Expired Claude OAuth accessToken triggers lightweight CLI refresh and retries usage API."""
+        token_state = {"tok": "expired-tok", "expired": True}
+
+        def fake_read_info():
+            return token_state["tok"], "pro", token_state["expired"]
+
+        def fake_cli_refresh():
+            token_state["tok"] = "fresh-tok"
+            token_state["expired"] = False
+            return True
+
+        seen_tokens: list[str] = []
+
+        def fake_req(tok: str, timeout_seconds: int = 10) -> dict:
+            seen_tokens.append(tok)
+            if tok != "fresh-tok":
+                import urllib.error
+                raise urllib.error.HTTPError("https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized", {}, None)
+            return {
+                "five_hour": {"utilization": 12.0, "resets_at": "2099-12-12T12:00:00Z"},
+                "seven_day": {"utilization": 25.0, "resets_at": "2099-12-18T00:00:00Z"},
+            }
+
+        with mock.patch.object(quota_mod, "_read_claude_oauth_info", side_effect=fake_read_info), mock.patch.object(
+            quota_mod, "_refresh_claude_oauth_via_cli", side_effect=fake_cli_refresh
+        ) as m_ref, mock.patch.object(
+            quota_mod, "_request_claude_usage", side_effect=fake_req
+        ), mock.patch.object(
+            quota_mod, "_scan_claude_local_usage", return_value={"five_hour_tokens": 0, "weekly_tokens": 0, "sessions_scanned": 0}
+        ):
+            res = quota_mod.fetch_claude_quota()
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["five_hour"]["remaining_percent"], 88.0)
+            self.assertEqual(res["weekly"]["remaining_percent"], 75.0)
+            self.assertEqual(m_ref.call_count, 1)
+            self.assertEqual(seen_tokens, ["fresh-tok"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

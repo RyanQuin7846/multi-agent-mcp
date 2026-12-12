@@ -510,19 +510,69 @@ def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
         return {"status": "error", "source": "codex app-server", "error": str(exc)}
 
 
-def _read_claude_oauth_token() -> tuple[str | None, str | None]:
-    """Read Claude Code OAuth accessToken & subscriptionType from ~/.claude/.credentials.json."""
+_CLAUDE_REFRESH_LOCK = threading.Lock()
+_CLAUDE_LAST_REFRESH_ATTEMPT: float = 0.0
+_CLAUDE_REFRESH_COOLDOWN_SECONDS: float = 300.0
+
+
+def _read_claude_oauth_info() -> tuple[str | None, str | None, bool]:
+    """Read Claude Code OAuth accessToken, subscriptionType, and expiry flag from ~/.claude/.credentials.json."""
     cred_path = Path.home() / ".claude" / ".credentials.json"
     if not cred_path.exists():
-        return None, None
+        return None, None, False
     try:
         data = json.loads(cred_path.read_text(encoding="utf-8", errors="replace"))
         oauth = data.get("claudeAiOauth") or {}
         token = oauth.get("accessToken")
         sub_type = oauth.get("subscriptionType") or oauth.get("rateLimitTier")
-        return (token if isinstance(token, str) and token.strip() else None), sub_type
+        exp = oauth.get("expiresAt")
+        is_expired = False
+        if isinstance(exp, (int, float)):
+            exp_sec = exp / 1000.0 if exp > 1e12 else float(exp)
+            # Treat token as expired within 60s of expiry
+            is_expired = time.time() >= (exp_sec - 60.0)
+        valid_token = token if isinstance(token, str) and token.strip() else None
+        return valid_token, sub_type, is_expired
     except (OSError, json.JSONDecodeError):
-        return None, None
+        return None, None, False
+
+
+def _read_claude_oauth_token() -> tuple[str | None, str | None]:
+    """Backward-compatible wrapper returning (accessToken, subscriptionType)."""
+    token, sub_type, _ = _read_claude_oauth_info()
+    return token, sub_type
+
+
+def _refresh_claude_oauth_via_cli(timeout_seconds: int = 20) -> bool:
+    """Trigger a lightweight Haiku ping via Claude Code CLI so it refreshes its own OAuth accessToken."""
+    global _CLAUDE_LAST_REFRESH_ATTEMPT
+    with _CLAUDE_REFRESH_LOCK:
+        now = time.monotonic()
+        if _CLAUDE_LAST_REFRESH_ATTEMPT > 0 and (now - _CLAUDE_LAST_REFRESH_ATTEMPT) < _CLAUDE_REFRESH_COOLDOWN_SECONDS:
+            return False
+        _CLAUDE_LAST_REFRESH_ATTEMPT = now
+
+    binary = find_executable("claude", "CLAUDE_BIN")
+    if not binary:
+        return False
+
+    cmd = _build_windows_safe_cmd(
+        [binary, "-p", "ok", "--model", "haiku", "--effort", "low", "--output-format", "json"]
+    )
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _scan_claude_local_usage() -> dict[str, Any]:
@@ -582,9 +632,25 @@ def _scan_claude_local_usage() -> dict[str, Any]:
     }
 
 
+def _request_claude_usage(token: str, timeout_seconds: int) -> dict[str, Any]:
+    req = urllib.request.Request(
+        url=CLAUDE_USAGE_URL,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-code/2.1.341",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
 def fetch_claude_quota(timeout_seconds: int = 10) -> dict[str, Any]:
-    """Fetch Claude 5h & 7d utilization via OAuth usage endpoint, with local log fallback."""
-    token, sub_type = _read_claude_oauth_token()
+    """Fetch Claude 5h & 7d utilization via OAuth usage endpoint, auto-refreshing expired tokens via CLI."""
+    token, sub_type, is_expired = _read_claude_oauth_info()
     local_stats = _scan_claude_local_usage()
     if not token:
         return {
@@ -598,20 +664,29 @@ def fetch_claude_quota(timeout_seconds: int = 10) -> dict[str, Any]:
             "fetched_at": _now_iso(),
         }
 
-    req = urllib.request.Request(
-        url=CLAUDE_USAGE_URL,
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "anthropic-beta": "oauth-2025-04-20",
-            "User-Agent": "claude-code/2.1.341",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-    )
+    refreshed_this_call = False
+    if is_expired:
+        refreshed_this_call = _refresh_claude_oauth_via_cli()
+        if refreshed_this_call:
+            new_tok, new_sub, _ = _read_claude_oauth_info()
+            if new_tok:
+                token = new_tok
+            if new_sub:
+                sub_type = new_sub
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        try:
+            data = _request_claude_usage(token, timeout_seconds)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and not refreshed_this_call and _refresh_claude_oauth_via_cli():
+                new_tok, new_sub, _ = _read_claude_oauth_info()
+                if new_tok:
+                    token = new_tok
+                if new_sub:
+                    sub_type = new_sub
+                data = _request_claude_usage(token, timeout_seconds)
+            else:
+                raise
         return {
             "status": "ok",
             "source": "anthropic_oauth_usage",
@@ -628,6 +703,8 @@ def fetch_claude_quota(timeout_seconds: int = 10) -> dict[str, Any]:
         err_msg = f"HTTP {exc.code}"
         if exc.code == 429:
             err_msg = "HTTP 429 (rate limited; using cached/local view)"
+        elif exc.code == 401:
+            err_msg = "HTTP 401（短期 Token 已过期，自动续期未生效，请在终端运行 claude 登录后刷新）"
         return {
             "status": "local_only",
             "source": "local_logs_fallback",
