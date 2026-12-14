@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-import os
+import hashlib
 import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from .workers.base import windows_no_window_kwargs
+from .workers.base import build_sanitized_subprocess_env, validate_cli_arg, windows_no_window_kwargs
 
 
 def _run_git(args: list[str], cwd: Path, *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-c", "core.fsmonitor=", "-c", "core.hooksPath=", "-c", "core.attributesFile=", *args],
         cwd=str(cwd),
-        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"},
+        env=build_sanitized_subprocess_env({"GIT_CONFIG_NOSYSTEM": "1"}),
         timeout=timeout,
         capture_output=True,
         text=True,
@@ -26,9 +26,53 @@ def _run_git(args: list[str], cwd: Path, *, timeout: float | None = None) -> sub
     )
 
 
+def _git_output(args: list[str], cwd: Path) -> str:
+    result = _run_git(args, cwd)
+    if result.returncode:
+        reason = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"git {args[0]} failed ({result.returncode}): {reason}")
+    return result.stdout
+
+
+def _base_ref(value: str | None) -> str:
+    if value is None:
+        return "HEAD"
+    validate_cli_arg(value, "base_ref", r"[A-Za-z0-9._/@~^-]{1,128}")
+    if ".." in value or "@{" in value:
+        raise ValueError("Invalid base_ref: expected a single Git revision.")
+    return value
+
+
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", value.strip().lower()).strip("-.")
-    return slug[:48] or "task"
+    if not value.isascii() or slug in ("", "task"):
+        digest = hashlib.sha1(value.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
+        return f"{slug[:39].rstrip('-.') or 'task'}-{digest}"
+    return slug[:48].rstrip("-.")
+
+
+def _verify_worktree(repo_root: Path, path: Path, branch: str) -> None:
+    """Check both the repository registration and the checkout at that location."""
+    if not path.is_dir() or path.resolve() != path or not (path / ".git").is_file():
+        raise ValueError(f"Refusing to reuse a non-worktree directory: {path}")
+    entries = _git_output(["worktree", "list", "--porcelain", "-z"], repo_root)
+    for record in entries.split("\0\0"):
+        location, *fields = record.split("\0")
+        if location.startswith("worktree ") and Path(location.removeprefix("worktree ")) == path:
+            if f"branch refs/heads/{branch}" not in fields:
+                raise ValueError(f"Worktree branch mismatch at {path}: expected {branch}")
+            break
+    else:
+        raise ValueError(f"Worktree is not registered in {repo_root}: {path}")
+    common = _git_output(["rev-parse", "--path-format=absolute", "--git-common-dir"], repo_root).strip()
+    actual = _git_output(
+        ["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir", "--symbolic-full-name", "HEAD"],
+        path,
+    ).splitlines()
+    if len(actual) != 3 or Path(actual[0]) != path or Path(actual[1]) != Path(common):
+        raise ValueError(f"Worktree does not belong to {repo_root}: {path}")
+    if actual[2] != f"refs/heads/{branch}":
+        raise ValueError(f"Worktree branch mismatch at {path}: expected {branch}, got {actual[2]}")
 
 
 def create_worktree(
@@ -39,6 +83,7 @@ def create_worktree(
     worktrees_root: str | None = None,
 ) -> dict[str, Any]:
     """Create an isolated git worktree and branch for a worker agent."""
+    ref = _base_ref(base_branch)
     repo = Path(repo_path).resolve()
     if not repo.exists():
         raise ValueError(f"Repository path does not exist: {repo}")
@@ -61,6 +106,7 @@ def create_worktree(
     wt_path = wt_base / f"{clean_worker}-{clean_slug}"
 
     if wt_path.exists():
+        _verify_worktree(repo_root, wt_path, branch_name)
         return {
             "created": False,
             "reused": True,
@@ -71,12 +117,13 @@ def create_worktree(
         }
 
     # Determine if branch already exists
-    branch_check = _run_git(["show-ref", "--verify", f"refs/heads/{branch_name}"], cwd=repo_root)
+    branch_check = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"], cwd=repo_root)
     if branch_check.returncode == 0:
         cmd = ["worktree", "add", str(wt_path), branch_name]
-    else:
-        ref = base_branch.strip() if base_branch else "HEAD"
+    elif branch_check.returncode == 1:
         cmd = ["worktree", "add", "-b", branch_name, str(wt_path), ref]
+    else:
+        raise RuntimeError(f"git show-ref failed: {branch_check.stderr.strip()}")
 
     res = _run_git(cmd, cwd=repo_root)
     if res.returncode != 0:
@@ -88,7 +135,7 @@ def create_worktree(
         "repo_root": str(repo_root),
         "worktree_path": str(wt_path),
         "branch": branch_name,
-        "base_ref": base_branch or "HEAD",
+        "base_ref": ref,
     }
 
 
@@ -102,32 +149,36 @@ def inspect_worktree_diff(
     if not wt.exists():
         raise ValueError(f"Worktree path does not exist: {wt}")
 
-    branch_res = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wt)
-    status_res = _run_git(["status", "--short"], cwd=wt)
+    ref = _base_ref(base_ref)
+    branch = _git_output(["rev-parse", "--abbrev-ref", "HEAD"], wt)
+    status = _git_output(["status", "--short"], wt)
+    diff = ["diff", "--no-ext-diff", "--no-textconv"]
+    stats = [_git_output([*diff, "--stat", ref, "--"], wt)]
+    # Keep one extra character to detect truncation without accumulating
+    # every untracked file's contents in memory.
+    limit = max(0, max_diff_chars)
+    diff_text = _git_output([*diff, ref, "--"], wt)[:limit + 1]
+    names = _git_output(["ls-files", "--others", "--exclude-standard", "-z"], wt)
+    untracked_files = [name for name in names.split("\0") if name]
+    for name in untracked_files:
+        # --no-index uses exit 1 for a difference as well as some I/O errors.
+        result = _run_git([*diff, "--no-index", "--stat", "--patch", "--", "/dev/null", name], wt)
+        stat, marker, patch = result.stdout.partition("\ndiff --git ")
+        if result.returncode != 1 or not marker:
+            raise RuntimeError(f"git diff failed for {name} ({result.returncode}): {result.stderr.strip()}")
+        stats.append(stat)
+        if len(diff_text) <= limit:
+            diff_text += (marker[1:] + patch)[:limit + 1 - len(diff_text)]
 
-    diff_args = ["diff"]
-    stat_args = ["diff", "--stat"]
-    if base_ref:
-        diff_args.append(base_ref)
-        stat_args.append(base_ref)
-
-    stat_res = _run_git(stat_args, cwd=wt)
-    diff_res = _run_git(diff_args, cwd=wt)
-
-    diff_text = diff_res.stdout
-    truncated = False
-    if len(diff_text) > max_diff_chars:
-        diff_text = diff_text[:max_diff_chars] + "\n... [diff truncated]"
-        truncated = True
-
-    untracked_res = _run_git(["ls-files", "--others", "--exclude-standard"], cwd=wt)
-    untracked_files = [line for line in untracked_res.stdout.splitlines() if line.strip()]
+    truncated = len(diff_text) > limit
+    if truncated:
+        diff_text = diff_text[:limit] + "\n... [diff truncated]"
 
     return {
         "worktree_path": str(wt),
-        "branch": branch_res.stdout.strip(),
-        "status_short": status_res.stdout.strip(),
-        "diff_stat": stat_res.stdout.strip(),
+        "branch": branch.strip(),
+        "status_short": status.strip(),
+        "diff_stat": "".join(stats).strip(),
         "untracked_files": untracked_files,
         "diff": diff_text,
         "diff_truncated": truncated,

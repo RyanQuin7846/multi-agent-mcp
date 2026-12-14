@@ -9,7 +9,15 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .base import LogCallback, WorkerResult, find_executable, run_subprocess_cancellable, windows_no_window_kwargs
+from .base import (
+    LogCallback,
+    WorkerResult,
+    build_sanitized_subprocess_env,
+    find_executable,
+    run_subprocess_cancellable,
+    validate_cli_arg,
+    windows_no_window_kwargs,
+)
 
 
 PERMISSION_MAP = {
@@ -46,6 +54,7 @@ def check_claude_health() -> dict[str, Any]:
             errors="replace",
             timeout=10,
             check=False,
+            env=build_sanitized_subprocess_env(),
             **windows_no_window_kwargs(),
         )
         version = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr).strip() else "unknown"
@@ -60,19 +69,19 @@ def check_claude_health() -> dict[str, Any]:
         return {"available": False, "binary": binary, "version": None, "hint": str(exc)}
 
 
-def _extract_json_payload(raw: str) -> dict[str, Any] | None:
-    text = raw.strip()
+def _extract_claude_payload(raw: str) -> dict[str, Any] | None:
+    text = raw.removeprefix("\ufeff").strip()
     if not text:
         return None
     try:
         data = json.loads(text)
-        if isinstance(data, dict):
-            return data
+        return data if isinstance(data, dict) else None
     except json.JSONDecodeError:
         pass
 
     # Fallback: scan lines from the bottom in case non-JSON warnings preceded JSON output.
-    for line in reversed(text.splitlines()):
+    lines = text.splitlines()
+    for line in reversed(lines):
         stripped = line.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
             try:
@@ -81,7 +90,13 @@ def _extract_json_payload(raw: str) -> dict[str, Any] | None:
                     return data
             except json.JSONDecodeError:
                 continue
-    return None
+    # Some wrappers print the answer directly. Reject malformed JSON and
+    # diagnostic-only output instead of presenting them as a successful result.
+    if any(line.lstrip().startswith(("{", "[")) for line in lines):
+        return None
+    if all(line.strip().lower().startswith(("warning:", "error:", "fatal:")) for line in lines if line.strip()):
+        return None
+    return {"result": text}
 
 
 def run_claude_task(
@@ -95,6 +110,12 @@ def run_claude_task(
     timeout_seconds: int = 900,
     on_log: LogCallback | None = None,
 ) -> WorkerResult:
+    effective_model = model if model is not None else os.environ.get("CLAUDE_MODEL") or None
+    if effective_model is not None:
+        validate_cli_arg(effective_model, "model")
+    if session_id is not None:
+        validate_cli_arg(session_id, "session_id")
+
     binary = find_executable("claude", "CLAUDE_BIN")
     if not binary:
         return WorkerResult(
@@ -104,7 +125,6 @@ def run_claude_task(
             raw_exit_code=127,
         )
 
-    effective_model = (model or os.environ.get("CLAUDE_MODEL", "")).strip() or None
     effective_effort = (reasoning_effort or os.environ.get("CLAUDE_EFFORT", "")).strip().lower() or None
     if effective_effort and effective_effort not in VALID_EFFORTS:
         return WorkerResult(
@@ -156,35 +176,24 @@ def run_claude_task(
             raw_exit_code=exit_code,
         )
 
-    payload = _extract_json_payload(stdout_text)
-    if payload is not None:
-        resolved_session = payload.get("session_id") or session_id
-        result_text = payload.get("result")
-        if result_text is None:
-            result_text = json.dumps(payload, ensure_ascii=False, indent=2)
-        is_error = bool(payload.get("is_error")) or exit_code != 0
-        usage: dict[str, Any] = {}
-        if isinstance(payload.get("usage"), dict):
-            usage = payload["usage"]
-        if "total_cost_usd" in payload:
-            usage["total_cost_usd"] = payload["total_cost_usd"]
-        if "num_turns" in payload:
-            usage["num_turns"] = payload["num_turns"]
-
-        return WorkerResult(
-            ok=not is_error,
-            output=str(result_text),
-            session_id=resolved_session,
-            error=(stderr_text.strip() or str(result_text)) if is_error else None,
-            usage=usage,
-            raw_exit_code=exit_code,
-        )
-
-    ok = exit_code == 0
+    payload = _extract_claude_payload(stdout_text) or {}
+    result_text = payload.get("result")
+    if not isinstance(result_text, str) or not result_text.strip():
+        result_text = ""
+    error = None
+    if payload.get("is_error") or exit_code != 0:
+        error = stderr_text.strip() or result_text or str(payload.get("error") or "Claude reported an error.")
+    elif not result_text:
+        error = stderr_text.strip() or "Claude returned no valid JSON result or text."
+    usage = payload["usage"] if isinstance(payload.get("usage"), dict) else {}
+    for key in ("total_cost_usd", "num_turns"):
+        if key in payload:
+            usage[key] = payload[key]
     return WorkerResult(
-        ok=ok,
-        output=stdout_text.strip(),
-        session_id=session_id,
-        error=None if ok else (stderr_text.strip() or stdout_text.strip() or f"claude exited with {exit_code}"),
+        ok=error is None,
+        output=result_text,
+        session_id=payload.get("session_id") or session_id,
+        error=error,
+        usage=usage,
         raw_exit_code=exit_code,
     )

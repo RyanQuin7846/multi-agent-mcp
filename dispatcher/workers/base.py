@@ -4,16 +4,42 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 
 LogCallback = Callable[[str], None]
+_SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+
+
+def validate_cli_arg(value: str, name: str, pattern: str = r"[A-Za-z0-9._:@/-]{1,128}") -> str:
+    """Reject shell syntax and option-like values before invoking CLI wrappers."""
+    if not isinstance(value, str) or value.startswith("-") or not re.fullmatch(pattern, value):
+        raise ValueError(f"Invalid {name}: expected {pattern}, without a leading '-'.")
+    return value
+
+
+def build_sanitized_subprocess_env(
+    extra_env: Mapping[str, str] | None = None,
+    keep_vars: Iterable[str] | None = None,
+) -> dict[str, str]:
+    """Only pass inherited credentials when explicitly requested by the caller."""
+    keep = {key.upper() for key in keep_vars or ()}
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().endswith(_SECRET_SUFFIXES) or key.upper() in keep
+    }
+    if extra_env:
+        env.update(extra_env)
+    return env
 
 
 @dataclass
@@ -52,9 +78,20 @@ def _unwrap_windows_npm_shim(name: str, resolved_path: str) -> str:
             nm / "@openai" / "codex-win32-arm64" / "vendor" / "aarch64-pc-windows-msvc" / "bin" / "codex.exe",
             nm / "@openai" / "codex" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe",
         ]
-    elif lower_name == "claude":
+    elif lower_name == "claude" and p.stem.lower() == "claude":
+        package = nm / "@anthropic-ai" / "claude-code"
+        local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
         native_candidates = [
-            nm / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe",
+            package / "bin" / "claude.exe",
+            package / "claude.exe",
+            *(
+                root / "@anthropic-ai" / f"claude-code-win32-{arch}" / "claude.exe"
+                for root in (package / "node_modules", nm)
+                for arch in ("x64", "arm64")
+            ),
+            local / "Programs" / "claude" / "claude.exe",
+            local / "Programs" / "claude" / "bin" / "claude.exe",
+            Path.home() / ".local" / "bin" / "claude.exe",
         ]
 
     for cand in native_candidates:
@@ -274,6 +311,8 @@ def run_no_child_subprocess(
     ActiveProcessLimit=1 Job Object before any user-mode instruction runs (zero race window,
     fail-closed if attachment fails), and then resumed via NtResumeProcess.
     """
+    if env is None:
+        env = build_sanitized_subprocess_env()
     if os.name != "nt" or _is_cmd_wrapper(cmd):
         return subprocess.run(
             cmd,
@@ -366,14 +405,13 @@ def run_subprocess_cancellable(
 ) -> tuple[int, str, str, bool]:
     """Run a subprocess with UTF-8 stdin/stdout/stderr and cooperative cancellation."""
     real_cmd = _build_windows_safe_cmd(cmd)
-    proc_env = os.environ.copy()
+    proc_env = build_sanitized_subprocess_env(env)
     proc_env.setdefault("PYTHONIOENCODING", "utf-8")
-    if env:
-        proc_env.update(env)
 
     proc = subprocess.Popen(
         real_cmd,
         cwd=str(cwd),
+        start_new_session=os.name != "nt",
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -383,6 +421,7 @@ def run_subprocess_cancellable(
         env=proc_env,
         **windows_no_window_kwargs(),
     )
+    start = time.monotonic()
 
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
@@ -401,19 +440,24 @@ def run_subprocess_cancellable(
             except OSError:
                 pass
 
+    def _writer() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            with proc.stdin:
+                proc.stdin.write(stdin_text)
+        except OSError:
+            # The child may exit or be killed while the pipe is full.
+            pass
+
+    t_in = threading.Thread(target=_writer, daemon=True)
     t_out = threading.Thread(target=_reader, args=(proc.stdout, stdout_chunks, "out"), daemon=True)
     t_err = threading.Thread(target=_reader, args=(proc.stderr, stderr_chunks, "err"), daemon=True)
     t_out.start()
     t_err.start()
 
-    if proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_text)
-            proc.stdin.close()
-        except OSError:
-            pass
+    t_in.start()
 
-    start = time.monotonic()
     cancelled = False
     timed_out = False
 
@@ -426,33 +470,46 @@ def run_subprocess_cancellable(
             timed_out = True
             _terminate_process_tree(proc)
             break
-        time.sleep(0.15)
+        cancel_event.wait(0.15)
 
+    t_in.join(timeout=0.5)
     t_out.join(timeout=3.0)
     t_err.join(timeout=3.0)
 
     exit_code = proc.returncode if proc.returncode is not None else -1
     stderr_text = "".join(stderr_chunks)
     if timed_out:
+        exit_code = exit_code or -1
         stderr_text = (stderr_text + f"\nProcess timed out after {timeout_seconds}s.").strip()
     return exit_code, "".join(stdout_chunks), stderr_text, cancelled
 
 
 def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
-    """Terminate process (and child processes on Windows)."""
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            capture_output=True,
-            check=False,
-            **windows_no_window_kwargs(),
-        )
-    else:
-        try:
-            proc.terminate()
-            proc.wait(timeout=3.0)
-        except Exception:  # noqa: BLE001
-            try:
+    """Kill the worker's private process group, then reap the direct child."""
+    try:
+        if os.name == "nt":
+            result = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=3,
+                env=build_sanitized_subprocess_env(),
+                **windows_no_window_kwargs(),
+            )
+            if result.returncode != 0:
                 proc.kill()
-            except Exception:  # noqa: BLE001
-                pass
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=3)
+        return
+    except (OSError, subprocess.TimeoutExpired):
+        # Also covers callers whose child isn't a POSIX group leader.
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
