@@ -347,7 +347,7 @@ class BenchmarkManager:
                 for cand, tid in launched:
                     while True:
                         remaining = max(1, int(deadline - time.monotonic()))
-                        view = self.dispatcher.check_task(task_id=tid, wait_seconds=min(30, remaining))
+                        view = self.dispatcher.check_task(task_id=tid, wait_seconds=min(30, remaining), full_output=True)
                         if view.get("status") != "running" or time.monotonic() >= deadline:
                             collected.append(
                                 {
@@ -427,7 +427,7 @@ class BenchmarkManager:
                 judge_view: dict[str, Any] = {}
                 while True:
                     rem = max(1, int(judge_deadline - time.monotonic()))
-                    judge_view = self.dispatcher.check_task(task_id=judge_tid, wait_seconds=min(30, rem))
+                    judge_view = self.dispatcher.check_task(task_id=judge_tid, wait_seconds=min(30, rem), full_output=True)
                     if judge_view.get("status") != "running" or time.monotonic() >= judge_deadline:
                         break
 

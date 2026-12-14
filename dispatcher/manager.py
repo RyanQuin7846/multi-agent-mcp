@@ -456,19 +456,79 @@ class DispatchManager:
     def check_task(
         self,
         task_id: str | None = None,
+        task_ids: list[str] | None = None,
         wait_seconds: int = 0,
         limit: int = 20,
+        max_output_chars: int = 2500,
+        full_output: bool = False,
     ) -> dict[str, Any]:
+        # Batch wait mode: wait until ALL listed parallel tasks finish (or shared deadline elapses) in 1 MCP call.
+        clean_ids = [str(tid).strip() for tid in (task_ids or []) if str(tid).strip()]
+        if clean_ids:
+            wait_clamped = max(0, min(int(wait_seconds), 180))
+            if wait_clamped > 0:
+                deadline = time.monotonic() + wait_clamped
+                for tid in clean_ids:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    with self._lock:
+                        ev = self._events.get(tid)
+                    if ev is not None:
+                        ev.wait(timeout=rem)
+
+            views: list[dict[str, Any]] = []
+            running_count = 0
+            completed_count = 0
+            failed_count = 0
+            for tid in clean_ids:
+                task = self.store.get_task(tid)
+                if not task:
+                    views.append({"task_id": tid, "status": "not_found", "error": f"Task not found: {tid}"})
+                    failed_count += 1
+                    continue
+                st = task.get("status")
+                if st == "running":
+                    running_count += 1
+                elif st == "completed":
+                    completed_count += 1
+                else:
+                    failed_count += 1
+                views.append(
+                    self._format_task_view(
+                        task,
+                        max_output_chars=max_output_chars,
+                        full_output=full_output,
+                    )
+                )
+            res: dict[str, Any] = {
+                "all_done": running_count == 0,
+                "running_count": running_count,
+                "completed_count": completed_count,
+                "failed_count": failed_count,
+                "tasks": views,
+            }
+            if running_count > 0:
+                res["hint"] = (
+                    f"{running_count} task(s) still running. Call check_task(task_ids=..., wait_seconds=120) "
+                    "once instead of frequent short polls to save orchestrator tokens."
+                )
+            return res
+
         if task_id:
             if wait_seconds > 0:
                 with self._lock:
                     ev = self._events.get(task_id)
                 if ev is not None:
-                    ev.wait(timeout=max(0, min(int(wait_seconds), 120)))
+                    ev.wait(timeout=max(0, min(int(wait_seconds), 180)))
             task = self.store.get_task(task_id)
             if not task:
                 raise KeyError(f"Task not found: {task_id}")
-            return self._format_task_view(task)
+            return self._format_task_view(
+                task,
+                max_output_chars=max_output_chars,
+                full_output=full_output,
+            )
 
         tasks = self.store.list_tasks(limit=limit)
         return {
@@ -478,10 +538,10 @@ class DispatchManager:
                     "task_id": t["task_id"],
                     "worker": t.get("worker"),
                     "label": t.get("label"),
+                    "model": t.get("model"),
+                    "reasoning_effort": t.get("reasoning_effort"),
                     "status": t.get("status"),
                     "rounds": t.get("rounds"),
-                    "session_id": t.get("session_id"),
-                    "working_dir": t.get("working_dir"),
                     "elapsed_seconds": t.get("elapsed_seconds"),
                     "error": t.get("error"),
                 }
@@ -505,32 +565,91 @@ class DispatchManager:
         return {"task_id": task_id, "cancelled": True, "status": updated.get("status")}
 
     @staticmethod
-    def _format_task_view(task: dict[str, Any]) -> dict[str, Any]:
-        view = {
+    def _compact_usage(usage: Any) -> dict[str, Any]:
+        """Strip verbose nested blobs (e.g. Claude iterations[]) to save orchestrator context tokens."""
+        if not isinstance(usage, dict) or not usage:
+            return {}
+        compact: dict[str, Any] = {}
+        in_tok = usage.get("input_tokens") or usage.get("prompt_tokens")
+        out_tok = usage.get("output_tokens") or usage.get("completion_tokens")
+        cache_read = usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens")
+        out_details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
+        thinking = usage.get("reasoning_output_tokens") or out_details.get("thinking_tokens")
+        steps = usage.get("num_turns") or usage.get("steps")
+        cost_usd = usage.get("total_cost_usd")
+        if in_tok is not None:
+            compact["input_tokens"] = int(in_tok)
+        if out_tok is not None:
+            compact["output_tokens"] = int(out_tok)
+        if cache_read:
+            compact["cache_read_tokens"] = int(cache_read)
+        if thinking:
+            compact["thinking_tokens"] = int(thinking)
+        if steps:
+            compact["turns_or_steps"] = int(steps)
+        if isinstance(cost_usd, (int, float)):
+            compact["cost_usd"] = round(float(cost_usd), 4)
+        return compact
+
+    @staticmethod
+    def _format_task_view(
+        task: dict[str, Any],
+        max_output_chars: int = 2500,
+        full_output: bool = False,
+    ) -> dict[str, Any]:
+        status = task.get("status")
+        view: dict[str, Any] = {
             "task_id": task.get("task_id"),
             "worker": task.get("worker"),
             "label": task.get("label"),
-            "status": task.get("status"),
+            "status": status,
             "rounds": task.get("rounds"),
-            "session_id": task.get("session_id"),
-            "working_dir": task.get("working_dir"),
-            "sandbox_mode": task.get("sandbox_mode"),
             "model": task.get("model"),
             "reasoning_effort": task.get("reasoning_effort"),
             "elapsed_seconds": task.get("elapsed_seconds"),
-            "output": task.get("output"),
-            "error": task.get("error"),
-            "usage": task.get("usage"),
-            "files_touched": task.get("files_touched"),
-            "git_status": task.get("git_status"),
-            "recent_logs": (task.get("logs") or [])[-15:],
         }
+        if task.get("session_id"):
+            view["session_id"] = task.get("session_id")
         if task.get("quota_guard"):
             guard = task["quota_guard"]
             view["quota_warning"] = guard.get("message")
             view["quota_guard"] = guard
         if task.get("quota_recovered"):
             view["quota_recovered"] = task["quota_recovered"]
-        if task.get("status") == "running":
-            view["hint"] = "Task is still running asynchronously. Call check_task(task_id=..., wait_seconds=30) to poll without blocking."
+
+        if status == "running":
+            # Keep running poll responses ultra-tiny so orchestrator context doesn't bloat on polls.
+            tail = [str(line)[:160] for line in (task.get("logs") or [])[-2:]]
+            if tail:
+                view["recent_logs"] = tail
+            view["hint"] = (
+                "Task is still running asynchronously. Call check_task(task_id=..., wait_seconds=120) "
+                "or batch check_task(task_ids=[...], wait_seconds=120) to minimize poll turns."
+            )
+            return view
+
+        raw_out = str(task.get("output") or "")
+        if not full_output and max_output_chars > 0 and len(raw_out) > max_output_chars:
+            omitted = len(raw_out) - max_output_chars
+            view["output"] = (
+                raw_out[:max_output_chars]
+                + f"\n...[truncated {omitted} chars to save orchestrator tokens; full output is visible in Agent Monitor or pass full_output=true]"
+            )
+            view["output_truncated"] = True
+        else:
+            view["output"] = raw_out
+
+        if task.get("error"):
+            view["error"] = task.get("error")
+        compact_u = DispatchManager._compact_usage(task.get("usage"))
+        if compact_u:
+            view["usage"] = compact_u
+        if task.get("files_touched"):
+            view["files_touched"] = task.get("files_touched")
+        if task.get("git_status"):
+            view["git_status"] = (task.get("git_status") or [])[:25]
+        if status != "completed":
+            tail = [str(line)[:200] for line in (task.get("logs") or [])[-4:]]
+            if tail:
+                view["recent_logs"] = tail
         return view

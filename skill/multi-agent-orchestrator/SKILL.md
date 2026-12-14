@@ -29,6 +29,10 @@ description: >-
    - 推荐列：`任务 / 模块 | 执行 Agent | 实际模型 | 推理强度 | 状态 / 耗时 | 完成内容与核心产出`
    - 若触发了低额度自动降级或 5h 自动恢复，需在表中明确标注（例如 `sonnet（降自 opus）`、`gpt-6.2-sol（降自 gpt-6.3-astra）`）。
 5. **Windows 跨目录与外部脚本派单规则**：在 Windows 下，当任务需要读取工作区外的 Skill 目录（如 `.gemini/config/skills/`）或调用外部 Python / 审计脚本时，`claude` 与 `codex` **首次 `dispatch_task` 必须直接传入 `sandbox_mode="full-access"`**（避免 `workspace-write` 拦截外部 Skill 目录及 Codex Windows 沙箱 helper 初始化失败，且 `revise_task` 无法在已有 Codex 会话中热切沙箱模式）。
+6. **总控省 Token 铁律（防止 Gemini 额度暴烧）**：
+   - **批量长等待，禁止高频短轮询**：并行派发多个任务后，一律用 **`check_task(task_ids=[...], wait_seconds=120)`** 一次性等齐所有任务，禁止按 30 秒逐个单任务轮询；
+   - **重阅读下放，只收短结论**：不要让 Gemini 总控自己通读几千行源码、海量语料或超长日志——把重阅读与长报告落盘派给 Codex / DeepSeek，让其落盘后只回传 200~400 字结构化摘要；
+   - **默认瘦身返回**：`check_task` 默认只回传精简 `usage` 和前 2500 字 `output`（不含原始 JSON 日志），非必要不要传 `full_output=true`；每完成一个大阶段可提醒用户用 `/compact` 压缩会话上下文。
 
 | 执行器 (`worker`) | 日常/常规任务（默认 `medium`） | 大量推理/高难任务（`high`） | 默认参考工位（有盲测数据时以榜单为准） |
 | :--- | :--- | :--- | :--- |
@@ -62,7 +66,7 @@ description: >-
 4. **验收标准**：具体检查项或测试命令。
 
 ### 3. 异步汇总与双轨复检
-1. 用 `check_task(task_id=..., wait_seconds=30)` 收集并行任务结果。
+1. 用 **`check_task(task_ids=[...], wait_seconds=120)`** 一次性批量等齐并行任务结果（避免高频短轮询浪费总控 Token）。
 2. 调用 `worktree_diff(worktree_path=...)` 做**越界检查**与**定量检查**（单测/lint/typecheck）；在 Windows 沙箱中执行 `pytest` 验收测试时，统一传 `--basetemp=.pytest_tmp`（跑完即删），避免 `tmp_path` 访问 `AppData\Local\Temp` 触发 `PermissionError`。
 3. 高风险模块执行**异构交叉复检**：禁止写代码的 Agent 自审，用 `sandbox_mode="read-only"` 派给另一位 Agent（如 DeepSeek `high` 红队审计、Codex 查边界漏洞、Claude 审架构一致性）。
 

@@ -552,14 +552,14 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             "properties": {
                 "worktree_path": {"type": "string", "description": "Absolute path to the worker worktree."},
                 "base_ref": {"type": "string", "description": "Optional base commit/branch to diff against."},
-                "max_diff_chars": {"type": "integer", "description": "Max diff characters to return (default 16000)."},
+                "max_diff_chars": {"type": "integer", "description": "Max diff characters to return (default 6000 to save orchestrator tokens)."},
             },
             "required": ["worktree_path"],
         },
         handler=lambda args: inspect_worktree_diff(
             worktree_path=args["worktree_path"],
             base_ref=args.get("base_ref"),
-            max_diff_chars=int(args.get("max_diff_chars") or 16000),
+            max_diff_chars=int(args.get("max_diff_chars") or 6000),
         ),
     )
 
@@ -732,21 +732,41 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
     server.register_tool(
         name="check_task",
         description=(
-            "Check status, recent logs, output, and touched files of a specific task_id "
-            "(optionally waiting up to wait_seconds), or list recent tasks when task_id is omitted."
+            "Check status and slimmed output of one task_id, OR wait for multiple parallel task_ids in a SINGLE call "
+            "(prefer task_ids=[...] with wait_seconds=120 for parallel batches to save orchestrator tokens). "
+            "Omit both task_id and task_ids to list recent tasks."
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "task_id": {"type": "string", "description": "Task ID to inspect (omit to list recent tasks)."},
-                "wait_seconds": {"type": "integer", "description": "Optional seconds to wait for task completion (default 0, max 120)."},
-                "limit": {"type": "integer", "description": "Max recent tasks to return when task_id is omitted (default 20)."},
+                "task_id": {"type": "string", "description": "Single task ID to inspect."},
+                "task_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Batch of parallel task IDs to wait on together until all finish or wait_seconds elapses.",
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "Seconds to wait for completion (default 0, max 180; recommend 120 for parallel waits).",
+                },
+                "max_output_chars": {
+                    "type": "integer",
+                    "description": "Max output chars returned per task to prevent orchestrator context bloat (default 2500).",
+                },
+                "full_output": {
+                    "type": "boolean",
+                    "description": "Return untruncated output when explicitly needed (default false).",
+                },
+                "limit": {"type": "integer", "description": "Max recent tasks to return when task_id/task_ids omitted (default 20)."},
             },
         },
         handler=lambda args: manager.check_task(
             task_id=args.get("task_id"),
+            task_ids=args.get("task_ids"),
             wait_seconds=int(args.get("wait_seconds") or 0),
             limit=int(args.get("limit") or 20),
+            max_output_chars=int(args["max_output_chars"]) if args.get("max_output_chars") is not None else 2500,
+            full_output=bool(args.get("full_output", False)),
         ),
     )
 

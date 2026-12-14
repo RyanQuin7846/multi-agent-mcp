@@ -1187,6 +1187,53 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"model={model},effort={eff
             self.assertEqual(m_ref.call_count, 1)
             self.assertEqual(seen_tokens, ["fresh-tok"])
 
+    def test_check_task_batch_wait_and_slim_payload(self) -> None:
+        """Batch check_task(task_ids=...) waits for all tasks at once and slims verbose output/usage/logs."""
+        mock_script = """
+import json, sys, time
+prompt = sys.stdin.read().strip()
+time.sleep(0.25)
+long_text = f"HEADER:{prompt} " + ("X" * 4000)
+print(json.dumps({
+    "session_id": "slim-1",
+    "result": long_text,
+    "is_error": False,
+    "total_cost_usd": 0.4567,
+    "num_turns": 7,
+    "usage": {
+        "input_tokens": 5000,
+        "cache_read_input_tokens": 4000,
+        "output_tokens": 1200,
+        "iterations": [{"huge": "blob"} for _ in range(20)],
+    },
+}))
+"""
+        wrapper = self._make_python_cmd_wrapper("mock_slim_claude", mock_script)
+        with mock.patch.dict(os.environ, {"CLAUDE_BIN": str(wrapper)}):
+            mgr = DispatchManager(self.state_dir)
+            t1 = mgr.dispatch_task(worker="claude", prompt="A", working_dir=str(self.workspace), wait_seconds=0)
+            t2 = mgr.dispatch_task(worker="claude", prompt="B", working_dir=str(self.workspace), wait_seconds=0)
+
+            batch = mgr.check_task(task_ids=[t1["task_id"], t2["task_id"]], wait_seconds=15)
+            self.assertTrue(batch["all_done"])
+            self.assertEqual(batch["running_count"], 0)
+            self.assertEqual(batch["completed_count"], 2)
+            self.assertEqual(len(batch["tasks"]), 2)
+
+            first = batch["tasks"][0]
+            self.assertTrue(first.get("output_truncated"))
+            self.assertLess(len(first["output"]), 2800)
+            self.assertNotIn("recent_logs", first)
+            # Verbose nested iterations[] must be stripped from usage
+            self.assertNotIn("iterations", first["usage"])
+            self.assertEqual(first["usage"]["cost_usd"], 0.4567)
+            self.assertEqual(first["usage"]["turns_or_steps"], 7)
+
+            # full_output=True returns untruncated text
+            full = mgr.check_task(task_id=t1["task_id"], full_output=True)
+            self.assertFalse(full.get("output_truncated", False))
+            self.assertGreater(len(full["output"]), 4000)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
