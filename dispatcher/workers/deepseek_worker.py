@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -13,13 +15,14 @@ from pathlib import Path
 from typing import Any
 
 from ..store import TaskStore
-from .base import LogCallback, WorkerResult, windows_no_window_kwargs
+from .base import LogCallback, WorkerResult, _terminate_process_tree, windows_no_window_kwargs
 
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_REASONER_MODEL = "deepseek-reasoner"
 DEFAULT_MAX_STEPS = 40
+REQUEST_TIMEOUT = 120
 HIGH_EFFORTS = {"high", "xhigh", "max"}
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
 
@@ -65,6 +68,24 @@ def _safe_resolve(root: Path, rel_path: str) -> Path:
     if candidate != root_resolved and root_resolved not in candidate.parents:
         raise ValueError(f"Access denied outside working directory: {rel_path}")
     return candidate
+
+
+def _assert_writable(root: Path, target: Path) -> Path:
+    root = root.resolve()
+    candidate = root / target
+    resolved = candidate.resolve(strict=False)
+    if root not in resolved.parents:
+        raise ValueError(f"Access denied: write target must be inside working directory: {target}")
+
+    # Check both names: a link can point into Git metadata or hide a protected name.
+    for path in (candidate, resolved):
+        parts = path.relative_to(root).parts if path.is_relative_to(root) else path.parts
+        for part in parts:
+            # Win32 ignores trailing dots/spaces and accepts alternate data streams.
+            name = part.partition(":")[0] if os.name == "nt" else part
+            if name.rstrip(" .").lower() in {".git", ".gitmodules"}:
+                raise ValueError(f"Access denied: cannot write Git metadata: {target}")
+    return resolved
 
 
 def _safe_resolve_read(
@@ -219,6 +240,59 @@ def _build_tool_schemas(sandbox_mode: str) -> list[dict[str, Any]]:
     return tools
 
 
+def _run_command(
+    command: str,
+    working_dir: Path,
+    timeout_s: int,
+    cancel_event: threading.Event | None,
+    deadline: float | None,
+) -> str:
+    stop_at = time.monotonic() + timeout_s
+    if deadline is not None:
+        stop_at = min(stop_at, deadline)
+    if cancel_event is not None and cancel_event.is_set():
+        return "Command cancelled."
+    if time.monotonic() >= stop_at:
+        return "Command timed out."
+
+    with subprocess.Popen(
+        command,
+        cwd=str(working_dir),
+        shell=True,
+        start_new_session=os.name != "nt",
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **windows_no_window_kwargs(),
+    ) as proc:
+        while True:
+            remaining = stop_at - time.monotonic()
+            cancelled = cancel_event is not None and cancel_event.is_set()
+            if cancelled or remaining <= 0:
+                # Terminate the shell's children too, including processes holding the pipes.
+                if os.name == "nt":
+                    _terminate_process_tree(proc)
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                return "Command cancelled." if cancelled else "Command timed out."
+            try:
+                stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+
+        out = (stdout + ("\n[stderr]\n" + stderr if stderr else "")).strip()
+        if len(out) > 8000:
+            out = out[:8000] + "\n... [output truncated]"
+        return f"Exit code: {proc.returncode}\n{out}"
+
+
 def _execute_tool(
     name: str,
     args: dict[str, Any],
@@ -226,6 +300,8 @@ def _execute_tool(
     sandbox_mode: str,
     touched: set[str],
     read_only_dirs: list[Path] | None = None,
+    cancel_event: threading.Event | None = None,
+    deadline: float | None = None,
 ) -> str:
     ref_dirs = read_only_dirs or []
     try:
@@ -289,7 +365,7 @@ def _execute_tool(
                 return "Error: write_file is disabled in read-only mode."
             rel = str(args["path"])
             content = str(args["content"])
-            target = _safe_resolve(working_dir, rel)
+            target = _assert_writable(working_dir, Path(rel))
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
             touched.add(str(target.relative_to(working_dir.resolve())).replace("\\", "/"))
@@ -301,7 +377,7 @@ def _execute_tool(
             rel = str(args["path"])
             target_str = str(args["target"])
             replacement = str(args["replacement"])
-            target = _safe_resolve(working_dir, rel)
+            target = _assert_writable(working_dir, Path(rel))
             if not target.is_file():
                 return f"File not found: {rel}"
             text = target.read_text(encoding="utf-8", errors="replace")
@@ -319,22 +395,7 @@ def _execute_tool(
                 return "Error: run_command requires sandbox_mode='full-access'."
             command = str(args["command"])
             timeout_s = min(180, max(5, int(args.get("timeout_seconds") or 60)))
-            res = subprocess.run(
-                command,
-                cwd=str(working_dir),
-                shell=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                check=False,
-                **windows_no_window_kwargs(),
-            )
-            out = (res.stdout + ("\n[stderr]\n" + res.stderr if res.stderr else "")).strip()
-            if len(out) > 8000:
-                out = out[:8000] + "\n... [output truncated]"
-            return f"Exit code: {res.returncode}\n{out}"
+            return _run_command(command, working_dir, timeout_s, cancel_event, deadline)
 
         return f"Unknown tool: {name}"
     except Exception as exc:  # noqa: BLE001
@@ -345,7 +406,7 @@ def _chat_completion(
     base_url: str,
     api_key: str,
     payload: dict[str, Any],
-    timeout_seconds: int = 120,
+    timeout_seconds: int | float = REQUEST_TIMEOUT,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -380,7 +441,9 @@ def run_deepseek_task(
     max_steps: int | None = None,
     read_only_dirs: list[Path] | None = None,
     on_log: LogCallback | None = None,
+    timeout_seconds: int | float | None = None,
 ) -> WorkerResult:
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
         return WorkerResult(
@@ -452,17 +515,29 @@ def run_deepseek_task(
 
     final_content = ""
     last_nonempty_content = ""
-    for step in range(1, effective_max_steps + 1):
+
+    def _stop_reason() -> str | None:
         if cancel_event.is_set():
-            store.save_session_messages(resolved_session, messages)
-            return WorkerResult(
-                ok=False,
-                output="",
-                session_id=resolved_session,
-                error="Task cancelled by user/orchestrator.",
-                usage=usage_totals,
-                files_touched=sorted(touched),
-            )
+            return "Task cancelled by user/orchestrator."
+        if deadline is not None and time.monotonic() >= deadline:
+            return f"DeepSeek task timed out after {timeout_seconds}s."
+        return None
+
+    def _fail(error: str) -> WorkerResult:
+        store.save_session_messages(resolved_session, messages)
+        return WorkerResult(
+            ok=False,
+            output=last_nonempty_content,
+            session_id=resolved_session,
+            error=error,
+            usage=usage_totals,
+            raw_exit_code=1,
+            files_touched=sorted(touched),
+        )
+
+    for step in range(1, effective_max_steps + 1):
+        if reason := _stop_reason():
+            return _fail(reason)
 
         is_final_step = step == effective_max_steps
         payload: dict[str, Any] = {
@@ -474,19 +549,17 @@ def run_deepseek_task(
             payload["tools"] = tools
             payload["tool_choice"] = "none" if is_final_step else "auto"
 
+        request_timeout: int | float = REQUEST_TIMEOUT
+        if deadline is not None:
+            request_timeout = min(REQUEST_TIMEOUT, max(1.0, deadline - time.monotonic()))
         try:
-            resp = _chat_completion(base_url, api_key, payload)
+            resp = _chat_completion(base_url, api_key, payload, timeout_seconds=request_timeout)
+        except TimeoutError:
+            return _fail(_stop_reason() or f"DeepSeek API request timed out after {request_timeout:g}s.")
         except Exception as exc:  # noqa: BLE001
-            store.save_session_messages(resolved_session, messages)
-            return WorkerResult(
-                ok=False,
-                output=final_content or last_nonempty_content,
-                session_id=resolved_session,
-                error=str(exc),
-                usage=usage_totals,
-                raw_exit_code=1,
-                files_touched=sorted(touched),
-            )
+            return _fail(_stop_reason() or str(exc))
+        if reason := _stop_reason():
+            return _fail(reason)
 
         usage_totals["steps"] = step
         step_usage = resp.get("usage") or {}
@@ -495,16 +568,7 @@ def run_deepseek_task(
 
         choices = resp.get("choices") or []
         if not choices:
-            store.save_session_messages(resolved_session, messages)
-            return WorkerResult(
-                ok=False,
-                output=last_nonempty_content,
-                session_id=resolved_session,
-                error=f"Empty response choices from DeepSeek API: {resp}",
-                usage=usage_totals,
-                raw_exit_code=1,
-                files_touched=sorted(touched),
-            )
+            return _fail(f"Empty response choices from DeepSeek API: {resp}")
 
         assistant_msg = choices[0].get("message") or {}
         tool_calls = [] if is_final_step else (assistant_msg.get("tool_calls") or [])
@@ -516,11 +580,8 @@ def run_deepseek_task(
         stored_assistant: dict[str, Any] = {"role": "assistant", "content": content}
         if reasoning_content is not None:
             stored_assistant["reasoning_content"] = reasoning_content
-        if tool_calls:
-            stored_assistant["tool_calls"] = tool_calls
-        messages.append(stored_assistant)
-
         if not tool_calls:
+            messages.append(stored_assistant)
             final_content = content or last_nonempty_content
             store.save_session_messages(resolved_session, messages)
             if on_log:
@@ -547,6 +608,8 @@ def run_deepseek_task(
             if on_log:
                 on_log(f"[deepseek] step {step} -> tool {fn_name}({list(parsed_args.keys())})")
 
+            if reason := _stop_reason():
+                return _fail(reason)
             tool_out = _execute_tool(
                 fn_name,
                 parsed_args,
@@ -554,7 +617,14 @@ def run_deepseek_task(
                 sandbox_mode,
                 touched,
                 read_only_dirs=resolved_ref_dirs,
+                cancel_event=cancel_event,
+                deadline=deadline,
             )
+            # Keep the saved session resumable if a batch stops between calls.
+            if idx_call == 0:
+                stored_assistant["tool_calls"] = []
+                messages.append(stored_assistant)
+            stored_assistant["tool_calls"].append(call)
             # Soft wrap-up nudge on the penultimate step so the final turn delivers a complete conclusion
             if step == effective_max_steps - 1 and idx_call == len(tool_calls) - 1:
                 tool_out += (
@@ -572,6 +642,8 @@ def run_deepseek_task(
                     "content": tool_out,
                 }
             )
+            if reason := _stop_reason():
+                return _fail(reason)
 
     store.save_session_messages(resolved_session, messages)
     return WorkerResult(

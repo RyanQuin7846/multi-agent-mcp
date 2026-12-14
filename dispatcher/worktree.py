@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -10,10 +11,12 @@ from typing import Any
 from .workers.base import windows_no_window_kwargs
 
 
-def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run_git(args: list[str], cwd: Path, *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.fsmonitor=", "-c", "core.hooksPath=", "-c", "core.attributesFile=", *args],
         cwd=str(cwd),
+        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"},
+        timeout=timeout,
         capture_output=True,
         text=True,
         encoding="utf-8",

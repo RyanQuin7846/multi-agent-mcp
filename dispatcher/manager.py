@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import platform
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -20,10 +19,11 @@ from .quota import (
     resolve_worker_default_model,
 )
 from .store import TaskStore
-from .workers.base import WorkerResult, windows_no_window_kwargs
+from .workers.base import WorkerResult
 from .workers.claude_worker import check_claude_health, run_claude_task
 from .workers.codex_worker import check_codex_health, run_codex_task
 from .workers.deepseek_worker import check_deepseek_health, run_deepseek_task
+from .worktree import _run_git
 
 
 VALID_WORKERS = {"claude", "codex", "deepseek"}
@@ -33,17 +33,7 @@ VALID_REASONING_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 
 def _git_status_files(working_dir: Path) -> list[str]:
     try:
-        res = subprocess.run(
-            ["git", "status", "--short"],
-            cwd=str(working_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            check=False,
-            **windows_no_window_kwargs(),
-        )
+        res = _run_git(["status", "--short"], cwd=working_dir, timeout=5)
         if res.returncode != 0:
             return []
         return [line.strip() for line in res.stdout.splitlines() if line.strip()]
@@ -427,6 +417,7 @@ class DispatchManager:
                         sandbox_mode=sandbox_mode,
                         max_steps=max_steps,
                         read_only_dirs=ref_dirs,
+                        timeout_seconds=timeout_seconds,
                         on_log=_on_log,
                     )
                 else:
@@ -580,12 +571,27 @@ class DispatchManager:
             cancel_ev = self._cancel_events.get(task_id)
             done_ev = self._events.get(task_id)
         if cancel_ev is None or task.get("status") != "running":
-            return {"task_id": task_id, "cancelled": False, "status": task.get("status"), "note": "Task is not currently running."}
+            note = "No local worker for this task." if task.get("status") == "running" else "Task is not currently running."
+            return {
+                "task_id": task_id,
+                "cancelled": False,
+                "cancel_state": "none",
+                "status": task.get("status"),
+                "note": note,
+            }
         cancel_ev.set()
         if done_ev is not None:
             done_ev.wait(timeout=5.0)
         updated = self.store.get_task(task_id) or task
-        return {"task_id": task_id, "cancelled": True, "status": updated.get("status")}
+        if updated.get("status") == "running":
+            return {
+                "task_id": task_id,
+                "cancelled": False,
+                "cancel_state": "requested",
+                "status": "running",
+                "note": "Cancellation requested; worker is still winding down.",
+            }
+        return {"task_id": task_id, "cancelled": True, "cancel_state": "done", "status": updated.get("status")}
 
     @staticmethod
     def _compact_usage(usage: Any) -> dict[str, Any]:
