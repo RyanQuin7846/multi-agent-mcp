@@ -302,6 +302,22 @@ def _require_args(args: dict[str, Any], tool_name: str, *required_keys: str) -> 
         )
 
 
+def _strict_bool_arg(args: dict[str, Any], tool_name: str, key: str) -> bool:
+    """Strictly parse a destructive boolean flag: only a real JSON ``true`` enables it.
+
+    ``bool("false")`` is True in Python, so string/number values (e.g. ``"false"``, ``"0"``, ``1``) are
+    rejected with an explicit ValueError instead of silently triggering a destructive action.
+    """
+    value = args.get(key)
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value is True
+    raise ValueError(
+        f"{tool_name} parameter '{key}' must be a JSON boolean (true/false), got {type(value).__name__}: {value!r}."
+    )
+
+
 def _compact_schema_node(node: Any) -> Any:
     """Recursively shrink verbose JSON Schema descriptions for small-context local LLMs."""
     if not isinstance(node, dict):
@@ -638,8 +654,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
         return cleanup_worktree(
             repo_path=args["repo_path"],
             worktree_path=args["worktree_path"],
-            delete_branch=bool(args.get("delete_branch", False)),
-            force=bool(args.get("force", False)),
+            delete_branch=_strict_bool_arg(args, "worktree_cleanup", "delete_branch"),
+            force=_strict_bool_arg(args, "worktree_cleanup", "force"),
         )
 
     _register_std_tool(

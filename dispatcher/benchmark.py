@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import threading
@@ -13,6 +14,16 @@ from pathlib import Path
 from typing import Any
 
 from .manager import DispatchManager, VALID_REASONING_EFFORTS, VALID_SANDBOX_MODES, VALID_WORKERS
+from .store import (
+    DEFAULT_LEASE_SECONDS,
+    INSTANCE_ID,
+    atomic_write_text,
+    file_signature,
+    interprocess_lock,
+    lease_expired,
+    merge_records,
+    read_json_map,
+)
 
 
 DEFAULT_RUBRICS: dict[str, list[str]] = {
@@ -137,42 +148,73 @@ def _build_blind_judge_prompt(
 
 
 class BenchmarkStore:
-    """Thread-safe JSON persistence for blind benchmarks."""
+    """Thread- and process-safe JSON persistence for blind benchmarks (read-merge-write under a file lock)."""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, lease_seconds: float = DEFAULT_LEASE_SECONDS) -> None:
         self.state_dir = state_dir
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.file_path = self.state_dir / "benchmarks.json"
+        self.lock_file = self.state_dir / "benchmarks.json.lock"
+        self.lease_seconds = float(lease_seconds)
+        self.instance_id = INSTANCE_ID
         self._lock = threading.RLock()
         self._items: dict[str, dict[str, Any]] = {}
+        self._disk_sig: tuple[int, int, int] | None = None
+        self._dirty: set[str] = set()
         self._load()
 
     def _load(self) -> None:
-        with self._lock:
-            if not self.file_path.exists():
-                self._items = {}
-                return
+        with self._lock, interprocess_lock(self.lock_file):
+            corrupt = False
+            read_failed = False
             try:
-                data = json.loads(self.file_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    self._items = data
-            except (json.JSONDecodeError, OSError):
-                self._items = {}
+                data, corrupt = read_json_map(self.file_path)
+            except OSError:
+                data = {}
+                read_failed = True
+            self._items = data
+            # Never remember the signature of a file we failed to read, so the next merge retries the disk.
+            self._disk_sig = None if read_failed else file_signature(self.file_path)
 
+            # Only benchmarks whose owning process is gone are interrupted; live sibling instances are untouched.
             changed = False
-            for rec in self._items.values():
-                if rec.get("status") in ("running", "judging"):
+            now = time.time()
+            for bid, rec in self._items.items():
+                if rec.get("status") in ("running", "judging") and lease_expired(rec, self.lease_seconds, now):
                     rec["status"] = "interrupted"
-                    rec["error"] = "MCP server restarted while benchmark was running."
-                    rec["updated_at"] = time.time()
+                    rec["error"] = "MCP server restarted while benchmark was running (owner process is gone)."
+                    rec["updated_at"] = now
+                    self._dirty.add(bid)
                     changed = True
-            if changed:
-                self._save_locked()
+            if changed or corrupt:
+                self._write_locked()
+
+    def _merge_from_disk_locked(self) -> None:
+        sig = file_signature(self.file_path)
+        if sig is None or sig == self._disk_sig:
+            return
+        try:
+            disk, _corrupt = read_json_map(self.file_path)
+        except OSError:
+            return
+        merge_records(self._items, disk, self._dirty)
+        self._disk_sig = file_signature(self.file_path)
+
+    def _write_locked(self) -> None:
+        atomic_write_text(self.file_path, json.dumps(self._items, ensure_ascii=False, indent=2))
+        self._disk_sig = file_signature(self.file_path)
+        self._dirty.clear()
 
     def _save_locked(self) -> None:
-        tmp = self.file_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._items, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.file_path)
+        with interprocess_lock(self.lock_file):
+            self._merge_from_disk_locked()
+            self._write_locked()
+
+    def _refresh_locked(self) -> None:
+        if file_signature(self.file_path) == self._disk_sig:
+            return
+        with interprocess_lock(self.lock_file, timeout=2.0):
+            self._merge_from_disk_locked()
 
     def create(self, benchmark_id: str, record: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -181,9 +223,13 @@ class BenchmarkStore:
                 "benchmark_id": benchmark_id,
                 "created_at": now,
                 "updated_at": now,
+                "owner_pid": os.getpid(),
+                "owner_instance_id": self.instance_id,
+                "heartbeat_at": now,
                 **record,
             }
             self._items[benchmark_id] = full
+            self._dirty.add(benchmark_id)
             self._save_locked()
             return dict(full)
 
@@ -193,17 +239,23 @@ class BenchmarkStore:
                 raise KeyError(f"Benchmark not found: {benchmark_id}")
             rec = self._items[benchmark_id]
             rec.update(updates)
-            rec["updated_at"] = time.time()
+            now = time.time()
+            rec["updated_at"] = now
+            if rec.get("owner_instance_id") == self.instance_id:
+                rec["heartbeat_at"] = now
+            self._dirty.add(benchmark_id)
             self._save_locked()
             return dict(rec)
 
     def get(self, benchmark_id: str) -> dict[str, Any] | None:
         with self._lock:
+            self._refresh_locked()
             rec = self._items.get(benchmark_id)
             return dict(rec) if rec else None
 
     def list_recent(self, limit: int = 20, category: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
+            self._refresh_locked()
             vals = list(self._items.values())
             if category:
                 cat_l = category.strip().lower()
@@ -220,6 +272,33 @@ class BenchmarkManager:
         self.dispatcher = dispatch_manager
         self._lock = threading.RLock()
         self._events: dict[str, threading.Event] = {}
+
+    def _cancel_on_deadline(self, task_id: str, view: dict[str, Any], role: str) -> dict[str, Any]:
+        """Cancel a still-running benchmark task whose deadline expired; return a non-running view."""
+        cancel_res: dict[str, Any] = {}
+        try:
+            cancel_res = self.dispatcher.cancel_task(task_id) or {}
+        except Exception as exc:  # noqa: BLE001 - never let cancellation errors kill the runner
+            cancel_res = {"cancelled": False, "cancel_state": "error", "note": str(exc)}
+        cancel_state = cancel_res.get("cancel_state") or ("done" if cancel_res.get("cancelled") else "requested")
+        status = cancel_res.get("status")
+        if cancel_res.get("cancelled") and status and status != "running":
+            final_status = status
+        else:
+            final_status = "timeout"
+        return {
+            **view,
+            "status": final_status,
+            "error": (
+                f"Benchmark {role} exceeded deadline; cancel_task issued "
+                f"(cancelled={bool(cancel_res.get('cancelled'))}, cancel_state={cancel_state})."
+            ),
+            "cancel": {
+                "cancelled": bool(cancel_res.get("cancelled")),
+                "cancel_state": cancel_state,
+                "status": status,
+            },
+        }
 
     def start_benchmark(
         self,
@@ -348,6 +427,9 @@ class BenchmarkManager:
                     while True:
                         remaining = max(1, int(deadline - time.monotonic()))
                         view = self.dispatcher.check_task(task_id=tid, wait_seconds=min(30, remaining), full_output=True)
+                        if view.get("status") == "running" and time.monotonic() >= deadline:
+                            # Deadline hit: actively cancel the orphan candidate so it stops burning quota.
+                            view = self._cancel_on_deadline(tid, view, "candidate")
                         if view.get("status") != "running" or time.monotonic() >= deadline:
                             collected.append(
                                 {
@@ -428,6 +510,8 @@ class BenchmarkManager:
                 while True:
                     rem = max(1, int(judge_deadline - time.monotonic()))
                     judge_view = self.dispatcher.check_task(task_id=judge_tid, wait_seconds=min(30, rem), full_output=True)
+                    if judge_view.get("status") == "running" and time.monotonic() >= judge_deadline:
+                        judge_view = self._cancel_on_deadline(judge_tid, judge_view, "judge")
                     if judge_view.get("status") != "running" or time.monotonic() >= judge_deadline:
                         break
 
