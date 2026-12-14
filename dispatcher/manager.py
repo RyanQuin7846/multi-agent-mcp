@@ -153,13 +153,19 @@ class DispatchManager:
                     recovered_msg = f"{worker} 余额已恢复充足，已自动切回期望配置（{target_label}）。"
             return baseline_model, requested_effort, None, point, recovered_msg
 
-        with self._lock:
-            self._degraded_workers.add(worker)
+        if guard.get("auto_downgraded"):
+            with self._lock:
+                self._degraded_workers.add(worker)
         eff_model = guard.get("effective_model") or baseline_model
         return eff_model, guard.get("effective_effort"), guard, point, None
 
     @staticmethod
-    def _validate_read_only_dirs(read_only_dirs: Any, working_dir: Path | None = None) -> list[Path]:
+    def _validate_read_only_dirs(
+        read_only_dirs: Any,
+        working_dir: Path | None = None,
+        *,
+        drop_missing: bool = False,
+    ) -> list[Path]:
         """Normalize reference dirs: absolute, existing directories, de-duplicated, never the working_dir itself."""
         if read_only_dirs is None:
             return []
@@ -185,6 +191,8 @@ class DispatchManager:
                 raise ValueError(f"read_only_dir must be an absolute path: {raw!r}")
             p = p.resolve()
             if not p.exists() or not p.is_dir():
+                if drop_missing:
+                    continue
                 raise ValueError(f"read_only_dir does not exist or is not a directory: {p}")
             if cwd_resolved is not None and p == cwd_resolved:
                 # The working_dir is the writable workspace; listing it as read-only is contradictory -> drop it.
@@ -196,10 +204,14 @@ class DispatchManager:
         return validated
 
     @staticmethod
-    def _read_only_enforcement(worker: str, refs: list[Path]) -> str | None:
+    def _read_only_enforcement(worker: str, refs: list[Path], sandbox_mode: str = "workspace-write") -> str | None:
         if not refs:
             return None
-        return "tool-enforced" if worker == "deepseek" else "prompt-convention (CLI mode, not OS-enforced)"
+        if worker == "deepseek":
+            if sandbox_mode == "full-access":
+                return "prompt-convention (full-access run_command not sandboxed)"
+            return "tool-enforced"
+        return "prompt-convention (CLI mode, not OS-enforced)"
 
     def dispatch_task(
         self,
@@ -252,7 +264,7 @@ class DispatchManager:
                 "label": task_label or task_id,
                 "working_dir": str(cwd),
                 "read_only_dirs": [str(p) for p in validated_refs],
-                "read_only_enforcement": self._read_only_enforcement(w, validated_refs),
+                "read_only_enforcement": self._read_only_enforcement(w, validated_refs, sandbox_mode),
                 "max_steps": effective_max_steps,
                 "sandbox_mode": sandbox_mode,
                 "model": effective_model,
@@ -355,8 +367,12 @@ class DispatchManager:
             if max_steps is not None
             else task.get("max_steps")
         )
-        raw_refs = read_only_dirs if read_only_dirs is not None else (task.get("read_only_dirs") or [])
-        validated_refs = self._validate_read_only_dirs(raw_refs, working_dir=cwd)
+        if read_only_dirs is not None:
+            validated_refs = self._validate_read_only_dirs(read_only_dirs, working_dir=cwd, drop_missing=False)
+        else:
+            validated_refs = self._validate_read_only_dirs(
+                task.get("read_only_dirs") or [], working_dir=cwd, drop_missing=True
+            )
 
         # --- atomic compare-and-set: (not running) -> running with a fresh round number ---
         with self._lock:
@@ -405,7 +421,7 @@ class DispatchManager:
             requested_effort=requested_effort,
             max_steps=effective_max_steps,
             read_only_dirs=[str(p) for p in validated_refs],
-            read_only_enforcement=self._read_only_enforcement(current["worker"], validated_refs),
+            read_only_enforcement=self._read_only_enforcement(current["worker"], validated_refs, effective_sandbox),
             quota_guard=quota_guard,
             quota_recovered=quota_recovered,
             quota_before=quota_before or current.get("quota_before"),

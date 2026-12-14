@@ -584,5 +584,45 @@ class TestBenchmarkValidation(unittest.TestCase):
         self.assertEqual(by_prof["claude:y"]["wins"], 0)
 
 
+class TestRedTeamReviewFixes(unittest.TestCase):
+    def test_auto_downgrade_false_does_not_emit_false_recovery(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        svc = mock.Mock()
+        low = {"claude": {"status": "ok", "five_hour": {"remaining_percent": 5.0}}}
+        ok = {"claude": {"status": "ok", "five_hour": {"remaining_percent": 95.0}}}
+        svc.get_quotas_for_worker.side_effect = [low, ok]
+        mgr = DispatchManager(Path(tmp.name), quota_service=svc)
+
+        _, _, guard, _, rec1 = mgr._apply_quota_guard("claude", "opus", "high", auto_downgrade=False)
+        self.assertIsNotNone(guard)
+        self.assertFalse(guard["auto_downgraded"])
+        self.assertIsNone(rec1)
+
+        _, _, guard2, _, rec2 = mgr._apply_quota_guard("claude", "opus", "high", auto_downgrade=True)
+        self.assertIsNone(guard2)
+        self.assertIsNone(rec2)
+
+    def test_deepseek_full_access_read_only_enforcement_not_overstated(self) -> None:
+        refs = [Path(tempfile.gettempdir())]
+        self.assertEqual(DispatchManager._read_only_enforcement("deepseek", refs, "workspace-write"), "tool-enforced")
+        self.assertIn("not sandboxed", DispatchManager._read_only_enforcement("deepseek", refs, "full-access") or "")
+
+    def test_revise_drops_missing_historical_read_only_dir(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        wd = root / "work"
+        wd.mkdir()
+        gone = root / "deleted_ref"
+        kept = root / "kept_ref"
+        kept.mkdir()
+
+        res = DispatchManager._validate_read_only_dirs([str(gone), str(kept)], working_dir=wd, drop_missing=True)
+        self.assertEqual(res, [kept.resolve()])
+        with self.assertRaises(ValueError):
+            DispatchManager._validate_read_only_dirs([str(gone), str(kept)], working_dir=wd, drop_missing=False)
+
+
 if __name__ == "__main__":
     unittest.main()
