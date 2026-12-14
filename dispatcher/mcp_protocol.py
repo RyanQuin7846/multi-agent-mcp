@@ -242,11 +242,11 @@ class StdioMCPServer:
 
     def run_stdio(self) -> None:
         """Main loop reading JSON-RPC messages from stdin and dispatching requests concurrently."""
-        if hasattr(sys.stdin, "reconfigure"):
+        if sys.stdin is not None and hasattr(sys.stdin, "reconfigure"):
             sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-        if hasattr(sys.stdout, "reconfigure"):
+        if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-        if hasattr(sys.stderr, "reconfigure"):
+        if sys.stderr is not None and hasattr(sys.stderr, "reconfigure"):
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
         self._log(f"[{self.name} v{self.version}] MCP stdio server started.")
@@ -312,5 +312,6 @@ class StdioMCPServer:
     @staticmethod
     def _log(message: str) -> None:
         with _STDERR_LOCK:
-            sys.stderr.write(message + "\n")
-            sys.stderr.flush()
+            if sys.stderr is not None:
+                sys.stderr.write(message + "\n")
+                sys.stderr.flush()
