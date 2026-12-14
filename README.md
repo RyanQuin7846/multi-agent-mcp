@@ -2,6 +2,8 @@
 
 [![MIT Licensed](https://img.shields.io/badge/license-MIT-brightgreen.svg?style=flat-square)](LICENSE)
 
+English | [简体中文](README.zh-CN.md)
+
 A zero-dependency Python 3.10+ MCP server (`server.py`) and Antigravity MCP App (**Agent Monitor**) that lets an orchestrator dispatch coding, debugging, testing, review, and blind benchmark tasks to **Claude Code CLI**, **OpenAI Codex CLI**, and the **DeepSeek API**. Built for Antigravity (Gemini) and other MCP clients coordinating multiple agent workers on local repositories.
 
 ## Requirements
