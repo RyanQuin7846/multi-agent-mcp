@@ -85,6 +85,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | `CLAUDE_FALLBACK_MODEL`, `CODEX_FALLBACK_MODEL`, `DEEPSEEK_FALLBACK_MODEL` | *(内置降级梯队)* | 覆盖低额度自动降级时的目标模型 |
 | `QUOTA_WARN_PERCENT`, `QUOTA_CRITICAL_PERCENT` | `20.0`, `10.0` | 5 小时 / 周剩余额度的预警与紧急自动降级阈值 |
 | `DEEPSEEK_WARN_CNY`, `DEEPSEEK_CRITICAL_CNY` | `10.0`, `2.0` | DeepSeek 人民币余额预警与紧急告警阈值 |
+| `GEMINI_QUOTA_TTL_SECONDS` | `600` | `agy usage --json` 独立缓存时间（秒），减少后台 CLI 启动频率 |
 | `MULTI_AGENT_STATE_DIR` | `.state/` | 任务与盲测持久化状态目录 |
 | `MULTI_AGENT_MONITOR_HTML` | `ui/dist/monitor.html` | 自定义编译后的 Agent Monitor UI 文件路径 |
 | `MULTI_AGENT_COMPACT_MODE`（`MCP_COMPACT_MODE`） | *(关闭)* | 设为 `1`/`true`/`yes`/`on` 可精简工具 Schema、将默认 `wait_seconds` 设为 `0` 并省略 MCP App UI 工具 |
@@ -117,12 +118,26 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - **同级 Git Worktree 隔离**：`worktree_create` 在 `<repo>.worktrees/<worker>-<slug>` 创建基于 `agent/<worker>/<slug>` 分支的隔离工作树；`worktree_cleanup` 对 `delete_branch` 和 `force` 执行严格 JSON 布尔校验。
 - **额度感知自动降级与恢复**：`dispatch_task` 与 `revise_task` 默认启用 `auto_downgrade=true`，按缓存的 5 小时与周剩余额度中的较低值触发——`< 20%`（预警）时模型降级并将 `high`/`xhigh`/`max` 降至 `medium`；`<= 10%`（紧急）时模型降级并将推理强度降至 `low`；额度重置后自动恢复原始期望档位。
 - **匿名盲测评估（Blind A/B Benchmark）**：`blind_benchmark` 将同一提示词发给 2–6 个候选配置，对输出加密洗牌后交由盲测评委（默认 `deepseek`、`high` 强度）按维度打分，并通过 `check_benchmark` 聚合分领域能力榜单。
-- **Agent Monitor MCP App**：在 `aux_pane` 与 `global` 入口提供预编译单文件面板 `ui/dist/monitor.html`，实时展示 Gemini（`agy`）、Codex、Claude、DeepSeek 额度、任务日志与盲测结果，面板刷新走 app-only 工具，零 LLM Token 消耗。
+- **Agent Monitor MCP App**：在 `aux_pane` 与 `global` 入口提供预编译单文件面板 `ui/dist/monitor.html`，实时展示 Gemini（`agy`）、Codex、Claude、DeepSeek 额度、任务日志与盲测结果，面板刷新走 app-only 工具，零 LLM Token 消耗。在 Windows 上，原生 `agy` 额度查询以挂起单进程 Job Object（`ActiveProcessLimit=1`）运行，杜绝其内部版本检查拉起孙进程导致终端黑框闪现。
+
+## 可选：零 Token 每日自动更新（Windows）
+
+可通过仓库自带脚本注册无窗口 Windows 计划任务（`MultiAgentMCP-AutoUpdate`），使用 `pythonw.exe` 每天静默运行 `scripts/auto_update.py`（仅在 `main` 分支且工作区干净时执行 `git pull --ff-only`，日志写入 `.state/auto_update.log`）：
+
+```powershell
+# 注册每日任务（默认 09:00，若当时关机则下次开机自动补跑）
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Install
+
+# 查看状态与日志 / 立即执行一次 / 卸载任务
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Status
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -RunNow
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Uninstall
+```
 
 ## 测试
 
 ```bash
-python3 tests/test_dispatcher.py
+python3 -m unittest discover -s tests -v
 ```
 
 ## MCP 工具列表

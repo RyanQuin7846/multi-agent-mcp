@@ -85,6 +85,7 @@ Additional optional environment variables read at runtime:
 | `CLAUDE_FALLBACK_MODEL`, `CODEX_FALLBACK_MODEL`, `DEEPSEEK_FALLBACK_MODEL` | *(built-in ladder)* | Override target model for low-quota auto-downgrade |
 | `QUOTA_WARN_PERCENT`, `QUOTA_CRITICAL_PERCENT` | `20.0`, `10.0` | Remaining 5h/weekly quota thresholds for warning and critical auto-downgrade |
 | `DEEPSEEK_WARN_CNY`, `DEEPSEEK_CRITICAL_CNY` | `10.0`, `2.0` | DeepSeek CNY balance thresholds for warning and critical alerts |
+| `GEMINI_QUOTA_TTL_SECONDS` | `600` | Longer cache TTL (seconds) for `agy usage --json` to avoid frequent CLI spawns |
 | `MULTI_AGENT_STATE_DIR` | `.state/` | Directory for persisted task and benchmark state |
 | `MULTI_AGENT_MONITOR_HTML` | `ui/dist/monitor.html` | Custom path to the compiled Agent Monitor UI bundle |
 | `MULTI_AGENT_COMPACT_MODE` (`MCP_COMPACT_MODE`) | *(off)* | Set to `1`/`true`/`yes`/`on` to shrink tool schemas, default `wait_seconds` to `0`, and omit MCP App UI tools |
@@ -117,12 +118,26 @@ Credentials are read at runtime from environment variables or local authenticate
 - **Sibling Git worktrees**: `worktree_create` places isolated worktrees at `<repo>.worktrees/<worker>-<slug>` on `agent/<worker>/<slug>` branches; `worktree_cleanup` requires JSON booleans for `delete_branch` and `force`.
 - **Quota-aware auto-downgrade**: `dispatch_task` and `revise_task` default to `auto_downgrade=true`, checking the lower of the cached 5h and weekly remaining quota — at `< 20%` (warning), stepping down the model tier and reducing `high`/`xhigh`/`max` effort to `medium`; at `<= 10%` (critical), stepping down the model tier and reducing effort to `low`; and restoring the requested tier after reset.
 - **Blind A/B benchmarking**: `blind_benchmark` runs 2–6 candidates on an identical prompt, shuffles anonymized outputs for a blind judge (default `deepseek` at `high` effort), and records per-category scores for `check_benchmark`.
-- **Agent Monitor MCP App**: serves `ui/dist/monitor.html` at `aux_pane` and `global` entrypoints, tracking Gemini (`agy`), Codex, Claude, and DeepSeek quotas plus live task logs and benchmarks via app-only tools that consume zero LLM tokens.
+- **Agent Monitor MCP App**: serves `ui/dist/monitor.html` at `aux_pane` and `global` entrypoints, tracking Gemini (`agy`), Codex, Claude, and DeepSeek quotas plus live task logs and benchmarks via app-only tools that consume zero LLM tokens. On Windows, native `agy` quota probes run inside a suspended single-process Job Object (`ActiveProcessLimit=1`) so internal update checks cannot flash a visible console window.
+
+## Optional: Zero-token daily auto-update (Windows)
+
+Register a windowless Windows Scheduled Task (`MultiAgentMCP-AutoUpdate`) that runs `scripts/auto_update.py` via `pythonw.exe` once a day (`git pull --ff-only` only when on `main` with a clean working tree, logging to `.state/auto_update.log`):
+
+```powershell
+# Install daily task (default 09:00, auto-catches up after boot if missed)
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Install
+
+# Check status & recent log / run once now / uninstall
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Status
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -RunNow
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Uninstall
+```
 
 ## Testing
 
 ```bash
-python3 tests/test_dispatcher.py
+python3 -m unittest discover -s tests -v
 ```
 
 ## MCP tools
