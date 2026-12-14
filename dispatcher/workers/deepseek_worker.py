@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
-import signal
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -15,7 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from ..store import TaskStore
-from .base import LogCallback, WorkerResult, _terminate_process_tree, windows_no_window_kwargs
+from .base import (
+    LogCallback,
+    WorkerResult,
+    _terminate_process_tree,
+    build_sanitized_subprocess_env,
+    windows_no_window_kwargs,
+)
 
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
@@ -260,6 +268,7 @@ def _run_command(
         cwd=str(working_dir),
         shell=True,
         start_new_session=os.name != "nt",
+        env=build_sanitized_subprocess_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -273,13 +282,7 @@ def _run_command(
             cancelled = cancel_event is not None and cancel_event.is_set()
             if cancelled or remaining <= 0:
                 # Terminate the shell's children too, including processes holding the pipes.
-                if os.name == "nt":
-                    _terminate_process_tree(proc)
-                else:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                _terminate_process_tree(proc)
                 return "Command cancelled." if cancelled else "Command timed out."
             try:
                 stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
@@ -291,6 +294,37 @@ def _run_command(
         if len(out) > 8000:
             out = out[:8000] + "\n... [output truncated]"
         return f"Exit code: {proc.returncode}\n{out}"
+
+
+def _decode_for_edit(raw: bytes) -> tuple[str, str, bytes]:
+    """Honor BOMs (including byte order) and require a lossless round trip."""
+    for bom, encoding in (
+        (codecs.BOM_UTF8, "utf-8"),
+        (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"),
+    ):
+        if raw.startswith(bom):
+            return raw[len(bom):].decode(encoding), encoding, bom
+    for encoding in ("utf-8", "gbk", "gb18030"):
+        try:
+            text = raw.decode(encoding)
+            if text.encode(encoding) == raw and "\0" not in text:
+                return text, encoding, b""
+        except UnicodeError:
+            continue
+    raise ValueError("Cannot determine a lossless text encoding, refusing to edit.")
+
+
+def _atomic_replace(target: Path, data: bytes) -> None:
+    temp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+    temp_path = Path(temp.name)
+    try:
+        with temp:
+            temp.write(data)
+        shutil.copymode(target, temp_path)
+        os.replace(temp_path, target)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def _execute_tool(
@@ -380,12 +414,15 @@ def _execute_tool(
             target = _assert_writable(working_dir, Path(rel))
             if not target.is_file():
                 return f"File not found: {rel}"
-            text = target.read_text(encoding="utf-8", errors="replace")
+            text, encoding, bom = _decode_for_edit(target.read_bytes())
+            newline = "\r\n" if text.partition("\n")[0].endswith("\r") else "\n"
+            target_str = target_str.replace("\r\n", "\n").replace("\n", newline)
+            replacement = replacement.replace("\r\n", "\n").replace("\n", newline)
             if target_str not in text:
                 return f"Error: target snippet not found in {rel}."
             count = text.count(target_str)
             new_text = text.replace(target_str, replacement, 1)
-            target.write_text(new_text, encoding="utf-8")
+            _atomic_replace(target, bom + new_text.encode(encoding))
             touched.add(str(target.relative_to(working_dir.resolve())).replace("\\", "/"))
             note = " (replaced first occurrence)" if count > 1 else ""
             return f"Edited {rel} successfully{note}."

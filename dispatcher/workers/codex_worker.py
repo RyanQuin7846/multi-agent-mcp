@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
-from .base import LogCallback, WorkerResult, find_executable, run_subprocess_cancellable, windows_no_window_kwargs
+from .base import (
+    LogCallback,
+    WorkerResult,
+    _build_windows_safe_cmd,
+    build_sanitized_subprocess_env,
+    find_executable,
+    run_subprocess_cancellable,
+    validate_cli_arg,
+    windows_no_window_kwargs,
+)
 
 
 SANDBOX_MAP = {
@@ -53,6 +63,7 @@ def check_codex_health() -> dict[str, Any]:
             errors="replace",
             timeout=10,
             check=False,
+            env=build_sanitized_subprocess_env(),
             **windows_no_window_kwargs(),
         )
         version = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr).strip() else "unknown"
@@ -65,6 +76,35 @@ def check_codex_health() -> dict[str, Any]:
         }
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "binary": binary, "version": None, "hint": str(exc)}
+
+
+def _resume_args(binary: str, session_id: str, sandbox: str, on_log: LogCallback | None) -> list[str]:
+    """Place the sandbox flag on the subcommand that owns it in this CLI."""
+    try:
+        help_result = subprocess.run(
+            _build_windows_safe_cmd([binary, "exec", "resume", "--help"]),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=3, check=False, env=build_sanitized_subprocess_env(),
+            **windows_no_window_kwargs(),
+        )
+        help_text = (help_result.stdout or help_result.stderr or "").strip() if help_result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        help_text = ""
+
+    if help_text:
+        match = re.search(r"(?m)^\s*(-s|--sandbox)(?=[,\s=]|$)", help_text)
+        if match:
+            return ["exec", "resume", session_id, match.group(1), sandbox]
+        # Current Codex accepts -s on exec before resume, not after it.
+        return ["exec", "-s", sandbox, "resume", session_id]
+
+    # Wrappers without help must still accept an explicit sandbox flag.
+    # Never retry a rejected flag by silently dropping it.
+    if sandbox != "workspace-write":
+        raise ValueError(f"Cannot verify Codex resume sandbox support for {sandbox}.")
+    if on_log:
+        on_log("[codex] resume help unavailable, requesting -s workspace-write (support unverified)")
+    return ["exec", "resume", session_id, "-s", sandbox]
 
 
 def _parse_codex_jsonl(raw_stdout: str) -> tuple[str | None, str, dict[str, Any]]:
@@ -99,7 +139,9 @@ def _parse_codex_jsonl(raw_stdout: str) -> tuple[str | None, str, dict[str, Any]
             text = item.get("text")
             if isinstance(text, str) and text.strip():
                 messages.append(text.strip())
-        elif event.get("type") in ("agent_message", "message", "final_answer"):
+        elif event.get("type") in ("agent_message", "message", "final_answer") and event.get("role") in (
+            None, "assistant", "agent"
+        ):
             text = event.get("text") or event.get("content") or event.get("message")
             if isinstance(text, str) and text.strip():
                 messages.append(text.strip())
@@ -119,6 +161,14 @@ def run_codex_task(
     timeout_seconds: int = 900,
     on_log: LogCallback | None = None,
 ) -> WorkerResult:
+    effective_model = model if model is not None else os.environ.get("CODEX_MODEL") or None
+    if effective_model is not None:
+        validate_cli_arg(effective_model, "model")
+    if session_id is not None:
+        validate_cli_arg(session_id, "session_id")
+    if sandbox_mode not in SANDBOX_MAP:
+        raise ValueError(f"Invalid Codex sandbox_mode: {sandbox_mode}")
+
     binary = find_executable("codex", "CODEX_BIN")
     if not binary:
         return WorkerResult(
@@ -128,7 +178,6 @@ def run_codex_task(
             raw_exit_code=127,
         )
 
-    effective_model = (model or os.environ.get("CODEX_MODEL", "")).strip() or None
     raw_effort = (reasoning_effort or os.environ.get("CODEX_EFFORT", "")).strip().lower() or None
     effective_effort = None
     if raw_effort:
@@ -142,38 +191,17 @@ def run_codex_task(
             )
         effective_effort = EFFORT_MAP[raw_effort]
 
-    codex_sandbox = SANDBOX_MAP.get(sandbox_mode, "workspace-write")
+    codex_sandbox = SANDBOX_MAP[sandbox_mode]
+    args = _resume_args(binary, session_id, codex_sandbox, on_log) if session_id else ["exec", "-s", codex_sandbox]
     fd, tmp_out_name = tempfile.mkstemp(prefix="codex_last_", suffix=".txt")
     os.close(fd)
     tmp_out = Path(tmp_out_name)
 
     try:
-        if session_id:
-            cmd = [
-                binary,
-                "exec",
-                "resume",
-                session_id,
-                "--json",
-                "--skip-git-repo-check",
-                "-c",
-                'approval_policy="never"',
-                "-o",
-                str(tmp_out),
-            ]
-        else:
-            cmd = [
-                binary,
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "-s",
-                codex_sandbox,
-                "-c",
-                'approval_policy="never"',
-                "-o",
-                str(tmp_out),
-            ]
+        cmd = [
+            binary, *args, "--json", "--skip-git-repo-check",
+            "-c", 'approval_policy="never"', "-o", str(tmp_out),
+        ]
 
         if effective_model:
             cmd.extend(["-m", effective_model])
@@ -183,9 +211,9 @@ def run_codex_task(
         cmd.append("-")
 
         if on_log:
-            mode_note = f"resume={session_id}" if session_id else f"new-session, sandbox={codex_sandbox}"
+            mode_note = f"resume={session_id}" if session_id else "new-session"
             on_log(
-                f"[codex] launching ({mode_note}, "
+                f"[codex] launching ({mode_note}, requested sandbox={codex_sandbox}, "
                 f"model={effective_model or 'default'}, effort={effective_effort or 'default'})"
             )
 
@@ -213,17 +241,18 @@ def run_codex_task(
         file_msg = ""
         if tmp_out.exists():
             try:
-                file_msg = tmp_out.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
+                file_msg = tmp_out.read_text(encoding="utf-8-sig").strip()
+            except (OSError, UnicodeDecodeError):
                 file_msg = ""
 
-        final_output = file_msg or parsed_msg or stdout_text.strip()
-        ok = exit_code == 0
+        final_output = file_msg or parsed_msg
+        ok = exit_code == 0 and bool(final_output)
+        reason = f"codex exited with {exit_code}" if exit_code else "Codex returned no agent message or result file."
         return WorkerResult(
             ok=ok,
             output=final_output,
             session_id=resolved_session,
-            error=None if ok else (stderr_text.strip() or final_output or f"codex exited with {exit_code}"),
+            error=None if ok else (stderr_text.strip() or reason),
             usage=usage,
             raw_exit_code=exit_code,
         )

@@ -15,6 +15,20 @@ SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
 _STDERR_LOCK = threading.Lock()
 
 
+def _read_frame(stream: Any, length: int, *, text_stream: bool) -> bytes:
+    """Read exactly length UTF-8 bytes, including across short pipe reads."""
+    data = bytearray()
+    while len(data) < length:
+        # A text-only host has no buffer. Count one code point at a time there.
+        chunk = stream.read(1 if text_stream else min(length - len(data), 65536))
+        if not chunk:
+            raise EOFError("Incomplete Content-Length payload")
+        data.extend(chunk.encode("utf-8") if text_stream else chunk)
+    if len(data) != length:
+        raise ValueError("Content-Length splits a UTF-8 character")
+    return bytes(data)
+
+
 @dataclass
 class ToolResult:
     """Explicit tool response carrying both model-readable text and structuredContent for MCP Apps."""
@@ -251,36 +265,46 @@ class StdioMCPServer:
 
         self._log(f"[{self.name} v{self.version}] MCP stdio server started.")
 
+        # Use one buffer for headers, framed bodies and newline-delimited messages.
+        # Mixing TextIOWrapper.readline with buffer.read loses prefetched bytes.
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=self.max_workers,
             thread_name_prefix="mcp-rpc",
         ) as pool:
             while True:
-                raw_line = sys.stdin.readline()
+                raw_line = stream.readline()
                 if not raw_line:
                     break
-                line = raw_line.strip()
+                text_stream = isinstance(raw_line, str)
+                line = (raw_line.encode("utf-8") if text_stream else raw_line).strip()
                 if not line:
                     continue
 
-                if line.lower().startswith("content-length:"):
+                if line.lower().startswith(b"content-length:"):
                     try:
-                        length = int(line.split(":", 1)[1].strip())
+                        length = int(line.split(b":", 1)[1].strip())
                     except ValueError:
                         continue
+                    if length < 0:
+                        continue
                     while True:
-                        hdr = sys.stdin.readline()
-                        if not hdr or hdr.strip() == "":
+                        hdr = stream.readline()
+                        if not hdr or not hdr.strip():
                             break
-                    payload_text = sys.stdin.read(length)
+                    try:
+                        payload = _read_frame(stream, length, text_stream=text_stream)
+                    except (EOFError, ValueError) as exc:
+                        self._log(str(exc))
+                        continue
                     use_content_length = True
                 else:
-                    payload_text = line
+                    payload = line
                     use_content_length = False
 
                 try:
-                    msg = json.loads(payload_text)
-                except json.JSONDecodeError as exc:
+                    msg = json.loads(payload.decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                     self._log(f"Invalid JSON received: {exc}")
                     continue
 
