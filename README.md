@@ -58,37 +58,59 @@ You do not need to memorize terminal commands or JSON syntax. Copy the prompts b
 
 Send this prompt to your Agent:
 
-> Clone `https://github.com/RyanQuin7846/multi-agent-mcp.git` to a local folder. On Windows, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` (leave the DeepSeek API key empty during installation so I can fill it in myself). On macOS/Linux, check that Python 3.10+ and Git are installed and prepare the repo for MCP configuration.
+```text
+Clone https://github.com/RyanQuin7846/multi-agent-mcp.git to a local folder. On Windows, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` (leave the DeepSeek API key empty during installation so I can fill it in myself). On macOS/Linux, check that Python 3.10+ and Git are installed and prepare the repo for MCP configuration.
+```
 
 ### 3. Ask your Agent to finish configuration (fill in your DeepSeek key yourself)
 
 Send this prompt to your Agent:
 
-> Check `~/.gemini/config/mcp_config.json` and make sure `multi-agent-dispatcher` points to my real Python 3.10+ executable (not the Windows Store `WindowsApps` stub) and the local `server.py`, and install `skill/multi-agent-orchestrator/SKILL.md` into `~/.gemini/config/skills/multi-agent-orchestrator/SKILL.md`. Do NOT ask me to paste my API key into chat — just open `mcp_config.json` for me so I can paste my `DEEPSEEK_API_KEY` myself.
+```text
+Check ~/.gemini/config/mcp_config.json and make sure multi-agent-dispatcher points to my real Python 3.10+ executable (not the Windows Store WindowsApps stub) and the local server.py, and install skill/multi-agent-orchestrator/SKILL.md into ~/.gemini/config/skills/multi-agent-orchestrator/SKILL.md. Do NOT ask me to paste my API key into chat — just open mcp_config.json for me so I can paste my DEEPSEEK_API_KEY myself.
+```
 
 > [!IMPORTANT]
 > For security, always paste your real `DEEPSEEK_API_KEY` directly into `~/.gemini/config/mcp_config.json` yourself instead of sharing it in chat or committing it to Git.
 
 ### 4. Restart Antigravity & Quick start
 
-After restarting Antigravity, try these three prompts:
+After restarting Antigravity, copy and send any of these three prompts:
 
-- **Check health & open the live dashboard**:
-  > Run `agent_doctor` to verify my workers, and open the **Agent Monitor** panel.
-- **Run a multi-agent task with cross-model review**:
-  > Use multi-agent orchestration for this task: isolate code changes in a Git worktree, dispatch implementation to Codex or Claude, have a different model family review the diff, and revise in the same thread if needed.
-- **Blind-test which model is best for your task**:
-  > Run `blind_benchmark` on this prompt across my available workers and show me the unblinded scores.
+**Check health & open the live dashboard:**
+
+```text
+Run agent_doctor to verify my workers, and open the Agent Monitor panel.
+```
+
+**Run a multi-agent task with cross-model review:**
+
+```text
+Use multi-agent orchestration for this task: isolate code changes in a Git worktree, dispatch implementation to Codex or Claude, have a different model family review the diff, and revise in the same thread if needed.
+```
+
+**Blind-test which model is best for your task:**
+
+```text
+Run blind_benchmark on this prompt across my available workers and show me the unblinded scores.
+```
 
 ### 5. Optional: Turn on silent daily auto-update (Windows)
 
 Send this prompt to your Agent:
 
-> Run `powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Install` in the `multi-agent-mcp` folder so it checks for updates silently once a day (and tell me how to uninstall it later if I want to turn it off).
+```text
+Run `powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Install` in the multi-agent-mcp folder so it checks for updates silently once a day, and tell me how to uninstall it later if I want to turn it off.
+```
 
 ### 6. Self-check & what the 12 tools do (plain English)
 
-- **Verify everything works**: just tell your Agent: *"Run the unit tests in `multi-agent-mcp` and tell me if everything passes."*
+**Verify everything works** — send this prompt to your Agent:
+
+```text
+Run the unit tests in multi-agent-mcp and tell me if everything passes.
+```
+
 - **What the 12 tools do** (you never have to call them manually — your Agent picks them automatically):
   - **Check status & quotas**: `agent_doctor` (environment check), `get_quotas` (check remaining 5h/weekly quotas and DeepSeek balance), `open_monitor` (open the live visual dashboard).
   - **Keep parallel edits conflict-free**: `worktree_create` (give each worker its own isolated folder/branch), `worktree_diff` (inspect what a worker changed), `worktree_cleanup` (clean up after merging).

@@ -58,37 +58,59 @@
 
 把这句话发给 Agent：
 
-> 帮我把 `https://github.com/RyanQuin7846/multi-agent-mcp.git` 克隆到本地目录。如果是 Windows，请运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`（安装过程中 DeepSeek API Key 先留空，我稍后自己填）；如果是 macOS/Linux，请确认已安装 Python 3.10+ 和 Git，并准备好 MCP 服务端路径。
+```text
+帮我把 https://github.com/RyanQuin7846/multi-agent-mcp.git 克隆到本地目录。如果是 Windows，请运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`（安装过程中 DeepSeek API Key 先留空，我稍后自己填）；如果是 macOS/Linux，请确认已安装 Python 3.10+ 和 Git，并准备好 MCP 服务端路径。
+```
 
 ### 3. 让 Agent 帮你自动配置（DeepSeek API Key 自己手动填）
 
 把这句话发给 Agent：
 
-> 帮我检查 `~/.gemini/config/mcp_config.json`，确认 `multi-agent-dispatcher` 指向真实的 Python 3.10+ 路径（避开 Windows 应用商店的 `WindowsApps` 占位符）和本地 `server.py`，并把 `skill/multi-agent-orchestrator/SKILL.md` 安装到 `~/.gemini/config/skills/multi-agent-orchestrator/SKILL.md`。不要让我在聊天里发 API Key，直接帮我打开 `mcp_config.json`，我自己把 `DEEPSEEK_API_KEY` 填进去。
+```text
+帮我检查 ~/.gemini/config/mcp_config.json，确认 multi-agent-dispatcher 指向真实的 Python 3.10+ 路径（避开 Windows 应用商店的 WindowsApps 占位符）和本地 server.py，并把 skill/multi-agent-orchestrator/SKILL.md 安装到 ~/.gemini/config/skills/multi-agent-orchestrator/SKILL.md。不要让我在聊天里发 API Key，直接帮我打开 mcp_config.json，我自己把 DEEPSEEK_API_KEY 填进去。
+```
 
 > [!IMPORTANT]
 > 出于安全考虑，请务必亲手把真实的 `DEEPSEEK_API_KEY` 填进 `~/.gemini/config/mcp_config.json`，不要直接发在聊天记录里，也不要提交到 Git 仓库。
 
 ### 4. 重启 Antigravity 后，直接这样开始用
 
-重启 Antigravity 后，把下面三句话当模板直接用：
+重启 Antigravity 后，复制下面任意一句直接发送：
 
-- **一键体检 + 打开可视化额度面板**：
-  > 帮我运行 `agent_doctor` 检查各个 Agent 是否就绪，并打开 **Agent Monitor** 面板。
-- **派发多 Agent 协同任务（带隔离与跨模型复检）**：
-  > 用多 Agent 协作完成这个需求：先给编码任务建隔离 Git 工作树，派给 Codex 或 Claude 实现，完成后换另一家模型审查改动，有问题直接在原线程返工。
-- **匿名盲测，看看哪个模型最适合你的任务**：
-  > 用 `blind_benchmark` 对这个任务匿名盲测我现有的几个模型，跑完把打分结果发给我。
+**一键体检 + 打开可视化额度面板：**
+
+```text
+帮我运行 agent_doctor 检查各个 Agent 是否就绪，并打开 Agent Monitor 面板。
+```
+
+**派发多 Agent 协同任务（带隔离与跨模型复检）：**
+
+```text
+用多 Agent 协作完成这个需求：先给编码任务建隔离 Git 工作树，派给 Codex 或 Claude 实现，完成后换另一家模型审查改动，有问题直接在原线程返工。
+```
+
+**匿名盲测，看看哪个模型最适合你的任务：**
+
+```text
+用 blind_benchmark 对这个任务匿名盲测我现有的几个模型，跑完把打分结果发给我。
+```
 
 ### 5. 可选：让 Agent 开启每日静默自动更新（Windows）
 
 把这句话发给 Agent：
 
-> 在 `multi-agent-mcp` 目录运行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Install`，帮我开启每天一次的静默自动更新（也告诉我以后如果想关掉怎么卸载）。
+```text
+在 multi-agent-mcp 目录运行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Install`，帮我开启每天一次的静默自动更新，也告诉我以后如果想关掉怎么卸载。
+```
 
 ### 6. 怎么验证装好了？以及 12 个工具分别是干嘛的
 
-- **验证环境没问题**：直接对 Agent 说：*“帮我运行 `multi-agent-mcp` 的单元测试，告诉我是否全部通过。”*
+**验证环境没问题** — 把这句话发给 Agent：
+
+```text
+帮我运行 multi-agent-mcp 的单元测试，告诉我是否全部通过。
+```
+
 - **12 个工具人话速览**（你不需要自己记工具名，正常提需求时 Agent 会自动调用）：
   - **看状态与额度**：`agent_doctor`（环境体检）、`get_quotas`（查 5 小时/周额度与 DeepSeek 余额）、`open_monitor`（打开实时监控面板）。
   - **防冲突隔离干活**：`worktree_create`（给每个助手开独立文件夹与分支）、`worktree_diff`（看它改了哪些代码）、`worktree_cleanup`（合并完清理现场）。
