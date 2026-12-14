@@ -84,6 +84,26 @@ def resolve_worker_default_model(worker: str, effort: str | None = None) -> str 
     return None
 
 
+# Capability tier per worker (higher = stronger / more expensive). Used to make sure a *_FALLBACK_MODEL override
+# can only ever move a task DOWN the ladder, never "downgrade" a cheap model into a stronger one.
+_MODEL_TIER_KEYWORDS: dict[str, list[tuple[str, int]]] = {
+    "claude": [("fable", 4), ("opus", 3), ("sonnet", 2), ("haiku", 1)],
+    "codex": [("astra", 4), ("sol", 3), ("terra", 2), ("luna", 1)],
+    "deepseek": [("pro", 2), ("reasoner", 2), ("flash", 1), ("chat", 1)],
+}
+
+
+def model_tier_rank(worker: str, model: str | None) -> int | None:
+    """Return the capability tier of ``model`` for ``worker`` (higher is stronger), or None if unknown."""
+    name = (model or "").strip().lower()
+    if not name:
+        return None
+    for keyword, rank in _MODEL_TIER_KEYWORDS.get(worker.strip().lower(), []):
+        if keyword in name:
+            return rank
+    return None
+
+
 def _next_lower_model(worker: str, current_model: str | None) -> str | None:
     """Return the next-tier-down model for a worker, or None if already at the lowest tier."""
     w = worker.strip().lower()
@@ -91,7 +111,11 @@ def _next_lower_model(worker: str, current_model: str | None) -> str | None:
     cur = (current_model or "").strip()
     cur_l = cur.lower()
     if env_override and env_override.lower() != cur_l:
-        return env_override
+        cur_rank = model_tier_rank(w, cur)
+        ovr_rank = model_tier_rank(w, env_override)
+        # Only honour the override when it is provably a lower tier (or tiers cannot be compared at all).
+        if cur_rank is None or ovr_rank is None or ovr_rank < cur_rank:
+            return env_override
 
     ladder = _MODEL_DOWNGRADE_STEP.get(w) or {}
     if cur_l in ladder:
@@ -214,7 +238,7 @@ def evaluate_worker_quota(
     ds_crit = deepseek_critical_cny if deepseek_critical_cny is not None else _env_float("DEEPSEEK_CRITICAL_CNY", DEFAULT_DEEPSEEK_CRITICAL_CNY)
 
     result: dict[str, Any] = {
-        "level": "ok",
+        "level": "unknown",
         "worker": w,
         "requested_effort": req_effort,
         "effective_effort": req_effort,
@@ -233,12 +257,20 @@ def evaluate_worker_quota(
         "suggested_effort": None,
         "suggested_model": None,
         "alternative_workers": [],
+        "unknown_reason": None,
     }
+    # "unknown" (no snapshot / failed query / missing windows) is deliberately NOT "ok": callers must not treat a
+    # broken quota probe as healthy headroom (e.g. announce a recovery), but also must not downgrade on no data.
     if not isinstance(quotas, dict):
+        result["unknown_reason"] = "no quota snapshot"
         return result
 
     info = quotas.get(w)
-    if not isinstance(info, dict) or info.get("status") != "ok":
+    if not isinstance(info, dict):
+        result["unknown_reason"] = f"no quota data for {w}"
+        return result
+    if info.get("status") != "ok":
+        result["unknown_reason"] = f"{w} quota status={info.get('status')!r}: {info.get('error') or 'query failed'}"
         return result
 
     # Collect healthier alternatives from the same cached snapshot
@@ -272,6 +304,7 @@ def evaluate_worker_quota(
         if isinstance(wk.get("remaining_percent"), (int, float)):
             candidates.append((float(wk["remaining_percent"]), "7d", wk.get("resets_at")))
         if not candidates:
+            result["unknown_reason"] = f"{w} quota has no 5h/7d remaining_percent window"
             return result
         min_rem, min_win, min_reset = min(candidates, key=lambda x: x[0])
         result["remaining_percent"] = round(min_rem, 1)
@@ -296,6 +329,7 @@ def evaluate_worker_quota(
             reason_prefix = f"deepseek 余额偏低（剩余 {sym}{bal:.2f} < {sym}{ds_warn:.0f}）"
 
     if level == "ok":
+        result["level"] = "ok"
         return result
 
     result["level"] = level
@@ -303,10 +337,11 @@ def evaluate_worker_quota(
 
     baseline_effort = req_effort or _default_worker_effort(w)
     downgraded_effort: str | None = None
-    if w == "deepseek":
+    if level == "critical":
+        # Critical headroom: drop straight to the cheapest reasoning tier for every worker.
+        downgraded_effort = "low" if baseline_effort != "low" else None
+    elif w == "deepseek":
         downgraded_effort = _DEEPSEEK_DOWNGRADE_STEP.get(baseline_effort)
-    elif level == "critical":
-        downgraded_effort = _DOWNGRADE_FROM_ANY.get(baseline_effort)
     elif level == "warning":
         downgraded_effort = _DOWNGRADE_FROM_HIGH.get(baseline_effort)
 
@@ -946,6 +981,9 @@ class QuotaService:
         self._last_fetch: float = 0.0
         self._gemini_last_fetch: float = 0.0
         self._worker_last_fetch: dict[str, float] = {}
+        # Monotonic time at which the fetch that produced each cached worker entry *started*. A slower refresh that
+        # started earlier must never overwrite a newer single-worker refresh result that landed in the meantime.
+        self._worker_fetch_started: dict[str, float] = {}
         self._inflight: threading.Event | None = None
         self._worker_inflight: dict[str, threading.Event] = {}
 
@@ -987,6 +1025,7 @@ class QuotaService:
             return self.get_cached_quotas()
 
         try:
+            fetch_started = time.monotonic()
             if w == "claude":
                 fresh = fetch_claude_quota(timeout_seconds=timeout_seconds)
             elif w == "codex":
@@ -995,6 +1034,9 @@ class QuotaService:
                 fresh = fetch_deepseek_balance(timeout_seconds=timeout_seconds)
 
             with self._lock:
+                if self._worker_fetch_started.get(w, float("-inf")) > fetch_started and self._cache is not None:
+                    # A refresh that started after us already landed; our result is older -> keep the newer one.
+                    return self.get_cached_quotas()
                 base = dict(self._cache) if self._cache else {}
                 prev_w = base.get(w) if isinstance(base.get(w), dict) else None
                 # Keep previous Claude OAuth window on temporary 429 ONLY if its reset time hasn't passed
@@ -1014,6 +1056,7 @@ class QuotaService:
                 base["updated_at"] = _now_iso()
                 self._cache = base
                 self._worker_last_fetch[w] = time.monotonic()
+                self._worker_fetch_started[w] = fetch_started
                 return {**base, "cached": False, "cache_age_seconds": 0.0}
         finally:
             with self._lock:
@@ -1035,7 +1078,7 @@ class QuotaService:
 
         worker_info = cache.get(w)
         reset_passed = is_worker_reset_passed(worker_info)
-        was_low = evaluate_worker_quota(cache, worker=w, auto_downgrade=False).get("level") != "ok"
+        was_low = evaluate_worker_quota(cache, worker=w, auto_downgrade=False).get("level") in ("warning", "critical")
 
         # Immediately refresh the single target worker when 5h/7d reset passed OR when a low-quota cache expired
         if reset_passed or (was_low and age >= self.ttl_seconds):
@@ -1094,6 +1137,7 @@ class QuotaService:
                     return {**self._cache, "cached": True, "cache_age_seconds": round(age, 1)}
 
         try:
+            full_started = time.monotonic()
             with self._lock:
                 prev_gemini = (self._cache or {}).get("gemini") if self._cache else None
                 gemini_age = (
@@ -1135,22 +1179,24 @@ class QuotaService:
                         "local_usage": claude_data.get("local_usage"),
                     }
 
-                result = {
-                    "gemini": gemini_data,
-                    "codex": codex_data,
-                    "claude": claude_data,
-                    "deepseek": deepseek_data,
-                    "updated_at": _now_iso(),
-                    "cached": False,
-                    "cache_age_seconds": 0.0,
-                }
-                self._cache = result
+                fresh_by_worker = {"codex": codex_data, "claude": claude_data, "deepseek": deepseek_data}
+                current = self._cache or {}
                 now_mono = time.monotonic()
+                result = {"gemini": gemini_data}
+                for wk, fresh_data in fresh_by_worker.items():
+                    newer = self._worker_fetch_started.get(wk, float("-inf")) > full_started
+                    if newer and isinstance(current.get(wk), dict):
+                        # A single-worker refresh started after this full refresh and already landed: keep it.
+                        result[wk] = current[wk]
+                    else:
+                        result[wk] = fresh_data
+                        self._worker_last_fetch[wk] = now_mono
+                        self._worker_fetch_started[wk] = full_started
+                result.update({"updated_at": _now_iso(), "cached": False, "cache_age_seconds": 0.0})
+                self._cache = result
                 self._last_fetch = now_mono
                 if not reuse_gemini:
                     self._gemini_last_fetch = now_mono
-                for wk in ("claude", "codex", "deepseek"):
-                    self._worker_last_fetch[wk] = now_mono
                 return dict(result)
         finally:
             with self._lock:

@@ -302,15 +302,16 @@ def _require_args(args: dict[str, Any], tool_name: str, *required_keys: str) -> 
         )
 
 
-def _strict_bool_arg(args: dict[str, Any], tool_name: str, key: str) -> bool:
-    """Strictly parse a destructive boolean flag: only a real JSON ``true`` enables it.
+def _strict_bool_arg(args: dict[str, Any], tool_name: str, key: str, default: bool = False) -> bool:
+    """Strictly parse a boolean flag: only real JSON ``true`` / ``false`` are accepted.
 
     ``bool("false")`` is True in Python, so string/number values (e.g. ``"false"``, ``"0"``, ``1``) are
-    rejected with an explicit ValueError instead of silently triggering a destructive action.
+    rejected with an explicit ValueError instead of silently inverting the flag's meaning. A missing or
+    ``null`` value yields ``default``.
     """
     value = args.get(key)
     if value is None:
-        return False
+        return default
     if isinstance(value, bool):
         return value is True
     raise ValueError(
@@ -487,8 +488,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 lambda snap: ToolResult(text=_format_quota_summary(snap), structured_content=snap)
             )(
                 _build_snapshot(
-                    force_refresh=bool(args.get("force_refresh", False)),
-                    fast_cached=not bool(args.get("force_refresh", False)),
+                    force_refresh=_strict_bool_arg(args, "open_monitor", "force_refresh"),
+                    fast_cached=not _strict_bool_arg(args, "open_monitor", "force_refresh"),
                     preferred_view_mode=str(args.get("view_mode") or "auto").strip().lower(),
                 )
             ),
@@ -510,8 +511,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 lambda snap: ToolResult(text="ok", structured_content=snap)
             )(
                 _build_snapshot(
-                    force_refresh=bool(args.get("force_refresh", False)),
-                    fast_cached=not bool(args.get("force_refresh", False)),
+                    force_refresh=_strict_bool_arg(args, "monitor_snapshot", "force_refresh"),
+                    fast_cached=not _strict_bool_arg(args, "monitor_snapshot", "force_refresh"),
                 )
             ),
         )
@@ -598,7 +599,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "force_refresh": {"type": "boolean", "description": "Bypass cache if cooldown has elapsed."},
             },
         },
-        handler=lambda args: quota_service.get_quotas(force_refresh=bool(args.get("force_refresh", False))),
+        handler=lambda args: quota_service.get_quotas(force_refresh=_strict_bool_arg(args, "get_quotas", "force_refresh")),
     )
 
     def _handle_worktree_create(args: dict[str, Any]) -> dict[str, Any]:
@@ -692,7 +693,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             task_label=args.get("task_label"),
             wait_seconds=_clamp_wait(args.get("wait_seconds"), default_dispatch_wait),
             timeout_seconds=int(args.get("timeout_seconds") or 900),
-            auto_downgrade=bool(args["auto_downgrade"]) if "auto_downgrade" in args else True,
+            auto_downgrade=_strict_bool_arg(args, "dispatch_task", "auto_downgrade", default=True),
             max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
             read_only_dirs=args.get("read_only_dirs"),
         )
@@ -787,7 +788,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             sandbox_mode=args.get("sandbox_mode"),
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
-            auto_downgrade=bool(args["auto_downgrade"]) if "auto_downgrade" in args else True,
+            auto_downgrade=_strict_bool_arg(args, "revise_task", "auto_downgrade", default=True),
             max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
             read_only_dirs=args.get("read_only_dirs"),
         )
@@ -873,7 +874,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             wait_seconds=_clamp_wait(args.get("wait_seconds"), 0),
             limit=int(args.get("limit") or 20),
             max_output_chars=int(args["max_output_chars"]) if args.get("max_output_chars") is not None else default_output_chars,
-            full_output=bool(args.get("full_output", False)),
+            full_output=_strict_bool_arg(args, "check_task", "full_output"),
         ),
     )
 
