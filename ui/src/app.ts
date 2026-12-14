@@ -283,6 +283,7 @@ function formatShortCountdown(iso: string | null | undefined): string {
   return `${Math.max(1, mins)}m`;
 }
 
+// @md-renderer-begin (pure helpers; also exercised by tests/test_p1_manager_quota_bench_ui.py)
 function escapeHtml(text: unknown): string {
   return String(text ?? '')
     .replace(/&/g, '&amp;')
@@ -317,6 +318,30 @@ function renderInlineMarkdown(text: string): string {
   return s;
 }
 
+interface FenceInfo {
+  char: string;
+  len: number;
+  lang: string;
+}
+
+// Opening code fence: 0-3 spaces indent, 3+ backticks or tildes, then an optional info string
+// (e.g. ```c++, ```c#, ```` (4+), ~~~python, ``` js title="a.ts"). Backtick info strings may not contain backticks.
+function parseFenceOpen(line: string): FenceInfo | null {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if (!m) return null;
+  const marker = m[1];
+  const info = m[2] || '';
+  if (marker[0] === '`' && info.includes('`')) return null;
+  const lang = info.trim().split(/\s+/)[0] || '';
+  return { char: marker[0], len: marker.length, lang };
+}
+
+// Closing fence: same fence char, at least as long as the opener, nothing but whitespace after.
+function isFenceClose(line: string, fence: FenceInfo): boolean {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+  return !!m && m[1][0] === fence.char && m[1].length >= fence.len;
+}
+
 function renderMarkdown(md: string): string {
   const normalized = md.replace(/\r\n?/g, '\n').trim();
   if (!normalized) return '';
@@ -328,13 +353,13 @@ function renderMarkdown(md: string): string {
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
-    const fence = line.match(/^\s*```([\w-]*)\s*$/);
+    // Fenced code block (``` / ```` / ~~~, any info string such as c++, c#, "js title=x")
+    const fence = parseFenceOpen(line);
     if (fence) {
-      const lang = fence[1] || '';
+      const lang = fence.lang;
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+      while (i < lines.length && !isFenceClose(lines[i], fence)) {
         codeLines.push(lines[i]);
         i++;
       }
@@ -435,8 +460,15 @@ function renderMarkdown(md: string): string {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^\s*(?:```|#{1,4}\s|>\s?|[-*+]\s|\d+\.\s|(?:---+|___+|\*\*\*+)\s*$)/.test(lines[i])
+      !parseFenceOpen(lines[i]) &&
+      !/^\s*(?:#{1,4}\s|>\s?|[-*+]\s|\d+\.\s|(?:---+|___+|\*\*\*+)\s*$)/.test(lines[i])
     ) {
+      paraLines.push(lines[i].trim());
+      i++;
+    }
+    // Dead-loop guard: a line that looks block-level but matched no block branch above (e.g. a bare "# ")
+    // must still be consumed so every iteration advances `i`.
+    if (paraLines.length === 0) {
       paraLines.push(lines[i].trim());
       i++;
     }
@@ -445,6 +477,7 @@ function renderMarkdown(md: string): string {
 
   return out.join('');
 }
+// @md-renderer-end
 
 function formatTokens(n: number | undefined): string {
   if (!n) return '0';

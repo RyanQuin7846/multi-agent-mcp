@@ -29,6 +29,19 @@ from .worktree import _run_git
 VALID_WORKERS = {"claude", "codex", "deepseek"}
 VALID_SANDBOX_MODES = {"read-only", "workspace-write", "full-access"}
 VALID_REASONING_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+MAX_READ_ONLY_DIRS = 16
+
+# Claude / Codex CLIs only *see* reference dirs through the prompt: nothing at the OS level stops them from writing
+# there (especially under full-access). DeepSeek's in-process tools enforce it. Say so explicitly, never imply more.
+READ_ONLY_DIRS_CLI_NOTE = (
+    "[Read-only reference directories — reference-library convention: you may read these paths but must NOT create, "
+    "modify, move or delete anything inside them. NOTE: in CLI mode this is a prompt-level agreement, NOT OS-enforced "
+    "sandbox isolation, so honouring it is your responsibility]:"
+)
+
+
+class TaskConflictError(RuntimeError, ValueError):
+    """Raised when a task is already running and cannot start another round (catchable as either base class)."""
 
 
 def _git_status_files(working_dir: Path) -> list[str]:
@@ -69,6 +82,8 @@ class DispatchManager:
         self._lock = threading.RLock()
         self._events: dict[str, threading.Event] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        # task_id -> round number currently allowed to write results back (guards against stale/overlapping rounds)
+        self._active_rounds: dict[str, int] = {}
         self._degraded_workers: set[str] = set()
 
     def doctor(self) -> dict[str, Any]:
@@ -97,6 +112,8 @@ class DispatchManager:
         """Inspect worker quota (0ms if healthy cache; fast single-worker refresh on reset/stale-low).
 
         Returns (effective_model, effective_effort, quota_guard, quota_before_point, quota_recovered_message).
+        An ``unknown`` quota (failed probe / missing windows) keeps the requested config but is never reported as a
+        recovery and never clears a worker's degraded flag.
         """
         baseline_model = (requested_model.strip() if isinstance(requested_model, str) and requested_model.strip() else None) or resolve_worker_default_model(worker, requested_effort)
         if self.quota_service is None:
@@ -113,6 +130,9 @@ class DispatchManager:
             auto_downgrade=auto_downgrade,
         )
         point = extract_worker_quota_point(quotas, worker)
+
+        if guard.get("level") == "unknown":
+            return baseline_model, requested_effort, None, point, None
 
         if guard.get("level") == "ok":
             was_degraded = previously_downgraded
@@ -139,17 +159,47 @@ class DispatchManager:
         return eff_model, guard.get("effective_effort"), guard, point, None
 
     @staticmethod
-    def _validate_read_only_dirs(read_only_dirs: list[str] | None) -> list[Path]:
+    def _validate_read_only_dirs(read_only_dirs: Any, working_dir: Path | None = None) -> list[Path]:
+        """Normalize reference dirs: absolute, existing directories, de-duplicated, never the working_dir itself."""
+        if read_only_dirs is None:
+            return []
+        if isinstance(read_only_dirs, (str, Path)):
+            read_only_dirs = [read_only_dirs]
+        if not isinstance(read_only_dirs, (list, tuple)):
+            raise ValueError(
+                f"read_only_dirs must be a list of directory paths, got {type(read_only_dirs).__name__}."
+            )
+        cwd_resolved = working_dir.resolve() if working_dir is not None else None
         validated: list[Path] = []
-        for raw in read_only_dirs or []:
-            if not isinstance(raw, str) or not raw.strip():
+        for raw in read_only_dirs:
+            if isinstance(raw, Path):
+                raw = str(raw)
+            if not isinstance(raw, str):
+                raise ValueError(f"read_only_dirs entries must be path strings, got {type(raw).__name__}: {raw!r}.")
+            if not raw.strip():
                 continue
-            p = Path(raw).resolve()
+            if "\x00" in raw:
+                raise ValueError("read_only_dirs entry contains a NUL byte.")
+            p = Path(raw.strip()).expanduser()
+            if not p.is_absolute():
+                raise ValueError(f"read_only_dir must be an absolute path: {raw!r}")
+            p = p.resolve()
             if not p.exists() or not p.is_dir():
                 raise ValueError(f"read_only_dir does not exist or is not a directory: {p}")
+            if cwd_resolved is not None and p == cwd_resolved:
+                # The working_dir is the writable workspace; listing it as read-only is contradictory -> drop it.
+                continue
             if p not in validated:
                 validated.append(p)
+        if len(validated) > MAX_READ_ONLY_DIRS:
+            raise ValueError(f"At most {MAX_READ_ONLY_DIRS} read_only_dirs are supported (got {len(validated)}).")
         return validated
+
+    @staticmethod
+    def _read_only_enforcement(worker: str, refs: list[Path]) -> str | None:
+        if not refs:
+            return None
+        return "tool-enforced" if worker == "deepseek" else "prompt-convention (CLI mode, not OS-enforced)"
 
     def dispatch_task(
         self,
@@ -183,7 +233,7 @@ class DispatchManager:
         if not cwd.exists() or not cwd.is_dir():
             raise ValueError(f"working_dir does not exist or is not a directory: {cwd}")
 
-        validated_refs = self._validate_read_only_dirs(read_only_dirs)
+        validated_refs = self._validate_read_only_dirs(read_only_dirs, working_dir=cwd)
         effective_max_steps = max(3, min(100, int(max_steps))) if max_steps is not None else None
         norm_model = model.strip() if isinstance(model, str) and model.strip() else None
 
@@ -202,6 +252,7 @@ class DispatchManager:
                 "label": task_label or task_id,
                 "working_dir": str(cwd),
                 "read_only_dirs": [str(p) for p in validated_refs],
+                "read_only_enforcement": self._read_only_enforcement(w, validated_refs),
                 "max_steps": effective_max_steps,
                 "sandbox_mode": sandbox_mode,
                 "model": effective_model,
@@ -226,8 +277,11 @@ class DispatchManager:
             self.store.append_log(task_id, f"[quota] {quota_guard['message']}")
         elif quota_recovered:
             self.store.append_log(task_id, f"[quota] {quota_recovered}")
+        with self._lock:
+            self._active_rounds[task_id] = 1
         return self._launch_round(
             task_id=task_id,
+            round_no=1,
             worker=w,
             prompt=prompt,
             cwd=cwd,
@@ -254,20 +308,28 @@ class DispatchManager:
         max_steps: int | None = None,
         read_only_dirs: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Same-thread revision: resume the original worker session with orchestrator review feedback."""
+        """Same-thread revision: resume the original worker session with orchestrator review feedback.
+
+        Concurrency: the "not running" check, the round increment and the switch to ``running`` happen atomically
+        under one lock, so two concurrent revise_task calls can never both start a round on the same session.
+        """
         task = self.store.get_task(task_id)
         if not task:
             raise KeyError(f"Task not found: {task_id}")
-        if task.get("status") == "running":
-            raise RuntimeError(f"Task {task_id} is still running. Wait for it or cancel it first.")
-        if not feedback.strip():
+        if not isinstance(feedback, str) or not feedback.strip():
             raise ValueError("feedback cannot be empty.")
+        if sandbox_mode is not None and sandbox_mode not in VALID_SANDBOX_MODES:
+            raise ValueError(f"Unsupported sandbox_mode '{sandbox_mode}'. Must be one of: {sorted(VALID_SANDBOX_MODES)}")
+        if self._task_is_running(task_id, task):
+            raise TaskConflictError(f"Task {task_id} is still running. Wait for it or cancel it first.")
 
         cwd = Path(task["working_dir"]).resolve()
         if not cwd.exists():
             raise ValueError(f"Task working_dir no longer exists: {cwd}")
 
         effective_sandbox = sandbox_mode or task.get("sandbox_mode") or "workspace-write"
+        if effective_sandbox not in VALID_SANDBOX_MODES:
+            effective_sandbox = "workspace-write"
         if model is not None:
             requested_model = model.strip() if isinstance(model, str) and model.strip() else None
         elif "requested_model" in task:
@@ -294,23 +356,48 @@ class DispatchManager:
             else task.get("max_steps")
         )
         raw_refs = read_only_dirs if read_only_dirs is not None else (task.get("read_only_dirs") or [])
-        validated_refs = self._validate_read_only_dirs(raw_refs)
+        validated_refs = self._validate_read_only_dirs(raw_refs, working_dir=cwd)
 
-        prev_downgraded = bool((task.get("quota_guard") or {}).get("auto_downgraded"))
-        effective_model, effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
-            worker=task["worker"],
-            requested_model=requested_model,
-            requested_effort=requested_effort,
-            auto_downgrade=auto_downgrade,
-            previously_downgraded=prev_downgraded,
-        )
-        next_round = int(task.get("rounds") or 1) + 1
+        # --- atomic compare-and-set: (not running) -> running with a fresh round number ---
+        with self._lock:
+            current = self.store.get_task(task_id)
+            if not current:
+                raise KeyError(f"Task not found: {task_id}")
+            if self._task_is_running(task_id, current):
+                raise TaskConflictError(
+                    f"Task {task_id} is already running (concurrent revise_task rejected). Wait for it or cancel it first."
+                )
+            next_round = int(current.get("rounds") or 1) + 1
+            self.store.update_task(
+                task_id,
+                status="running",
+                rounds=next_round,
+                last_feedback=feedback,
+                error=None,
+            )
+            self._active_rounds[task_id] = next_round
+            done_event = threading.Event()
+            cancel_event = threading.Event()
+            self._events[task_id] = done_event
+            self._cancel_events[task_id] = cancel_event
+
+        prev_downgraded = bool((current.get("quota_guard") or {}).get("auto_downgraded"))
+        try:
+            effective_model, effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
+                worker=current["worker"],
+                requested_model=requested_model,
+                requested_effort=requested_effort,
+                auto_downgrade=auto_downgrade,
+                previously_downgraded=prev_downgraded,
+            )
+        except Exception as exc:
+            self._finish_round_if_current(
+                task_id, next_round, done_event, status="failed", error=f"Quota check failed before revision: {exc}"
+            )
+            raise
 
         self.store.update_task(
             task_id,
-            status="running",
-            rounds=next_round,
-            last_feedback=feedback,
             sandbox_mode=effective_sandbox,
             model=effective_model,
             requested_model=requested_model,
@@ -318,10 +405,10 @@ class DispatchManager:
             requested_effort=requested_effort,
             max_steps=effective_max_steps,
             read_only_dirs=[str(p) for p in validated_refs],
+            read_only_enforcement=self._read_only_enforcement(current["worker"], validated_refs),
             quota_guard=quota_guard,
             quota_recovered=quota_recovered,
-            quota_before=quota_before or task.get("quota_before"),
-            error=None,
+            quota_before=quota_before or current.get("quota_before"),
         )
         self.store.append_log(task_id, f"[orchestrator] starting revision round {next_round}")
         if quota_guard and quota_guard.get("message"):
@@ -331,10 +418,11 @@ class DispatchManager:
 
         return self._launch_round(
             task_id=task_id,
-            worker=task["worker"],
+            round_no=next_round,
+            worker=current["worker"],
             prompt=feedback,
             cwd=cwd,
-            session_id=task.get("session_id"),
+            session_id=current.get("session_id"),
             model=effective_model,
             reasoning_effort=effective_effort,
             sandbox_mode=effective_sandbox,
@@ -342,11 +430,41 @@ class DispatchManager:
             timeout_seconds=timeout_seconds,
             max_steps=effective_max_steps,
             read_only_dirs=validated_refs,
+            done_event=done_event,
+            cancel_event=cancel_event,
         )
+
+    def _task_is_running(self, task_id: str, task: dict[str, Any] | None) -> bool:
+        """True if the persisted status is running or a local round for this task has not finished yet."""
+        if task and task.get("status") == "running":
+            return True
+        with self._lock:
+            ev = self._events.get(task_id)
+            return ev is not None and not ev.is_set() and task_id in self._active_rounds
+
+    def _is_current_round(self, task_id: str, round_no: int) -> bool:
+        with self._lock:
+            return self._active_rounds.get(task_id) == round_no
+
+    def _finish_round_if_current(
+        self, task_id: str, round_no: int, done_event: threading.Event, **updates: Any
+    ) -> bool:
+        """Write a round's final state only if it is still the active round (never clobber a newer round)."""
+        with self._lock:
+            is_current = self._active_rounds.get(task_id) == round_no
+            if is_current:
+                try:
+                    self.store.update_task(task_id, **updates)
+                finally:
+                    done_event.set()
+                return True
+        done_event.set()
+        return False
 
     def _launch_round(
         self,
         task_id: str,
+        round_no: int,
         worker: str,
         prompt: str,
         cwd: Path,
@@ -358,25 +476,32 @@ class DispatchManager:
         timeout_seconds: int,
         max_steps: int | None = None,
         read_only_dirs: list[Path] | None = None,
+        done_event: threading.Event | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        done_event = threading.Event()
-        cancel_event = threading.Event()
         with self._lock:
-            self._events[task_id] = done_event
-            self._cancel_events[task_id] = cancel_event
+            if done_event is None:
+                done_event = threading.Event()
+                if self._active_rounds.get(task_id) == round_no:
+                    self._events[task_id] = done_event
+            if cancel_event is None:
+                cancel_event = threading.Event()
+                if self._active_rounds.get(task_id) == round_no:
+                    self._cancel_events[task_id] = cancel_event
 
         def _on_log(line: str) -> None:
-            self.store.append_log(task_id, line)
+            # A failing log sink must never break the worker's stdout/stderr pump.
+            try:
+                if self._is_current_round(task_id, round_no):
+                    self.store.append_log(task_id, line)
+            except Exception:  # noqa: BLE001
+                pass
 
         ref_dirs = list(read_only_dirs or [])
         cli_prompt = prompt
         if ref_dirs and worker in ("claude", "codex"):
             ref_list = "\n".join(f"- {p}" for p in ref_dirs)
-            cli_prompt = (
-                f"{prompt}\n\n"
-                "[Read-only reference directories (do NOT modify files inside these paths)]:\n"
-                f"{ref_list}"
-            )
+            cli_prompt = f"{prompt}\n\n{READ_ONLY_DIRS_CLI_NOTE}\n{ref_list}"
 
         def _runner() -> None:
             started = time.monotonic()
@@ -431,8 +556,10 @@ class DispatchManager:
                     if self.quota_service is not None
                     else None
                 )
-                self.store.update_task(
+                self._finish_round_if_current(
                     task_id,
+                    round_no,
+                    done_event,
                     status=status,
                     session_id=res.session_id or session_id,
                     output=res.output,
@@ -447,12 +574,17 @@ class DispatchManager:
                     self.quota_service.trigger_background_refresh()
             except Exception as exc:  # noqa: BLE001
                 elapsed = round(time.monotonic() - started, 2)
-                self.store.update_task(
-                    task_id,
-                    status="failed",
-                    error=f"Unexpected worker exception: {exc}",
-                    elapsed_seconds=elapsed,
-                )
+                try:
+                    self._finish_round_if_current(
+                        task_id,
+                        round_no,
+                        done_event,
+                        status="failed",
+                        error=f"Unexpected worker exception: {exc}",
+                        elapsed_seconds=elapsed,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             finally:
                 done_event.set()
 

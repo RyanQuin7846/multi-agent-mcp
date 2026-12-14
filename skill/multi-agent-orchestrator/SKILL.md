@@ -22,13 +22,18 @@ description: >-
    - **每个会话首次使用 `multi-agent-dispatcher` 时**，务必与首个 `agent_doctor` / `dispatch_task` / `blind_benchmark` 并行调用一次 **`open_monitor(view_mode="compact", force_refresh=false)`**，自动在右侧边栏以**极简模式**打开 **Agent Monitor**（毫秒级返回，不阻塞派单；每个会话只需调用一次，面板会自动每 15 秒无消耗刷新）。
    - 先调用 `agent_doctor` 确认各执行器就绪；若要按真实表现选主力，先调用 `check_benchmark(category=...)` 查看该类别已沉淀的**盲测能力矩阵**，优先把对应细分维度历史均分最高的执行位分配为该环节主力。
 2. **动态选档与自动降级 / 自动恢复**：
-   - `dispatch_task` / `revise_task` 已内置**实时额度感知、模型+强度双降级与 5h 重置自动恢复**（默认 `auto_downgrade=true`）：目标执行位 5h/周额度 `< 20%` 时会自动预警，把**模型自动降一级**（Claude `opus → sonnet → haiku`、Codex `gpt-6.3-astra → gpt-6.2-sol → gpt-6.1-terra → gpt-6-luna`、DeepSeek `v4-pro → deepseek-flash`）并把 `high`/`xhigh`/`max` 临时降档为 `medium`；`<= 10%` 时进一步把强度降为 `low` 并推荐富裕执行位；当 5h 窗口跨过 `resets_at` 或低额度恢复健康后，派单与同线程返工会自动单路快查并**同时切回原始期望模型与强度**（返回中附带 `quota_recovered`）。
+   - `dispatch_task` / `revise_task` 已内置**实时额度感知、模型+强度双降级与 5h 重置自动恢复**（默认 `auto_downgrade=true`）：目标执行位 5h/周额度 `< 20%` 时会自动预警，把**模型自动降一级**（Claude `opus → sonnet → haiku`、Codex `gpt-6.3-astra → gpt-6.2-sol → gpt-6.1-terra → gpt-6-luna`、DeepSeek `v4-pro → deepseek-flash`）并把 `high`/`xhigh`/`max` 临时降档为 `medium`；`<= 10%`（critical）时强度**直接降为 `low`** 并推荐富裕执行位；额度查询失败/缺窗口时状态为 `unknown`（不等于健康 `ok`：按请求配置执行，但不会误报“已恢复”）；`*_FALLBACK_MODEL` 只允许指向更低档模型，配置成更高档会被忽略；当 5h 窗口跨过 `resets_at` 或低额度恢复健康后，派单与同线程返工会自动单路快查并**同时切回原始期望模型与强度**（返回中附带 `quota_recovered`）。
    - **总控派单铁律**：每次派单仍应按**任务真实难度**传入理想 `reasoning_effort`（或留空使用默认），**不要因为前面轮次报过低额度就在长会话里一直手动锁死 `low`**；收到 `quota_warning` 时优先把可替代任务分流给富裕执行位，收到 `quota_recovered` 后即可放心恢复主力分工；仅在必须高配的关键终审时显式传 `auto_downgrade=false`。
-3. **只读参考目录直连（免拷贝）**：涉及历史论文、样图库、文献模板或公共规范目录（含本地同步盘目录）时，直接通过 `read_only_dirs=[...]` 挂载给 Worker（DeepSeek 以 `@ref1/@ref2` 严格只读访问），不要把参考素材复制到每个 Worktree 里。
+3. **只读参考目录直连（免拷贝）**：涉及历史论文、样图库、文献模板或公共规范目录（含本地同步盘目录）时，直接通过 `read_only_dirs=[...]` 挂载给 Worker，不要把参考素材复制到每个 Worktree 里。
+   - `read_only_dirs` 必须是**已存在目录的绝对路径列表**（相对路径/不存在路径会直接报错；与 `working_dir` 相同的条目会被丢弃，最多 16 个）。
+   - **隔离边界要说清**：DeepSeek 以 `@ref1/@ref2` 由工具层强制只读；**Claude / Codex（CLI 模式）只是在提示词里声明“参考库只读约定”，并非 OS 级强制隔离**——尤其在 `full-access` 下它们物理上仍可写入这些目录。确需防篡改的参考库，请派给 DeepSeek 或用 `sandbox_mode="read-only"` 的纯审阅任务。
 4. **完工必报：会话表格汇报（强制）**：每当派单任务完成后（无论是软件开发、写作润色、红队审校还是盲测），除右侧 **Agent Monitor** 派单列表自动记录外，**必须在当前会话回复中输出一张清晰的 Markdown 汇总表**，逐条交代“哪个 Agent、实际用了什么模型与推理强度、做了什么事、结果与耗时如何”：
    - 推荐列：`任务 / 模块 | 执行 Agent | 实际模型 | 推理强度 | 状态 / 耗时 | 完成内容与核心产出`
    - 若触发了低额度自动降级或 5h 自动恢复，需在表中明确标注（例如 `sonnet（降自 opus）`、`gpt-6.2-sol（降自 gpt-6.3-astra）`）。
-5. **Windows 跨目录与外部脚本派单规则**：在 Windows 下，当任务需要读取工作区外的 Skill 目录（如 `.gemini/config/skills/`）或调用外部 Python / 审计脚本时，`claude` 与 `codex` **首次 `dispatch_task` 必须直接传入 `sandbox_mode="full-access"`**（避免 `workspace-write` 拦截外部 Skill 目录及 Codex Windows 沙箱 helper 初始化失败，且 `revise_task` 无法在已有 Codex 会话中热切沙箱模式）。
+5. **Windows 沙箱选型规则（写/测 vs 纯审阅，严格区分）**：
+   - **写代码 / 跑测试 / 调用外部 Python 或审计脚本 / 读取工作区外 Skill 目录**（如 `.gemini/config/skills/`）的任务：在 Windows 下 `claude` 与 `codex` **首次 `dispatch_task` 必须直接传入 `sandbox_mode="full-access"`**（避免 `workspace-write` 拦截外部目录及 Codex Windows 沙箱 helper 初始化失败；`revise_task` 无法在已有 Codex 会话中热切沙箱模式）。
+   - **纯审阅 / 调研 / 红队复检 / 盲测评委**等不需要写文件的任务：**一律保持 `sandbox_mode="read-only"`**，不要因为“Windows 下方便”而升级为 `full-access`。
+   - `revise_task` 的 `sandbox_mode` 只接受 `read-only` / `workspace-write` / `full-access`，非法值会被拒绝；同一任务仍在运行时再次 `revise_task` 会被立即拒绝（先 `check_task` 等完成或 `cancel_task`）。
 6. **总控省 Token 铁律（防止 Gemini 额度暴烧）**：
    - **批量长等待，禁止高频短轮询**：并行派发多个任务后，一律用 **`check_task(task_ids=[...], wait_seconds=120)`** 一次性等齐所有任务，禁止按 30 秒逐个单任务轮询；
    - **重阅读下放，只收短结论**：不要让 Gemini 总控自己通读几千行源码、海量语料或超长日志——把重阅读与长报告落盘派给 Codex / DeepSeek，让其落盘后只回传 200~400 字结构化摘要；
@@ -98,7 +103,8 @@ description: >-
 当需要用客观数据判断“在自己的某类任务上，到底哪个模型/哪一档在哪个细分维度最强”时：
 1. 调用 `blind_benchmark(prompt=..., working_dir=..., category=..., candidates=[...], rubric=[...])`：
    - 并发执行 2~6 个候选（可跨家族或同家族比不同 `model`/`reasoning_effort`，默认 `read-only` 避免互相写冲突）；
-   - 系统自动随机打乱并匿名成 `Candidate A/B/C`，由独立评委（默认 `deepseek-reasoner` 只读）按维度盲评打分后自动揭晓真身并写入 `.state/benchmarks.json`。
+   - 系统自动随机打乱并匿名成 `Candidate A/B/C`，由独立评委（默认 `deepseek-reasoner`，强制 `read-only`）按维度盲评打分后自动揭晓真身并写入 `.state/benchmarks.json`。
+   - 候选正文以每轮随机 nonce 定界符包裹，伪造的分隔符与模型身份声明会被剥离；评委 JSON 会被严格校验（覆盖全部候选且不重复、包含全部 rubric 维度、分数为 0~10 的有限数、`winner` 必须是最高分），不合格的盲测直接判为 `failed`，不会污染榜单。
 2. 连续 2~5 轮不同真实样本后，调用 `check_benchmark(category=...)`（或在右侧 **Agent Monitor → 盲测能力榜**）查看按类别和细分维度沉淀的胜率与均分矩阵，据此更新后续默认派单分工。
 
 ---

@@ -29,6 +29,12 @@ DEFAULT_LEASE_SECONDS = 600.0
 _LOCK_TIMEOUT_SECONDS = 30.0
 _REPLACE_RETRIES = 40
 
+# Log lines are buffered in memory and flushed to tasks.json at most once per interval (or as soon as this many
+# lines are pending), so a chatty worker no longer rewrites the whole prompt-heavy tasks.json for every output
+# line. Status / result changes (create_task, update_task) always flush immediately.
+DEFAULT_LOG_FLUSH_INTERVAL = 1.0
+DEFAULT_LOG_FLUSH_MAX_PENDING = 50
+
 
 def _warn(message: str) -> None:
     # sys.stderr may be None under pythonw.exe; stdout is reserved for the MCP protocol.
@@ -244,7 +250,13 @@ def lease_expired(record: dict[str, Any], lease_seconds: float, now: float | Non
 class TaskStore:
     """Stores task metadata and per-task conversation state on disk."""
 
-    def __init__(self, state_dir: Path, lease_seconds: float = DEFAULT_LEASE_SECONDS) -> None:
+    def __init__(
+        self,
+        state_dir: Path,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        log_flush_interval: float = DEFAULT_LOG_FLUSH_INTERVAL,
+        log_flush_max_pending: int = DEFAULT_LOG_FLUSH_MAX_PENDING,
+    ) -> None:
         self.state_dir = state_dir
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.sessions_dir = self.state_dir / "sessions"
@@ -257,6 +269,12 @@ class TaskStore:
         self._tasks: dict[str, dict[str, Any]] = {}
         self._disk_sig: tuple[int, int, int] | None = None
         self._dirty: set[str] = set()
+        self.log_flush_interval = max(0.0, float(log_flush_interval))
+        self.log_flush_max_pending = max(1, int(log_flush_max_pending))
+        self._pending_log_lines = 0
+        self._last_flush = time.monotonic()
+        self._flush_timer: threading.Timer | None = None
+        self.write_count = 0  # number of full tasks.json writes (diagnostics / tests)
         self._load()
 
     # -- persistence -------------------------------------------------------
@@ -303,6 +321,12 @@ class TaskStore:
         atomic_write_text(self.tasks_file, json.dumps(self._tasks, ensure_ascii=False, indent=2))
         self._disk_sig = file_signature(self.tasks_file)
         self._dirty.clear()
+        self.write_count += 1
+        self._pending_log_lines = 0
+        self._last_flush = time.monotonic()
+        timer, self._flush_timer = self._flush_timer, None
+        if timer is not None:
+            timer.cancel()
 
     def _save_locked(self) -> None:
         """Cross-process read-merge-write: never drops tasks another instance persisted meanwhile."""
@@ -361,17 +385,47 @@ class TaskStore:
             return dict(task)
 
     def append_log(self, task_id: str, line: str, max_lines: int = 80) -> None:
-        with self._lock:
-            task = self._tasks.get(task_id)
-            if not task:
-                return
-            logs = task.setdefault("logs", [])
-            logs.append(line)
-            if len(logs) > max_lines:
-                del logs[: len(logs) - max_lines]
-            self._stamp_heartbeat(task, time.time())
-            self._dirty.add(task_id)
-            self._save_locked()
+        """Append a log line in memory and persist it throttled. Never raises into the worker output pipe."""
+        try:
+            with self._lock:
+                task = self._tasks.get(task_id)
+                if not task:
+                    return
+                logs = task.setdefault("logs", [])
+                logs.append(str(line))
+                if len(logs) > max_lines:
+                    del logs[: len(logs) - max_lines]
+                self._stamp_heartbeat(task, time.time())
+                self._dirty.add(task_id)
+                self._pending_log_lines += 1
+                due = (time.monotonic() - self._last_flush) >= self.log_flush_interval
+                if due or self._pending_log_lines >= self.log_flush_max_pending:
+                    self._save_locked()
+                else:
+                    self._schedule_flush_locked()
+        except Exception as exc:  # noqa: BLE001 - a log persistence hiccup must never kill the worker
+            _warn(f"[store] WARNING: failed to persist log line for {task_id}: {exc}")
+
+    def _schedule_flush_locked(self) -> None:
+        """Arm a one-shot timer so buffered log lines still reach disk if the worker goes quiet."""
+        if self._flush_timer is not None:
+            return
+        delay = max(0.05, self.log_flush_interval - (time.monotonic() - self._last_flush))
+        timer = threading.Timer(delay, self.flush)
+        timer.daemon = True
+        self._flush_timer = timer
+        timer.start()
+
+    def flush(self) -> None:
+        """Write any buffered (throttled) log lines to disk now."""
+        try:
+            with self._lock:
+                self._flush_timer = None
+                if self._pending_log_lines <= 0 and not self._dirty:
+                    return
+                self._save_locked()
+        except Exception as exc:  # noqa: BLE001
+            _warn(f"[store] WARNING: deferred log flush failed: {exc}")
 
     def touch_heartbeat(self, task_id: str) -> None:
         """Refresh the PID lease of a task owned by this instance (no-op otherwise)."""
