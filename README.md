@@ -4,47 +4,133 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A zero-dependency Python 3.10+ MCP server (`server.py`) and Antigravity MCP App (**Agent Monitor**) that lets an orchestrator dispatch coding, debugging, testing, review, and blind benchmark tasks to **Claude Code CLI**, **OpenAI Codex CLI**, and the **DeepSeek API**. Built for Antigravity (Gemini) and other MCP clients coordinating multiple agent workers on local repositories.
+A zero-dependency Python 3.10+ MCP server (`server.py`) and Antigravity MCP App (**Agent Monitor**) that moves an orchestrator from one flagship agent doing everything to a coordinated team: it dispatches coding, debugging, testing, review, and blind benchmark tasks to **Claude Code CLI**, **OpenAI Codex CLI**, and the **DeepSeek API**. Built for Antigravity (Gemini) and other MCP clients coordinating multiple agent workers on local repositories.
 
-## Requirements
+## From single-agent limits to 1+1 > 2
 
-- **Python 3.10+** (standard library only; no Python packages to install) and **Git**
-- Optional worker CLIs and credentials, depending on which workers and quota cards you use:
-  - **Claude Code CLI** (`claude` worker and Claude quota): `npm i -g @anthropic-ai/claude-code`, then run `claude` to sign in
-  - **OpenAI Codex CLI** (`codex` worker and Codex quota): `npm i -g @openai/codex`, then run `codex login`
-  - **Antigravity CLI (`agy`)** (Gemini quota card): on Windows PowerShell, run `irm https://antigravity.google/cli/install.ps1 | iex`, then run `agy` to sign in
-  - **DeepSeek API key** (`deepseek` worker and balance): set `DEEPSEEK_API_KEY` in the MCP server environment
-- **Node.js and npm** are only required when rebuilding the pre-built Agent Monitor UI bundle (`ui/dist/monitor.html`)
+### ⚠️ Single-agent pain points
 
-## Installation
+- **Flagship is neither guaranteed nor economical**: sending every step to one flagship model burns 5h and weekly subscription quotas quickly without guaranteeing first-pass completion.
+- **Strengths do not follow one leaderboard**: one model is stronger at coding and debugging, another at architecture and writing, and a lower-cost API handles bulk checks and drafts.
+- **Self-review blind spots**: a model reviewing its own output misses defensive phrasing, subtle regressions, and edge cases that a different model family catches.
+- **Serial bottleneck**: one agent works one thread at a time instead of fanning out independent tasks in parallel.
 
-### Windows one-click installer
+### 🔀 Why manual multi-agent stacking yields 1+1 < 2
+
+Opening two chat windows on the same project and manually asking two agents to critique each other rarely produces 1+1 > 2. Without orchestration infrastructure, coordination friction cancels out the gains:
+
+- **File and merge collisions** when parallel agents edit the same working tree.
+- **Context loss and copy-paste fatigue** when shuttling critique back and forth across disconnected sessions.
+- **Hype-driven routing** instead of measured performance on your own tasks.
+- **Silent token and quota drain** from polling, verbose logs, and hitting 5h/weekly limits mid-run.
+- **CLI and API wiring overhead** across separate tools, sandboxes, and external reference directories.
+
+### 🚀 How multi-agent-mcp delivers 1+1 > 2
+
+| Selling point | How multi-agent-mcp solves it |
+| --- | --- |
+| 🌳 **Isolated parallel execution** | `worktree_create` places each worker in `<repo>.worktrees/<worker>-<slug>` on `agent/<worker>/<slug>`; review via `worktree_diff`, clean up via `worktree_cleanup` (strict JSON booleans for `delete_branch` and `force`) |
+| 🔁 **Same-thread cross-model revision** | `revise_task` feeds review comments back into the original worker session (`claude --resume`, `codex exec resume`), so another model family can critique and the author revises without losing context |
+| 🏆 **Measured blind-test routing** | `blind_benchmark` runs 2–6 candidates on an identical prompt, shuffles anonymized outputs for a blind judge (default `deepseek` at `high` effort), and `check_benchmark` builds per-category leaderboards |
+| ⚡ **Low-token async batching** | Fan out with `wait_seconds=0`, then wait in one call via `check_task(task_ids=[...], wait_seconds=...)` (defaults to `0` unless `wait_seconds` is passed); per-task output is truncated to 2500 chars (1200 in compact mode) |
+| 📊 **Quota-aware auto-downgrade & recovery** | `get_quotas` + `auto_downgrade=true`: at `< 20%` (warning) and `<= 10%` (critical) remaining quota, Claude and Codex step down model tier and effort; DeepSeek uses CNY balance thresholds (`DEEPSEEK_WARN_CNY` / `DEEPSEEK_CRITICAL_CNY`). Subsequent dispatches or revisions re-evaluate and restore the requested tier after reset |
+| 🔌 **Zero-dependency unified dispatch** | One Python 3.10+ stdlib MCP server wraps `claude -p --output-format json`, `codex exec --json`, and a directory-sandboxed DeepSeek tool loop whose file tools (`write_file`/`edit_file`) block writes to `.git`/`.gitmodules` and which mounts external `read_only_dirs` as `@ref1`/`@ref2` |
+
+🖥️ **Zero-token Agent Monitor**: serves `ui/dist/monitor.html` at `aux_pane` and `global` entrypoints, tracking Gemini (`agy`), Codex, Claude, and DeepSeek quotas plus live task logs and benchmarks via app-only tools that consume zero LLM tokens. On Windows, native `agy` quota probes run inside a suspended single-process Job Object (`ActiveProcessLimit=1`) so internal update checks cannot spawn grandchild processes that flash a visible console window.
+
+🧭 **Customizable orchestrator SOPs** (documentation, not training code):
+- [skill/multi-agent-orchestrator/SKILL.md](skill/multi-agent-orchestrator/SKILL.md): contract-first boundaries, cross-family red-team review, and an iterative skill refinement workflow.
+- [skill/multi-agent-offline/SKILL.md](skill/multi-agent-offline/SKILL.md): a condensed SOP for 32K small-context local models.
+
+## Setup & Usage (Choose Your Edition)
+
+<details open>
+<summary><strong>🌱 Beginner Guide — Let your AI install, configure, and run it for you (click to collapse)</strong></summary>
+
+You do not need to memorize terminal commands or JSON syntax. Copy the prompts below directly into **Antigravity (Gemini)** and let it handle the setup step by step.
+
+### 1. What to prepare first
+
+- **Antigravity** installed on your computer.
+- At least one worker you plan to use: **Claude Code**, **OpenAI Codex**, or a **DeepSeek API key** (you can add the others anytime later).
+
+### 2. Ask your Agent to install it
+
+Send this prompt to your Agent:
+
+> Clone `https://github.com/RyanQuin7846/multi-agent-mcp.git` to a local folder. On Windows, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` (leave the DeepSeek API key empty during installation so I can fill it in myself). On macOS/Linux, check that Python 3.10+ and Git are installed and prepare the repo for MCP configuration.
+
+### 3. Ask your Agent to finish configuration (fill in your DeepSeek key yourself)
+
+Send this prompt to your Agent:
+
+> Check `~/.gemini/config/mcp_config.json` and make sure `multi-agent-dispatcher` points to my real Python 3.10+ executable (not the Windows Store `WindowsApps` stub) and the local `server.py`, and install `skill/multi-agent-orchestrator/SKILL.md` into `~/.gemini/config/skills/multi-agent-orchestrator/SKILL.md`. Do NOT ask me to paste my API key into chat — just open `mcp_config.json` for me so I can paste my `DEEPSEEK_API_KEY` myself.
+
+> [!IMPORTANT]
+> For security, always paste your real `DEEPSEEK_API_KEY` directly into `~/.gemini/config/mcp_config.json` yourself instead of sharing it in chat or committing it to Git.
+
+### 4. Restart Antigravity & Quick start
+
+After restarting Antigravity, try these three prompts:
+
+- **Check health & open the live dashboard**:
+  > Run `agent_doctor` to verify my workers, and open the **Agent Monitor** panel.
+- **Run a multi-agent task with cross-model review**:
+  > Use multi-agent orchestration for this task: isolate code changes in a Git worktree, dispatch implementation to Codex or Claude, have a different model family review the diff, and revise in the same thread if needed.
+- **Blind-test which model is best for your task**:
+  > Run `blind_benchmark` on this prompt across my available workers and show me the unblinded scores.
+
+### 5. Optional: Turn on silent daily auto-update (Windows)
+
+Send this prompt to your Agent:
+
+> Run `powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Install` in the `multi-agent-mcp` folder so it checks for updates silently once a day (and tell me how to uninstall it later if I want to turn it off).
+
+### 6. Self-check & what the 12 tools do (plain English)
+
+- **Verify everything works**: just tell your Agent: *"Run the unit tests in `multi-agent-mcp` and tell me if everything passes."*
+- **What the 12 tools do** (you never have to call them manually — your Agent picks them automatically):
+  - **Check status & quotas**: `agent_doctor` (environment check), `get_quotas` (check remaining 5h/weekly quotas and DeepSeek balance), `open_monitor` (open the live visual dashboard).
+  - **Keep parallel edits conflict-free**: `worktree_create` (give each worker its own isolated folder/branch), `worktree_diff` (inspect what a worker changed), `worktree_cleanup` (clean up after merging).
+  - **Dispatch, wait & revise**: `dispatch_task` (assign work to Claude/Codex/DeepSeek), `check_task` (wait for one or several tasks together), `revise_task` (send review feedback back into the exact same worker chat), `cancel_task` (stop a running worker).
+  - **Compare models objectively**: `blind_benchmark` (run an anonymized head-to-head test), `check_benchmark` (view your personal capability leaderboard).
+
+</details>
+
+<details>
+<summary><strong>🛠️ Advanced / Manual Setup — Full configuration, environment variables & tool reference (click to expand)</strong></summary>
+
+### Requirements
+
+- **Python 3.10+** (stdlib only; zero third-party Python dependencies) and **Git**
+- Optional worker CLIs / credentials:
+  - **Claude Code CLI** (`claude` worker & quota): `npm i -g @anthropic-ai/claude-code` → `claude`
+  - **OpenAI Codex CLI** (`codex` worker & quota): `npm i -g @openai/codex` → `codex login`
+  - **Antigravity CLI (`agy`)** (Gemini quota card, Windows): `irm https://antigravity.google/cli/install.ps1 | iex` → `agy`
+  - **DeepSeek API key** (`deepseek` worker & balance): `DEEPSEEK_API_KEY`
+
+### Installation
+
+**Windows one-click installer:**
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 > [!WARNING]
-> `install.ps1` updates `%USERPROFILE%\.gemini\config\mcp_config.json`, overwrites `%USERPROFILE%\.gemini\config\skills\multi-agent-orchestrator\SKILL.md`, and runs `tests/test_dispatcher.py`. When updating an existing `multi-agent-dispatcher` entry, it replaces the entry wholesale (preserving only `DEEPSEEK_API_KEY` and dropping other custom `env` keys). If `mcp_config.json` is unparseable, it backs up the file as `.bak.*` and writes a fresh config containing only `multi-agent-dispatcher`.
+> `install.ps1` updates `%USERPROFILE%\.gemini\config\mcp_config.json`, overwrites `%USERPROFILE%\.gemini\config\skills\multi-agent-orchestrator\SKILL.md`, and runs `tests/test_dispatcher.py`. Updating an existing `multi-agent-dispatcher` entry replaces it wholesale (preserving only `DEEPSEEK_API_KEY` and dropping other custom `env` keys). If `mcp_config.json` is unparseable, it is backed up as `.bak.*` and replaced with a fresh config containing only `multi-agent-dispatcher`.
 
 Pass `-PythonPath` or `-DeepSeekApiKey` to override auto-detection.
 
-### Manual setup (Windows, macOS, Linux)
+**Manual setup (Windows / macOS / Linux):**
 
-1. Clone this repository:
+```bash
+git clone https://github.com/RyanQuin7846/multi-agent-mcp.git
+```
 
-   ```bash
-   git clone https://github.com/RyanQuin7846/multi-agent-mcp.git
-   ```
+Merge [mcp_config.example.json](mcp_config.example.json) into `~/.gemini/config/mcp_config.json` (see [Configuration](#configuration)), and optionally copy [skill/multi-agent-orchestrator/SKILL.md](skill/multi-agent-orchestrator/SKILL.md) or [skill/multi-agent-offline/SKILL.md](skill/multi-agent-offline/SKILL.md) into `~/.gemini/config/skills/<skill-name>/SKILL.md`.
 
-2. Add the server entry from [mcp_config.example.json](mcp_config.example.json) to `~/.gemini/config/mcp_config.json` (see [Configuration](#configuration)).
-3. Optionally install an orchestrator skill into `~/.gemini/config/skills/`:
-   - [skill/multi-agent-orchestrator/SKILL.md](skill/multi-agent-orchestrator/SKILL.md) for standard multi-agent orchestration
-   - [skill/multi-agent-offline/SKILL.md](skill/multi-agent-offline/SKILL.md) for small-context local models
-
-## Configuration
-
-Merge the `multi-agent-dispatcher` block from [mcp_config.example.json](mcp_config.example.json) into `~/.gemini/config/mcp_config.json`, replacing the Python executable path, `server.py` path, and `DEEPSEEK_API_KEY`:
+### Configuration
 
 ```json
 {
@@ -75,7 +161,7 @@ Merge the `multi-agent-dispatcher` block from [mcp_config.example.json](mcp_conf
 > [!TIP]
 > On Windows, point `command` to a real Python 3.10+ binary (for example from `uv python find`), not the `Microsoft\WindowsApps\python.exe` stub.
 
-Additional optional environment variables read at runtime:
+Additional optional environment variables:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -85,62 +171,46 @@ Additional optional environment variables read at runtime:
 | `CLAUDE_FALLBACK_MODEL`, `CODEX_FALLBACK_MODEL`, `DEEPSEEK_FALLBACK_MODEL` | *(built-in ladder)* | Override target model for low-quota auto-downgrade |
 | `QUOTA_WARN_PERCENT`, `QUOTA_CRITICAL_PERCENT` | `20.0`, `10.0` | Remaining 5h/weekly quota thresholds for warning and critical auto-downgrade |
 | `DEEPSEEK_WARN_CNY`, `DEEPSEEK_CRITICAL_CNY` | `10.0`, `2.0` | DeepSeek CNY balance thresholds for warning and critical alerts |
-| `GEMINI_QUOTA_TTL_SECONDS` | `600` | Longer cache TTL (seconds) for `agy usage --json` to avoid frequent CLI spawns |
 | `MULTI_AGENT_STATE_DIR` | `.state/` | Directory for persisted task and benchmark state |
 | `MULTI_AGENT_MONITOR_HTML` | `ui/dist/monitor.html` | Custom path to the compiled Agent Monitor UI bundle |
 | `MULTI_AGENT_COMPACT_MODE` (`MCP_COMPACT_MODE`) | *(off)* | Set to `1`/`true`/`yes`/`on` to shrink tool schemas, default `wait_seconds` to `0`, and omit MCP App UI tools |
 
-Credentials are read at runtime from environment variables or local authenticated CLI sessions; [.gitignore](.gitignore) excludes `.state/`, `mcp_config.json`, `.env`, and `.env.*`.
+Credentials are read at runtime from environment variables or local CLI sessions; [.gitignore](.gitignore) excludes `.state/`, `mcp_config.json`, `.env`, and `.env.*`.
 
-## Quick start
+### Quick start
 
-1. Restart Antigravity to load `multi-agent-dispatcher`.
-2. Run `agent_doctor` in chat to verify Python, Git, installed worker CLIs, and `DEEPSEEK_API_KEY`.
-3. Open **Agent Monitor** from the left sidebar or the right auxiliary pane `+` menu (or call `open_monitor`).
-4. Dispatch a task with `dispatch_task` (for code edits, call `worktree_create` first and pass its `worktree_path` as `working_dir`):
+Restart Antigravity, run `agent_doctor`, open **Agent Monitor** (sidebar / aux pane `+` / `open_monitor`), and dispatch a task (call `worktree_create` first for code edits):
 
-   ```json
-   {
-     "worker": "deepseek",
-     "prompt": "Summarize the MCP tools registered in server.py.",
-     "working_dir": "/path/to/multi-agent-mcp",
-     "sandbox_mode": "read-only",
-     "wait_seconds": 0
-   }
-   ```
+```json
+{
+  "worker": "deepseek",
+  "prompt": "Summarize the MCP tools registered in server.py.",
+  "working_dir": "/path/to/multi-agent-mcp",
+  "sandbox_mode": "read-only",
+  "wait_seconds": 0
+}
+```
 
-5. Poll one `task_id` or a parallel `task_ids` batch with `check_task`, and send follow-up feedback to the same worker session with `revise_task`.
+Poll one `task_id` or a parallel `task_ids` batch with `check_task`, and send follow-up feedback to the same worker session with `revise_task`.
 
-## What it does
-
-- **Three-worker adapters**: drives `claude` (`claude -p --output-format json` with `--resume`), `codex` (`codex exec --json` with `codex exec resume`), and `deepseek` (OpenAI-compatible API with a directory-sandboxed tool loop that blocks writes to `.git`/`.gitmodules` and mounts external `read_only_dirs` as `@ref1`/`@ref2`).
-- **Async parallel fan-out and same-thread revision**: dispatch multiple workers with `wait_seconds=0`, wait on a batch in one `check_task(task_ids=[...])` call, and resume the original worker thread with `revise_task`.
-- **Sibling Git worktrees**: `worktree_create` places isolated worktrees at `<repo>.worktrees/<worker>-<slug>` on `agent/<worker>/<slug>` branches; `worktree_cleanup` requires JSON booleans for `delete_branch` and `force`.
-- **Quota-aware auto-downgrade**: `dispatch_task` and `revise_task` default to `auto_downgrade=true`, checking the lower of the cached 5h and weekly remaining quota — at `< 20%` (warning), stepping down the model tier and reducing `high`/`xhigh`/`max` effort to `medium`; at `<= 10%` (critical), stepping down the model tier and reducing effort to `low`; and restoring the requested tier after reset.
-- **Blind A/B benchmarking**: `blind_benchmark` runs 2–6 candidates on an identical prompt, shuffles anonymized outputs for a blind judge (default `deepseek` at `high` effort), and records per-category scores for `check_benchmark`.
-- **Agent Monitor MCP App**: serves `ui/dist/monitor.html` at `aux_pane` and `global` entrypoints, tracking Gemini (`agy`), Codex, Claude, and DeepSeek quotas plus live task logs and benchmarks via app-only tools that consume zero LLM tokens. On Windows, native `agy` quota probes run inside a suspended single-process Job Object (`ActiveProcessLimit=1`) so internal update checks cannot flash a visible console window.
-
-## Optional: Zero-token daily auto-update (Windows)
+### Zero-token daily auto-update (Windows)
 
 Register a windowless Windows Scheduled Task (`MultiAgentMCP-AutoUpdate`) that runs `scripts/auto_update.py` via `pythonw.exe` once a day (`git pull --ff-only` only when on `main` with a clean working tree, logging to `.state/auto_update.log`):
 
 ```powershell
-# Install daily task (default 09:00, auto-catches up after boot if missed)
 powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Install
-
-# Check status & recent log / run once now / uninstall
 powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Status
 powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -RunNow
 powershell -ExecutionPolicy Bypass -File .\scripts\setup_auto_update.ps1 -Uninstall
 ```
 
-## Testing
+### Testing
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-## MCP tools
+### MCP tools
 
 | Tool | Description |
 | --- | --- |
@@ -159,17 +229,7 @@ python3 -m unittest discover -s tests -v
 
 Four app-only tools (`monitor_snapshot`, `monitor_task_detail`, `monitor_benchmark_detail`, `monitor_cancel_task`) are hidden from the LLM via `_meta.ui.visibility = ["app"]` and called exclusively by the Agent Monitor UI.
 
-## Customizing the Agent Monitor UI
-
-To modify the UI (`ui/src/app.ts`) or replace the four avatar PNGs in `ui/assets/` (`gemini.png`, `codex.png`, `claude.png`, `deepseek.png`), rebuild the single-file bundle:
-
-```bash
-cd ui
-npm install
-npm run build
-```
-
-Close and reopen **Agent Monitor** to load the updated bundle.
+</details>
 
 ## License
 
