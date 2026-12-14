@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import subprocess
@@ -68,10 +69,10 @@ def find_executable(name: str, env_var: str) -> str | None:
     if override:
         override_path = Path(override)
         if override_path.exists():
-            return str(override_path)
+            return _unwrap_windows_npm_shim(name, str(override_path))
         found = shutil.which(override)
         if found:
-            return found
+            return _unwrap_windows_npm_shim(name, found)
 
     found = shutil.which(name)
     if found:
@@ -123,6 +124,235 @@ def windows_no_window_kwargs() -> dict[str, Any]:
         "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
         "startupinfo": si,
     }
+
+
+def _create_windows_single_process_job() -> int | None:
+    """Create a Windows Job Object that forbids spawning child processes (ActiveProcessLimit=1).
+
+    On Windows 11, a hidden CLI process (e.g. `agy.EXE usage --json` launched with
+    CREATE_NO_WINDOW from `pythonw.exe`) can still flash a visible Windows Terminal window
+    if it spawns an internal grandchild process (e.g. `agy.EXE --version` for background
+    update checks) without CREATE_NO_WINDOW. Restricting the Job Object to a single active
+    process causes Windows to deny grandchild creation at the kernel level (ERROR_NOT_ENOUGH_QUOTA)
+    so no console/WindowsTerminal window can ever be spawned, while also ensuring cleanup on close.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes.wintypes as wt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wt.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wt.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wt.DWORD),
+                ("SchedulingClass", wt.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        job_object_limit_active_process = 0x00000008
+        job_object_limit_kill_on_job_close = 0x00002000
+        job_object_extended_limit_information = 9
+
+        kernel32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wt.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD]
+        kernel32.SetInformationJobObject.restype = wt.BOOL
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+
+        hjob = kernel32.CreateJobObjectW(None, None)
+        if not hjob:
+            return None
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = (
+            job_object_limit_active_process | job_object_limit_kill_on_job_close
+        )
+        info.BasicLimitInformation.ActiveProcessLimit = 1
+        ok = kernel32.SetInformationJobObject(
+            hjob,
+            job_object_extended_limit_information,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(hjob)
+            return None
+        return int(hjob)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _assign_process_to_job(hjob: int, proc_handle: int) -> bool:
+    if os.name != "nt" or not hjob or not proc_handle:
+        return False
+    try:
+        import ctypes.wintypes as wt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wt.BOOL
+        return bool(kernel32.AssignProcessToJobObject(hjob, proc_handle))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _resume_win_process(proc_handle: int) -> bool:
+    if os.name != "nt" or not proc_handle:
+        return False
+    try:
+        import ctypes.wintypes as wt
+
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        ntdll.NtResumeProcess.argtypes = [wt.HANDLE]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        status = ntdll.NtResumeProcess(proc_handle)
+        return status == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _close_win_handle(handle: int | None) -> None:
+    if os.name != "nt" or not handle:
+        return
+    try:
+        import ctypes.wintypes as wt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+        kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _is_cmd_wrapper(cmd: list[str]) -> bool:
+    """Return True if cmd is wrapped via `cmd.exe /c ...` (which must spawn a child process)."""
+    return (
+        len(cmd) >= 2
+        and Path(cmd[0]).name.lower() == "cmd.exe"
+        and cmd[1].lower() == "/c"
+    )
+
+
+def run_no_child_subprocess(
+    cmd: list[str],
+    *,
+    timeout: float = 12,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a quiet single-process CLI command, blocking grandchild console popups on Windows.
+
+    On Windows, native executables are created suspended (CREATE_SUSPENDED), attached to an
+    ActiveProcessLimit=1 Job Object before any user-mode instruction runs (zero race window,
+    fail-closed if attachment fails), and then resumed via NtResumeProcess.
+    """
+    if os.name != "nt" or _is_cmd_wrapper(cmd):
+        return subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            env=env,
+            **windows_no_window_kwargs(),
+        )
+
+    hjob = _create_windows_single_process_job()
+    if not hjob:
+        raise OSError("Failed to create Windows single-process Job Object.")
+
+    win_kwargs = windows_no_window_kwargs()
+    create_suspended = 0x00000004
+    win_kwargs["creationflags"] = int(win_kwargs.get("creationflags", 0)) | create_suspended
+
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            **win_kwargs,
+        )
+        proc_handle = int(proc._handle)  # noqa: SLF001
+        if not _assign_process_to_job(hjob, proc_handle):
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
+            raise OSError("Failed to assign subprocess to Windows single-process Job Object.")
+        if not _resume_win_process(proc_handle):
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
+            raise OSError("Failed to resume suspended subprocess after Job Object assignment.")
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=proc.returncode if proc.returncode is not None else -1,
+            stdout=stdout,
+            stderr=stderr,
+        )
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        _close_win_handle(hjob)
 
 
 def run_subprocess_cancellable(

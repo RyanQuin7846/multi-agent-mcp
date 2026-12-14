@@ -34,16 +34,16 @@ description: >-
    - **重阅读下放，只收短结论**：不要让 Gemini 总控自己通读几千行源码、海量语料或超长日志——把重阅读与长报告落盘派给 Codex / DeepSeek，让其落盘后只回传 200~400 字结构化摘要；
    - **默认瘦身返回**：`check_task` 默认只回传精简 `usage` 和前 2500 字 `output`（不含原始 JSON 日志），非必要不要传 `full_output=true`；每完成一个大阶段可提醒用户用 `/compact` 压缩会话上下文。
 
-| 执行器 (`worker`) | 日常/常规任务（默认 `medium`） | 大量推理/高难任务（`high`） | 默认参考工位（有盲测数据时以榜单为准） |
+| 执行器 (`worker`) | 日常/常规任务 | 大量推理/高难任务 | 默认参考工位（有盲测数据时以榜单为准） |
 | :--- | :--- | :--- | :--- |
 | `codex` | `gpt-6.2-sol` + `reasoning_effort="medium"` | `gpt-6.3-astra` + `reasoning_effort="high"` | 独立后端/科研计算与绘图脚本、指标汇总、疑难 Bug 修复、边界测试、高难盲测评委 |
-| `claude` | `opus`（Opus 5.5）+ `reasoning_effort="medium"` | `opus`（Opus 5.5）+ `reasoning_effort="high"` | 架构/研究方案设计、学术写作主笔与论文精修、核心重构、终审、关键盲测评委 |
-| `deepseek` | `deepseek-flash`（V4.1 Flash）+ `reasoning_effort="medium"` | `deepseek-flash`（V4.1 Flash）+ `reasoning_effort="high"` | 高速低成本批量脚本/初筛/格式化/基础单测（`medium`）；常规红队初审与盲测评委（`high` + `read-only`） |
+| `claude` | `sonnet`（Sonnet 5.5）+ `reasoning_effort="medium"` | `opus`（Opus 5.5）+ `reasoning_effort="high"` | 架构/研究方案设计、学术写作主笔与论文精修、核心重构、终审、关键盲测评委 |
+| `deepseek` | `deepseek-flash`（V4.1 Flash）+ `reasoning_effort="high"` | `deepseek-flash`（V4.1 Flash）+ `reasoning_effort="max"` | 高速低成本批量脚本/初筛/格式化/基础单测（`high`）；常规红队初审与盲测评委（`max` + `read-only`） |
 
 **档位切换触发规则**：
-- **日常不需要大量推理的任务（默认）**：一律保持三家 **`medium`**（`gpt-6.2-sol` / `opus` / `deepseek-flash`），省额度且响应快。
-- **需要大量推理的高难任务**：显式升档到 **`high`**（Codex 自动切 **`gpt-6.3-astra`**，Claude 走 **`opus`**，DeepSeek 走 **`deepseek-flash`**）——包括：高难度论文红队审计、关键/深度盲测评委、高难架构与研究方案设计、核心论文精修、复杂数学/防泄露排查。
-- **盲测评委选型**：常规低成本盲评可用 `deepseek`（`deepseek-flash` `high`）；高难度论文或关键架构盲评优先指定 `judge_worker="codex"`（`gpt-6.3-astra` `high`）或 `judge_worker="claude"`（`opus` `high`）。
+- **日常不需要大量推理的任务（默认）**：Codex / Claude 走 **`medium`**（`gpt-6.2-sol` / `sonnet`），DeepSeek 走 **`high`**（`deepseek-flash`），省额度且响应快。
+- **需要大量推理的高难任务**：Codex / Claude 显式升档到 **`high`**（自动切 **`gpt-6.3-astra`** / **`opus`**），DeepSeek 显式升档到 **`max`**（`deepseek-flash` `max`）——包括：高难度论文红队审计、关键/深度盲测评委、高难架构与研究方案设计、核心论文精修、复杂数学/防泄露排查。
+- **盲测评委选型**：常规低成本盲评可用 `deepseek`（`deepseek-flash` `max`）；高难度论文或关键架构盲评优先指定 `judge_worker="codex"`（`gpt-6.3-astra` `high`）或 `judge_worker="claude"`（`opus` `high`）。
 
 ---
 

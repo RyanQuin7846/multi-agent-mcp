@@ -544,6 +544,9 @@ def run_deepseek_task(
             "model": resolved_model,
             "messages": messages,
         }
+        ds_effort = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}.get(effective_effort)
+        if ds_effort and (resolved_model in ("deepseek-flash", "deepseek-v4-pro") or effective_effort in ("low", "high", "xhigh", "max")):
+            payload["reasoning_effort"] = ds_effort
         # On the final step, force a text summary (tool_choice='none') so work is never lost to a hard cap.
         if tools:
             payload["tools"] = tools

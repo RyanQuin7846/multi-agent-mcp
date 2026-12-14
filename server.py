@@ -508,7 +508,12 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             meta={"ui": {"visibility": ["app"]}},
             handler=lambda args: (
                 lambda snap: ToolResult(text="ok", structured_content=snap)
-            )(_build_snapshot(force_refresh=bool(args.get("force_refresh", False)))),
+            )(
+                _build_snapshot(
+                    force_refresh=bool(args.get("force_refresh", False)),
+                    fast_cached=not bool(args.get("force_refresh", False)),
+                )
+            ),
         )
 
         server.register_tool(

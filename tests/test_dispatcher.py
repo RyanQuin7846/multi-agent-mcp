@@ -1095,7 +1095,10 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"model={model},effort={eff
         self.assertEqual(g_codex["effective_effort"], "medium")
         g_ds = quota_mod.evaluate_worker_quota(low_quotas, "deepseek", requested_effort="high", requested_model="deepseek-v4-pro")
         self.assertEqual(g_ds["effective_model"], "deepseek-flash")
-        self.assertEqual(g_ds["effective_effort"], "medium")
+        self.assertEqual(g_ds["effective_effort"], "low")
+        g_ds_max = quota_mod.evaluate_worker_quota(low_quotas, "deepseek", requested_effort="max", requested_model="deepseek-flash")
+        self.assertEqual(g_ds_max["effective_model"], "deepseek-flash")
+        self.assertEqual(g_ds_max["effective_effort"], "high")
 
         refreshed_claude = {
             "status": "ok",

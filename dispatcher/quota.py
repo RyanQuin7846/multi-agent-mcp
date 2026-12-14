@@ -17,7 +17,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .workers.base import _build_windows_safe_cmd, find_executable, windows_no_window_kwargs
+from .workers.base import (
+    _build_windows_safe_cmd,
+    _terminate_process_tree,
+    find_executable,
+    run_no_child_subprocess,
+    windows_no_window_kwargs,
+)
 
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
@@ -30,6 +36,8 @@ DEFAULT_DEEPSEEK_CRITICAL_CNY = 2.0
 
 _DOWNGRADE_FROM_HIGH = {"max": "medium", "xhigh": "medium", "high": "medium"}
 _DOWNGRADE_FROM_ANY = {"max": "medium", "xhigh": "medium", "high": "medium", "medium": "low"}
+# DeepSeek V4.1 supports low / high / max (no native medium tier)
+_DEEPSEEK_DOWNGRADE_STEP = {"max": "high", "xhigh": "high", "high": "low", "medium": "low"}
 
 # Next-tier-down model downgrade map when quota is low (<20% warning or <=10% critical)
 _MODEL_DOWNGRADE_STEP: dict[str, dict[str, str]] = {
@@ -295,7 +303,9 @@ def evaluate_worker_quota(
 
     baseline_effort = req_effort or _default_worker_effort(w)
     downgraded_effort: str | None = None
-    if level == "critical":
+    if w == "deepseek":
+        downgraded_effort = _DEEPSEEK_DOWNGRADE_STEP.get(baseline_effort)
+    elif level == "critical":
         downgraded_effort = _DOWNGRADE_FROM_ANY.get(baseline_effort)
     elif level == "warning":
         downgraded_effort = _DOWNGRADE_FROM_HIGH.get(baseline_effort)
@@ -459,7 +469,7 @@ def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
         except OSError:
             pass
         if proc.poll() is None:
-            proc.terminate()
+            _terminate_process_tree(proc)
             try:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
@@ -800,16 +810,7 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
 
     cmd = _build_windows_safe_cmd([binary, "usage", "--json"])
     try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            check=False,
-            **windows_no_window_kwargs(),
-        )
+        res = run_no_child_subprocess(cmd, timeout=timeout_seconds)
         raw = (res.stdout or "").strip()
         if not raw:
             return {
@@ -923,12 +924,27 @@ def is_worker_reset_passed(worker_info: dict[str, Any] | None, now_ts: float | N
 class QuotaService:
     """Thread-safe cached aggregator for Codex, Claude, and DeepSeek quotas."""
 
-    def __init__(self, ttl_seconds: int = 90, min_force_interval: int = 20) -> None:
+    def __init__(
+        self,
+        ttl_seconds: int = 90,
+        min_force_interval: int = 20,
+        gemini_ttl_seconds: int | None = None,
+    ) -> None:
         self.ttl_seconds = ttl_seconds
         self.min_force_interval = min_force_interval
+        if gemini_ttl_seconds is not None:
+            self.gemini_ttl_seconds = max(ttl_seconds, int(gemini_ttl_seconds))
+        else:
+            env_gttl = os.environ.get("GEMINI_QUOTA_TTL_SECONDS", "").strip()
+            try:
+                parsed_gttl = int(env_gttl) if env_gttl else 600
+            except ValueError:
+                parsed_gttl = 600
+            self.gemini_ttl_seconds = max(ttl_seconds, parsed_gttl)
         self._lock = threading.RLock()
         self._cache: dict[str, Any] | None = None
         self._last_fetch: float = 0.0
+        self._gemini_last_fetch: float = 0.0
         self._worker_last_fetch: dict[str, float] = {}
         self._inflight: threading.Event | None = None
         self._worker_inflight: dict[str, threading.Event] = {}
@@ -1078,13 +1094,28 @@ class QuotaService:
                     return {**self._cache, "cached": True, "cache_age_seconds": round(age, 1)}
 
         try:
-            # Fetch all 4 providers in parallel outside the lock
+            with self._lock:
+                prev_gemini = (self._cache or {}).get("gemini") if self._cache else None
+                gemini_age = (
+                    (time.monotonic() - self._gemini_last_fetch)
+                    if self._gemini_last_fetch > 0
+                    else float("inf")
+                )
+            reuse_gemini = (
+                not force_refresh
+                and isinstance(prev_gemini, dict)
+                and prev_gemini.get("status") == "ok"
+                and gemini_age < self.gemini_ttl_seconds
+                and not is_worker_reset_passed(prev_gemini)
+            )
+
+            # Fetch providers in parallel outside the lock (skip spawning agy CLI when its longer TTL is still fresh)
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                f_gemini = pool.submit(fetch_gemini_quota)
+                f_gemini = None if reuse_gemini else pool.submit(fetch_gemini_quota)
                 f_codex = pool.submit(fetch_codex_quota)
                 f_claude = pool.submit(fetch_claude_quota)
                 f_deepseek = pool.submit(fetch_deepseek_balance)
-                gemini_data = f_gemini.result()
+                gemini_data = dict(prev_gemini) if reuse_gemini and isinstance(prev_gemini, dict) else f_gemini.result()
                 codex_data = f_codex.result()
                 claude_data = f_claude.result()
                 deepseek_data = f_deepseek.result()
@@ -1116,6 +1147,8 @@ class QuotaService:
                 self._cache = result
                 now_mono = time.monotonic()
                 self._last_fetch = now_mono
+                if not reuse_gemini:
+                    self._gemini_last_fetch = now_mono
                 for wk in ("claude", "codex", "deepseek"):
                     self._worker_last_fetch[wk] = now_mono
                 return dict(result)
