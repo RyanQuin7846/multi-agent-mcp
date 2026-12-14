@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,25 @@ def _git_status_files(working_dir: Path) -> list[str]:
         return []
 
 
+def _resolve_cli_python() -> str:
+    """Return a real runnable python.exe path (preferring python.exe over pythonw.exe on Windows)."""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe":
+        sibling = exe.with_name("python.exe")
+        if sibling.exists():
+            return str(sibling)
+    return str(exe)
+
+
+def _format_iso_ts(ts: Any) -> str | None:
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 class DispatchManager:
     """Runs Claude, Codex, and DeepSeek tasks asynchronously with persistent state."""
 
@@ -66,6 +86,7 @@ class DispatchManager:
         return {
             "platform": platform.platform(),
             "python": sys.version.split()[0],
+            "python_executable": _resolve_cli_python(),
             "git": {"available": bool(git_bin), "binary": git_bin},
             "state_dir": str(self.store.state_dir),
             "workers": {
@@ -543,6 +564,8 @@ class DispatchManager:
                     "status": t.get("status"),
                     "rounds": t.get("rounds"),
                     "elapsed_seconds": t.get("elapsed_seconds"),
+                    "created_at_iso": _format_iso_ts(t.get("created_at")),
+                    "updated_at_iso": _format_iso_ts(t.get("updated_at")),
                     "error": t.get("error"),
                 }
                 for t in tasks
@@ -608,6 +631,12 @@ class DispatchManager:
             "reasoning_effort": task.get("reasoning_effort"),
             "elapsed_seconds": task.get("elapsed_seconds"),
         }
+        created_iso = _format_iso_ts(task.get("created_at"))
+        updated_iso = _format_iso_ts(task.get("updated_at"))
+        if created_iso:
+            view["created_at_iso"] = created_iso
+        if updated_iso:
+            view["updated_at_iso"] = updated_iso
         if task.get("session_id"):
             view["session_id"] = task.get("session_id")
         if task.get("quota_guard"):

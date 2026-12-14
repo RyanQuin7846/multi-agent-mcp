@@ -1234,6 +1234,75 @@ print(json.dumps({
             self.assertFalse(full.get("output_truncated", False))
             self.assertGreater(len(full["output"]), 4000)
 
+    def test_compact_mode_hides_ui_tools_and_validates_args(self) -> None:
+        """Compact mode removes Antigravity UI/app-only tools, shrinks schemas, and returns clear missing-arg errors."""
+        import server as srv_mod
+
+        full_srv = srv_mod.build_server(state_dir=self.state_dir, compact_mode=False)
+        compact_srv = srv_mod.build_server(state_dir=self.state_dir, compact_mode=True)
+
+        full_tools = full_srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        compact_tools = compact_srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+
+        full_names = {t["name"] for t in full_tools}
+        compact_names = {t["name"] for t in compact_tools}
+
+        for ui_tool in ("open_monitor", "monitor_snapshot", "monitor_task_detail", "monitor_benchmark_detail", "monitor_cancel_task"):
+            self.assertIn(ui_tool, full_names)
+            self.assertNotIn(ui_tool, compact_names)
+
+        # Compact schema JSON must be significantly smaller (>35% savings)
+        full_bytes = len(json.dumps(full_tools, ensure_ascii=False))
+        compact_bytes = len(json.dumps(compact_tools, ensure_ascii=False))
+        self.assertLess(compact_bytes, full_bytes * 0.65)
+
+        # Missing required param returns clear ValueError instead of raw KeyError
+        err_resp = compact_srv.handle_message({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "dispatch_task", "arguments": {"prompt": "hi", "working_dir": str(self.workspace)}},
+        })
+        err_text = err_resp["result"]["content"][0]["text"]
+        self.assertTrue(err_resp["result"]["isError"])
+        self.assertIn("missing required parameter", err_text)
+        self.assertIn("worker", err_text)
+
+    def test_doctor_python_executable_and_task_iso_timestamps(self) -> None:
+        """doctor() exposes runnable python_executable and check_task exposes ISO timestamps."""
+        mgr = DispatchManager(self.state_dir)
+        doc = mgr.doctor()
+        py_exe = doc.get("python_executable")
+        self.assertTrue(py_exe)
+        self.assertTrue(Path(py_exe).exists())
+        self.assertNotEqual(Path(py_exe).name.lower(), "pythonw.exe")
+
+        # Seed a completed task in store and verify ISO timestamps in both detail and list views
+        import time as _time
+        now = _time.time()
+        mgr.store.create_task("deepseek_iso_test", {
+            "task_id": "deepseek_iso_test",
+            "worker": "deepseek",
+            "label": "iso-check",
+            "status": "completed",
+            "rounds": 1,
+            "model": "deepseek-flash",
+            "reasoning_effort": "medium",
+            "elapsed_seconds": 1.23,
+            "created_at": now - 5.0,
+            "updated_at": now,
+            "output": "done",
+        })
+        single = mgr.check_task(task_id="deepseek_iso_test")
+        self.assertIn("created_at_iso", single)
+        self.assertIn("updated_at_iso", single)
+        self.assertIn("T", single["created_at_iso"])
+
+        listing = mgr.check_task(limit=5)
+        found = [t for t in listing["tasks"] if t["task_id"] == "deepseek_iso_test"][0]
+        self.assertIn("created_at_iso", found)
+        self.assertIn("updated_at_iso", found)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

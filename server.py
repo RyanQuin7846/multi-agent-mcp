@@ -286,15 +286,72 @@ def _format_quota_summary(snapshot: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_server(state_dir: Path | None = None) -> StdioMCPServer:
+def _is_compact_mode_enabled(explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get("MULTI_AGENT_COMPACT_MODE") or os.environ.get("MCP_COMPACT_MODE") or ""
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _require_args(args: dict[str, Any], tool_name: str, *required_keys: str) -> None:
+    missing = [k for k in required_keys if k not in args or args[k] is None or (isinstance(args[k], str) and not args[k].strip())]
+    if missing:
+        raise ValueError(
+            f"{tool_name} missing required parameter(s): {', '.join(missing)}. "
+            f"Required: {', '.join(required_keys)}."
+        )
+
+
+def _compact_schema_node(node: Any) -> Any:
+    """Recursively shrink verbose JSON Schema descriptions for small-context local LLMs."""
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k == "description" and isinstance(v, str):
+            short = v.split(".")[0].split("(")[0].strip()
+            if len(short) > 64:
+                short = short[:61].rstrip() + "..."
+            if short:
+                out[k] = short
+        elif k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _compact_schema_node(pv) for pk, pv in v.items()}
+        elif k == "items" and isinstance(v, dict):
+            out[k] = _compact_schema_node(v)
+        else:
+            out[k] = v
+    return out
+
+
+def build_server(state_dir: Path | None = None, compact_mode: bool | None = None) -> StdioMCPServer:
     resolved_state = state_dir or Path(
         os.environ.get("MULTI_AGENT_STATE_DIR", str(ROOT_DIR / ".state"))
     ).resolve()
+    is_compact = _is_compact_mode_enabled(compact_mode)
+    default_dispatch_wait = 0 if is_compact else 25
+    max_wait_cap = 85 if is_compact else 180
+    default_output_chars = 1200 if is_compact else 2500
+    default_diff_chars = 3500 if is_compact else 6000
+
+    def _clamp_wait(raw: Any, default: int) -> int:
+        val = int(raw) if raw is not None else default
+        return max(0, min(val, max_wait_cap))
 
     quota_service = QuotaService(ttl_seconds=90, min_force_interval=20)
     manager = DispatchManager(state_dir=resolved_state, quota_service=quota_service)
     benchmark_manager = BenchmarkManager(state_dir=resolved_state, dispatch_manager=manager)
     server = StdioMCPServer(name="multi-agent-dispatcher", version=__version__)
+
+    def _register_std_tool(
+        name: str,
+        description: str,
+        input_schema: dict[str, Any],
+        handler: Any,
+        compact_description: str | None = None,
+    ) -> None:
+        desc = compact_description if (is_compact and compact_description) else description
+        schema = _compact_schema_node(input_schema) if is_compact else input_schema
+        server.register_tool(name=name, description=desc, input_schema=schema, handler=handler)
 
     def _build_snapshot(
         force_refresh: bool = False,
@@ -367,150 +424,153 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             snap["preferred_view_mode"] = preferred_view_mode
         return snap
 
-    # --- MCP App UI Resource ---
-    server.register_resource(
-        uri=MONITOR_APP_URI,
-        name="Multi-Agent Quota & Task Monitor",
-        description="Real-time 5h/weekly quota and task dashboard for Codex, Claude, and DeepSeek.",
-        mime_type="text/html;profile=mcp-app",
-        meta={"ui": {"prefersBorder": False}},
-        handler=_load_monitor_html,
-    )
+    if not is_compact:
+        # --- MCP App UI Resource ---
+        server.register_resource(
+            uri=MONITOR_APP_URI,
+            name="Multi-Agent Quota & Task Monitor",
+            description="Real-time 5h/weekly quota and task dashboard for Codex, Claude, and DeepSeek.",
+            mime_type="text/html;profile=mcp-app",
+            meta={"ui": {"prefersBorder": False}},
+            handler=_load_monitor_html,
+        )
 
-    # --- MCP App Entrypoint Tool (appears in Antigravity sidebar & aux pane '+' menu) ---
-    server.register_tool(
-        name="open_monitor",
-        title="Agent Monitor",
-        description=(
-            "Open the Multi-Agent Quota & Task Monitor UI showing live 5h/weekly quotas (Gemini, Codex, Claude), "
-            "DeepSeek balance, and real-time dispatched tasks. Pass view_mode='compact' when auto-opening in the side pane; "
-            "omitting view_mode defaults to 'auto' (full dashboard on the global Plugins page, compact in a narrow side pane)."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "force_refresh": {
-                    "type": "boolean",
-                    "description": "Bypass cache and refresh quotas synchronously (default false for instant open).",
+        # --- MCP App Entrypoint Tool (appears in Antigravity sidebar & aux pane '+' menu) ---
+        server.register_tool(
+            name="open_monitor",
+            title="Agent Monitor",
+            description=(
+                "Open the Multi-Agent Quota & Task Monitor UI showing live 5h/weekly quotas (Gemini, Codex, Claude), "
+                "DeepSeek balance, and real-time dispatched tasks. Pass view_mode='compact' when auto-opening in the side pane; "
+                "omitting view_mode defaults to 'auto' (full dashboard on the global Plugins page, compact in a narrow side pane)."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "force_refresh": {
+                        "type": "boolean",
+                        "description": "Bypass cache and refresh quotas synchronously (default false for instant open).",
+                    },
+                    "view_mode": {
+                        "type": "string",
+                        "enum": ["compact", "full", "auto"],
+                        "description": "Initial UI layout mode (default 'auto': full on global Plugins page, compact in narrow side pane; pass 'compact' to force minimal HUD in side pane).",
+                    },
                 },
-                "view_mode": {
-                    "type": "string",
-                    "enum": ["compact", "full", "auto"],
-                    "description": "Initial UI layout mode (default 'auto': full on global Plugins page, compact in narrow side pane; pass 'compact' to force minimal HUD in side pane).",
+            },
+            meta={
+                "ui": {"resourceUri": MONITOR_APP_URI},
+                "com.google.antigravity/ui": {
+                    "entrypoints": [
+                        {"type": "aux_pane", "title": "Agent Monitor"},
+                        {"type": "global", "title": "Agent Monitor"},
+                    ]
                 },
             },
-        },
-        meta={
-            "ui": {"resourceUri": MONITOR_APP_URI},
-            "com.google.antigravity/ui": {
-                "entrypoints": [
-                    {"type": "aux_pane", "title": "Agent Monitor"},
-                    {"type": "global", "title": "Agent Monitor"},
-                ]
-            },
-        },
-        handler=lambda args: (
-            lambda snap: ToolResult(text=_format_quota_summary(snap), structured_content=snap)
-        )(
-            _build_snapshot(
-                force_refresh=bool(args.get("force_refresh", False)),
-                fast_cached=not bool(args.get("force_refresh", False)),
-                preferred_view_mode=str(args.get("view_mode") or "auto").strip().lower(),
-            )
-        ),
-    )
+            handler=lambda args: (
+                lambda snap: ToolResult(text=_format_quota_summary(snap), structured_content=snap)
+            )(
+                _build_snapshot(
+                    force_refresh=bool(args.get("force_refresh", False)),
+                    fast_cached=not bool(args.get("force_refresh", False)),
+                    preferred_view_mode=str(args.get("view_mode") or "auto").strip().lower(),
+                )
+            ),
+        )
 
-    # --- App-only Tools (hidden from Gemini model; zero model token consumption!) ---
-    server.register_tool(
-        name="monitor_snapshot",
-        title="Refresh Agent Monitor Snapshot",
-        description="Internal app-only tool to fetch live quota and task status without burning model tokens.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "force_refresh": {"type": "boolean", "description": "Bypass cache when allowed."},
+        # --- App-only Tools (hidden from Gemini model; zero model token consumption!) ---
+        server.register_tool(
+            name="monitor_snapshot",
+            title="Refresh Agent Monitor Snapshot",
+            description="Internal app-only tool to fetch live quota and task status without burning model tokens.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "force_refresh": {"type": "boolean", "description": "Bypass cache when allowed."},
+                },
             },
-        },
-        meta={"ui": {"visibility": ["app"]}},
-        handler=lambda args: (
-            lambda snap: ToolResult(text="ok", structured_content=snap)
-        )(_build_snapshot(force_refresh=bool(args.get("force_refresh", False)))),
-    )
+            meta={"ui": {"visibility": ["app"]}},
+            handler=lambda args: (
+                lambda snap: ToolResult(text="ok", structured_content=snap)
+            )(_build_snapshot(force_refresh=bool(args.get("force_refresh", False)))),
+        )
 
-    server.register_tool(
-        name="monitor_task_detail",
-        title="Inspect Task Detail",
-        description="Internal app-only tool to fetch full output, prompt, usage, files, and readable logs for a task.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string", "description": "Task ID to inspect."},
+        server.register_tool(
+            name="monitor_task_detail",
+            title="Inspect Task Detail",
+            description="Internal app-only tool to fetch full output, prompt, usage, files, and readable logs for a task.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Task ID to inspect."},
+                },
+                "required": ["task_id"],
             },
-            "required": ["task_id"],
-        },
-        meta={"ui": {"visibility": ["app"]}},
-        handler=lambda args: (
-            (lambda t: ToolResult(text="ok", structured_content=_build_task_detail(t)) if t else ToolResult(text=f"Task not found: {args['task_id']}", is_error=True))(
-                manager.store.get_task(args["task_id"])
-            )
-        ),
-    )
+            meta={"ui": {"visibility": ["app"]}},
+            handler=lambda args: (
+                (lambda t: ToolResult(text="ok", structured_content=_build_task_detail(t)) if t else ToolResult(text=f"Task not found: {args['task_id']}", is_error=True))(
+                    manager.store.get_task(args["task_id"])
+                )
+            ),
+        )
 
-    server.register_tool(
-        name="monitor_benchmark_detail",
-        title="Inspect Blind Benchmark Detail",
-        description="Internal app-only tool to fetch full blind benchmark scores, judge verdict, and candidate outputs.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "benchmark_id": {"type": "string", "description": "Benchmark ID to inspect."},
+        server.register_tool(
+            name="monitor_benchmark_detail",
+            title="Inspect Blind Benchmark Detail",
+            description="Internal app-only tool to fetch full blind benchmark scores, judge verdict, and candidate outputs.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "benchmark_id": {"type": "string", "description": "Benchmark ID to inspect."},
+                },
+                "required": ["benchmark_id"],
             },
-            "required": ["benchmark_id"],
-        },
-        meta={"ui": {"visibility": ["app"]}},
-        handler=lambda args: (
-            (
-                lambda b: ToolResult(text="ok", structured_content=BenchmarkManager.format_view(b))
-                if b
-                else ToolResult(text=f"Benchmark not found: {args['benchmark_id']}", is_error=True)
-            )(benchmark_manager.store.get(args["benchmark_id"]))
-        ),
-    )
+            meta={"ui": {"visibility": ["app"]}},
+            handler=lambda args: (
+                (
+                    lambda b: ToolResult(text="ok", structured_content=BenchmarkManager.format_view(b))
+                    if b
+                    else ToolResult(text=f"Benchmark not found: {args['benchmark_id']}", is_error=True)
+                )(benchmark_manager.store.get(args["benchmark_id"]))
+            ),
+        )
 
-    server.register_tool(
-        name="monitor_cancel_task",
-        title="Cancel Task from Monitor UI",
-        description="Internal app-only tool allowing the Monitor UI to cancel a running task.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string", "description": "Running task_id to cancel."},
+        server.register_tool(
+            name="monitor_cancel_task",
+            title="Cancel Task from Monitor UI",
+            description="Internal app-only tool allowing the Monitor UI to cancel a running task.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Running task_id to cancel."},
+                },
+                "required": ["task_id"],
             },
-            "required": ["task_id"],
-        },
-        meta={"ui": {"visibility": ["app"]}},
-        handler=lambda args: (
-            lambda res: ToolResult(text="cancelled", structured_content=res)
-        )(manager.cancel_task(task_id=args["task_id"])),
-    )
+            meta={"ui": {"visibility": ["app"]}},
+            handler=lambda args: (
+                lambda res: ToolResult(text="cancelled", structured_content=res)
+            )(manager.cancel_task(task_id=args["task_id"])),
+        )
 
     # --- Standard Orchestration Tools ---
-    server.register_tool(
+    _register_std_tool(
         name="agent_doctor",
         description=(
             "Check availability and configuration of Claude Code CLI, OpenAI Codex CLI, "
             "DeepSeek API key, Git, and Python runtime."
         ),
+        compact_description="Check Claude/Codex/DeepSeek availability, Git, and Python executable path.",
         input_schema={"type": "object", "properties": {}},
         handler=lambda _args: manager.doctor(),
     )
 
-    server.register_tool(
+    _register_std_tool(
         name="get_quotas",
         description=(
             "Fetch current 5h/weekly quota usage for Codex & Claude plus exact DeepSeek API balance "
             "(uses local cache to avoid rate limits)."
         ),
+        compact_description="Get Codex/Claude 5h+weekly quotas and DeepSeek balance (cached).",
         input_schema={
             "type": "object",
             "properties": {
@@ -520,12 +580,22 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
         handler=lambda args: quota_service.get_quotas(force_refresh=bool(args.get("force_refresh", False))),
     )
 
-    server.register_tool(
+    def _handle_worktree_create(args: dict[str, Any]) -> dict[str, Any]:
+        _require_args(args, "worktree_create", "repo_path", "worker", "task_slug")
+        return create_worktree(
+            repo_path=args["repo_path"],
+            worker=args["worker"],
+            task_slug=args["task_slug"],
+            base_branch=args.get("base_branch"),
+        )
+
+    _register_std_tool(
         name="worktree_create",
         description=(
             "Create an isolated git worktree and branch (agent/<worker>/<task_slug>) "
             "so parallel agents never cause merge conflicts in the same directory."
         ),
+        compact_description="Create isolated git worktree on branch agent/<worker>/<task_slug>.",
         input_schema={
             "type": "object",
             "properties": {
@@ -536,17 +606,21 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             },
             "required": ["repo_path", "worker", "task_slug"],
         },
-        handler=lambda args: create_worktree(
-            repo_path=args["repo_path"],
-            worker=args["worker"],
-            task_slug=args["task_slug"],
-            base_branch=args.get("base_branch"),
-        ),
+        handler=_handle_worktree_create,
     )
 
-    server.register_tool(
+    def _handle_worktree_diff(args: dict[str, Any]) -> dict[str, Any]:
+        _require_args(args, "worktree_diff", "worktree_path")
+        return inspect_worktree_diff(
+            worktree_path=args["worktree_path"],
+            base_ref=args.get("base_ref"),
+            max_diff_chars=int(args.get("max_diff_chars") or default_diff_chars),
+        )
+
+    _register_std_tool(
         name="worktree_diff",
         description="Inspect git status, changed files, and unified diff in a worker's git worktree for orchestrator review.",
+        compact_description="Inspect git status, changed files, and truncated diff in a worktree.",
         input_schema={
             "type": "object",
             "properties": {
@@ -556,16 +630,22 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             },
             "required": ["worktree_path"],
         },
-        handler=lambda args: inspect_worktree_diff(
-            worktree_path=args["worktree_path"],
-            base_ref=args.get("base_ref"),
-            max_diff_chars=int(args.get("max_diff_chars") or 6000),
-        ),
+        handler=_handle_worktree_diff,
     )
 
-    server.register_tool(
+    def _handle_worktree_cleanup(args: dict[str, Any]) -> dict[str, Any]:
+        _require_args(args, "worktree_cleanup", "repo_path", "worktree_path")
+        return cleanup_worktree(
+            repo_path=args["repo_path"],
+            worktree_path=args["worktree_path"],
+            delete_branch=bool(args.get("delete_branch", False)),
+            force=bool(args.get("force", False)),
+        )
+
+    _register_std_tool(
         name="worktree_cleanup",
         description="Remove a worker git worktree after review/merge (optionally delete its agent/* branch).",
+        compact_description="Remove a worker git worktree (optionally delete branch).",
         input_schema={
             "type": "object",
             "properties": {
@@ -576,20 +656,33 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             },
             "required": ["repo_path", "worktree_path"],
         },
-        handler=lambda args: cleanup_worktree(
-            repo_path=args["repo_path"],
-            worktree_path=args["worktree_path"],
-            delete_branch=bool(args.get("delete_branch", False)),
-            force=bool(args.get("force", False)),
-        ),
+        handler=_handle_worktree_cleanup,
     )
 
-    server.register_tool(
+    def _handle_dispatch_task(args: dict[str, Any]) -> dict[str, Any]:
+        _require_args(args, "dispatch_task", "worker", "prompt", "working_dir")
+        return manager.dispatch_task(
+            worker=args["worker"],
+            prompt=args["prompt"],
+            working_dir=args["working_dir"],
+            sandbox_mode=args.get("sandbox_mode") or "workspace-write",
+            model=args.get("model"),
+            reasoning_effort=args.get("reasoning_effort"),
+            task_label=args.get("task_label"),
+            wait_seconds=_clamp_wait(args.get("wait_seconds"), default_dispatch_wait),
+            timeout_seconds=int(args.get("timeout_seconds") or 900),
+            auto_downgrade=bool(args["auto_downgrade"]) if "auto_downgrade" in args else True,
+            max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
+            read_only_dirs=args.get("read_only_dirs"),
+        )
+
+    _register_std_tool(
         name="dispatch_task",
         description=(
             "Dispatch a coding, debugging, testing, or review prompt directly to 'claude', 'codex', or 'deepseek'. "
             "Set wait_seconds=0 to fan out multiple workers in parallel immediately, then poll with check_task."
         ),
+        compact_description="Dispatch async task to claude/codex/deepseek (defaults wait_seconds=0; poll via check_task).",
         input_schema={
             "type": "object",
             "properties": {
@@ -661,28 +754,30 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             },
             "required": ["worker", "prompt", "working_dir"],
         },
-        handler=lambda args: manager.dispatch_task(
-            worker=args["worker"],
-            prompt=args["prompt"],
-            working_dir=args["working_dir"],
-            sandbox_mode=args.get("sandbox_mode") or "workspace-write",
+        handler=_handle_dispatch_task,
+    )
+
+    def _handle_revise_task(args: dict[str, Any]) -> dict[str, Any]:
+        _require_args(args, "revise_task", "task_id", "feedback")
+        return manager.revise_task(
+            task_id=args["task_id"],
+            feedback=args["feedback"],
+            wait_seconds=_clamp_wait(args.get("wait_seconds"), default_dispatch_wait),
+            sandbox_mode=args.get("sandbox_mode"),
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
-            task_label=args.get("task_label"),
-            wait_seconds=int(args["wait_seconds"]) if "wait_seconds" in args else 25,
-            timeout_seconds=int(args.get("timeout_seconds") or 900),
             auto_downgrade=bool(args["auto_downgrade"]) if "auto_downgrade" in args else True,
             max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
             read_only_dirs=args.get("read_only_dirs"),
-        ),
-    )
+        )
 
-    server.register_tool(
+    _register_std_tool(
         name="revise_task",
         description=(
             "Same-thread revision: resume a completed/failed task's original worker session "
             "(Claude --resume / Codex exec resume / DeepSeek saved history) with review feedback."
         ),
+        compact_description="Resume an existing task_id in the same worker session with revision feedback (defaults wait_seconds=0).",
         input_schema={
             "type": "object",
             "properties": {
@@ -716,26 +811,17 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             },
             "required": ["task_id", "feedback"],
         },
-        handler=lambda args: manager.revise_task(
-            task_id=args["task_id"],
-            feedback=args["feedback"],
-            wait_seconds=int(args["wait_seconds"]) if "wait_seconds" in args else 25,
-            sandbox_mode=args.get("sandbox_mode"),
-            model=args.get("model"),
-            reasoning_effort=args.get("reasoning_effort"),
-            auto_downgrade=bool(args["auto_downgrade"]) if "auto_downgrade" in args else True,
-            max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
-            read_only_dirs=args.get("read_only_dirs"),
-        ),
+        handler=_handle_revise_task,
     )
 
-    server.register_tool(
+    _register_std_tool(
         name="check_task",
         description=(
             "Check status and slimmed output of one task_id, OR wait for multiple parallel task_ids in a SINGLE call "
             "(prefer task_ids=[...] with wait_seconds=120 for parallel batches to save orchestrator tokens). "
             "Omit both task_id and task_ids to list recent tasks."
         ),
+        compact_description="Check one task_id or wait on batch task_ids=[...] in one call (use wait_seconds=80). Omit both to list recent tasks.",
         input_schema={
             "type": "object",
             "properties": {
@@ -763,16 +849,21 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
         handler=lambda args: manager.check_task(
             task_id=args.get("task_id"),
             task_ids=args.get("task_ids"),
-            wait_seconds=int(args.get("wait_seconds") or 0),
+            wait_seconds=_clamp_wait(args.get("wait_seconds"), 0),
             limit=int(args.get("limit") or 20),
-            max_output_chars=int(args["max_output_chars"]) if args.get("max_output_chars") is not None else 2500,
+            max_output_chars=int(args["max_output_chars"]) if args.get("max_output_chars") is not None else default_output_chars,
             full_output=bool(args.get("full_output", False)),
         ),
     )
 
-    server.register_tool(
+    def _handle_cancel_task(args: dict[str, Any]) -> dict[str, Any]:
+        _require_args(args, "cancel_task", "task_id")
+        return manager.cancel_task(task_id=args["task_id"])
+
+    _register_std_tool(
         name="cancel_task",
         description="Cancel a currently running worker task and terminate its subprocess.",
+        compact_description="Cancel a running task_id.",
         input_schema={
             "type": "object",
             "properties": {
@@ -780,16 +871,34 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             },
             "required": ["task_id"],
         },
-        handler=lambda args: manager.cancel_task(task_id=args["task_id"]),
+        handler=_handle_cancel_task,
     )
 
-    server.register_tool(
+    def _handle_blind_benchmark(args: dict[str, Any]) -> dict[str, Any]:
+        _require_args(args, "blind_benchmark", "prompt", "working_dir")
+        return benchmark_manager.start_benchmark(
+            prompt=args["prompt"],
+            working_dir=args["working_dir"],
+            category=args.get("category") or "general",
+            title=args.get("title"),
+            candidates=args.get("candidates"),
+            rubric=args.get("rubric"),
+            judge_worker=args.get("judge_worker") or "deepseek",
+            judge_model=args.get("judge_model"),
+            judge_effort=args.get("judge_effort") or "high",
+            sandbox_mode=args.get("sandbox_mode") or "read-only",
+            wait_seconds=_clamp_wait(args.get("wait_seconds"), default_dispatch_wait),
+            timeout_seconds=int(args.get("timeout_seconds") or 600),
+        )
+
+    _register_std_tool(
         name="blind_benchmark",
         description=(
             "Run an anonymized blind A/B/C benchmark across 2-6 worker/model/effort candidates on the same task, "
             "cryptographically shuffle outputs into Candidate A/B/C, have a blind judge (default deepseek-reasoner) "
             "score every rubric dimension objectively, then unblind and save to the persistent capability leaderboard."
         ),
+        compact_description="Run anonymized blind A/B/C benchmark across workers with blind judge scoring.",
         input_schema={
             "type": "object",
             "properties": {
@@ -851,28 +960,16 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
             },
             "required": ["prompt", "working_dir"],
         },
-        handler=lambda args: benchmark_manager.start_benchmark(
-            prompt=args["prompt"],
-            working_dir=args["working_dir"],
-            category=args.get("category") or "general",
-            title=args.get("title"),
-            candidates=args.get("candidates"),
-            rubric=args.get("rubric"),
-            judge_worker=args.get("judge_worker") or "deepseek",
-            judge_model=args.get("judge_model"),
-            judge_effort=args.get("judge_effort") or "high",
-            sandbox_mode=args.get("sandbox_mode") or "read-only",
-            wait_seconds=int(args["wait_seconds"]) if "wait_seconds" in args else 25,
-            timeout_seconds=int(args.get("timeout_seconds") or 600),
-        ),
+        handler=_handle_blind_benchmark,
     )
 
-    server.register_tool(
+    _register_std_tool(
         name="check_benchmark",
         description=(
             "Check status and unblinded scores of a specific benchmark_id (with optional wait_seconds), "
             "or omit benchmark_id to inspect the aggregated per-category capability leaderboard across all blind rounds."
         ),
+        compact_description="Check benchmark_id status/scores or omit to view capability leaderboard.",
         input_schema={
             "type": "object",
             "properties": {
@@ -884,7 +981,7 @@ def build_server(state_dir: Path | None = None) -> StdioMCPServer:
         },
         handler=lambda args: benchmark_manager.check_benchmark(
             benchmark_id=args.get("benchmark_id"),
-            wait_seconds=int(args.get("wait_seconds") or 0),
+            wait_seconds=_clamp_wait(args.get("wait_seconds"), 0),
             category=args.get("category"),
             limit=int(args.get("limit") or 15),
         ),
