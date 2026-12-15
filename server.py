@@ -21,11 +21,11 @@ if str(ROOT_DIR) not in sys.path:
 
 from dispatcher import __version__
 from dispatcher.benchmark import BenchmarkManager
-from dispatcher.manager import DispatchManager, clamp_limit, clamp_max_output_chars
+from dispatcher.manager import MAX_CONTEXT_FILES, DispatchManager, clamp_limit, clamp_max_output_chars
 from dispatcher.mcp_protocol import StdioMCPServer, ToolResult
 from dispatcher.quota import QuotaService, resolve_worker_default_model
 from dispatcher.usage import normalize_usage
-from dispatcher.worktree import cleanup_worktree, create_worktree, inspect_worktree_diff
+from dispatcher.worktree import create_worktree, inspect_worktree_diff
 
 
 MONITOR_APP_URI = "ui://multi-agent-dispatcher/monitor.html"
@@ -672,6 +672,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             worktree_path=args["worktree_path"],
             base_ref=args.get("base_ref"),
             max_diff_chars=int(args.get("max_diff_chars") or default_diff_chars),
+            summary_only=_strict_bool_arg(args, "worktree_diff", "summary_only"),
         )
 
     _register_std_tool(
@@ -684,6 +685,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "worktree_path": {"type": "string", "description": "Absolute path to the worker worktree."},
                 "base_ref": {"type": "string", "description": "Optional base commit/branch to diff against."},
                 "max_diff_chars": {"type": "integer", "description": "Max diff characters to return (default 6000 to save orchestrator tokens)."},
+                "summary_only": {"type": "boolean", "description": "Return only status, diff stats, and untracked paths."},
             },
             "required": ["worktree_path"],
         },
@@ -692,7 +694,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
 
     def _handle_worktree_cleanup(args: dict[str, Any]) -> dict[str, Any]:
         _require_args(args, "worktree_cleanup", "repo_path", "worktree_path")
-        return cleanup_worktree(
+        return manager.worktree_cleanup(
             repo_path=args["repo_path"],
             worktree_path=args["worktree_path"],
             delete_branch=_strict_bool_arg(args, "worktree_cleanup", "delete_branch"),
@@ -709,7 +711,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "repo_path": {"type": "string", "description": "Absolute path to the main git repository."},
                 "worktree_path": {"type": "string", "description": "Absolute path to the worktree to remove."},
                 "delete_branch": {"type": "boolean", "description": "Also delete the agent/* branch (default false)."},
-                "force": {"type": "boolean", "description": "Force removal even with uncommitted changes (default false)."},
+                "force": {"type": "boolean", "description": "Allow removal with active tasks or uncommitted changes (default false)."},
             },
             "required": ["repo_path", "worktree_path"],
         },
@@ -731,7 +733,17 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             auto_downgrade=_strict_bool_arg(args, "dispatch_task", "auto_downgrade", default=True),
             max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
             read_only_dirs=args.get("read_only_dirs"),
+            stage=args.get("stage"),
+            context_files=args.get("context_files"),
         )
+
+    stage_schema = {"type": ["string", "null"], "enum": ["scaffold", "converge", None]}
+    context_files_schema = {
+        "type": ["array", "null"],
+        "items": {"type": "string"},
+        "maxItems": MAX_CONTEXT_FILES,
+        "description": "Read-only file pointers inside working_dir or read_only_dirs. Relative paths use working_dir.",
+    }
 
     _register_std_tool(
         name="dispatch_task",
@@ -743,6 +755,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
         input_schema={
             "type": "object",
             "properties": {
+                "stage": {**stage_schema, "description": "Optional stage to record for this task."},
+                "context_files": context_files_schema,
                 "worker": {
                     "type": "string",
                     "enum": ["claude", "codex", "deepseek"],
@@ -825,18 +839,29 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             auto_downgrade=_strict_bool_arg(args, "revise_task", "auto_downgrade", default=True),
             max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
             read_only_dirs=args.get("read_only_dirs"),
+            stage=args.get("stage"),
+            context_files=args.get("context_files"),
         )
 
     _register_std_tool(
         name="revise_task",
         description=(
             "Same-thread revision: resume a completed/failed task's original worker session "
-            "(Claude --resume / Codex exec resume / DeepSeek saved history) with review feedback."
+            "(Claude --resume / Codex exec resume / DeepSeek saved history) with review feedback. "
+            "If the task has no session_id, use dispatch_task to start a new session."
         ),
-        compact_description="Resume an existing task_id in the same worker session with revision feedback (defaults wait_seconds=0).",
+        compact_description=(
+            "Resume an existing worker session with feedback (defaults wait_seconds=0). "
+            "Use dispatch_task if the task has no session_id."
+        ),
         input_schema={
             "type": "object",
             "properties": {
+                "stage": {**stage_schema, "description": "Optional stage override. Omit to retain the current stage."},
+                "context_files": {
+                    **context_files_schema,
+                    "description": "Read-only file pointers inside working_dir or read_only_dirs. Omit to retain or pass [] to clear.",
+                },
                 "task_id": {"type": "string", "description": "Existing task_id returned by dispatch_task."},
                 "feedback": {"type": "string", "description": "Review comments, failing test output, or revision instructions."},
                 "wait_seconds": {"type": "integer", "description": "Seconds to wait before returning asynchronously (default 25, max 120)."},

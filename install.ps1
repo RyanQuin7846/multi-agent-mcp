@@ -6,14 +6,25 @@
 #>
 param(
   [string]$PythonPath = "",
-  [string]$DeepSeekApiKey = ""
+  [string]$DeepSeekApiKey = "",
+  [string]$TestRoot = "",
+  [switch]$NonInteractive
 )
 
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ServerPy = Join-Path $RootDir "server.py"
-$SkillSrc = Join-Path $RootDir "skill\multi-agent-orchestrator\SKILL.md"
+$SkillRoot = Join-Path $RootDir "skill"
 $TestPy = Join-Path $RootDir "tests\test_dispatcher.py"
+
+$IsTest = [bool]$TestRoot
+if ($IsTest) {
+  New-Item -ItemType Directory -Force $TestRoot | Out-Null
+  $HomeDir = (Resolve-Path $TestRoot).Path
+  $NonInteractive = $true
+} else {
+  $HomeDir = $env:USERPROFILE
+}
 
 Write-Host "=== Multi-Agent MCP Installer (Windows) ===" -ForegroundColor Cyan
 Write-Host "Repository directory: $RootDir"
@@ -69,7 +80,7 @@ foreach ($chk in $checks) {
   }
 }
 
-$GeminiConfigDir = Join-Path $env:USERPROFILE ".gemini\config"
+$GeminiConfigDir = Join-Path $HomeDir ".gemini\config"
 $McpConfigPath = Join-Path $GeminiConfigDir "mcp_config.json"
 New-Item -ItemType Directory -Force $GeminiConfigDir | Out-Null
 
@@ -102,6 +113,8 @@ if (-not $DeepSeekApiKey) {
   if ($existingKey -and $existingKey.StartsWith("sk-") -and $existingKey -ne "sk-your-deepseek-api-key") {
     $DeepSeekApiKey = $existingKey
     Write-Host "[OK] Preserved existing DEEPSEEK_API_KEY" -ForegroundColor Green
+  } elseif ($NonInteractive) {
+    $DeepSeekApiKey = "sk-your-deepseek-api-key"
   } else {
     $inputKey = Read-Host "Enter your DeepSeek API Key (sk-..., or leave empty to edit mcp_config.json later)"
     if ($inputKey) { $DeepSeekApiKey = $inputKey.Trim() } else { $DeepSeekApiKey = "sk-your-deepseek-api-key" }
@@ -131,16 +144,61 @@ $jsonOut = $cfg | ConvertTo-Json -Depth 10
 [System.IO.File]::WriteAllText($McpConfigPath, $jsonOut, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "[OK] Updated MCP config: $McpConfigPath" -ForegroundColor Green
 
-$SkillDstDir = Join-Path $GeminiConfigDir "skills\multi-agent-orchestrator"
-New-Item -ItemType Directory -Force $SkillDstDir | Out-Null
-Copy-Item -Force $SkillSrc (Join-Path $SkillDstDir "SKILL.md")
-Write-Host "[OK] Installed orchestrator skill: $SkillDstDir\SKILL.md" -ForegroundColor Green
+function Install-SkillDir {
+  param([string]$Name, [string]$DstParent)
+  $src = Join-Path $SkillRoot $Name
+  if (-not (Test-Path (Join-Path $src "SKILL.md"))) {
+    Write-Host "[WARN] Skill source missing, skipped: $src" -ForegroundColor Yellow
+    return
+  }
+  $dst = Join-Path $DstParent $Name
+  New-Item -ItemType Directory -Force $DstParent | Out-Null
+  if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+  Copy-Item -Recurse -Force $src $dst
+  Get-ChildItem -Path $dst -Recurse -Force -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+  Write-Host "[OK] Installed skill (recursive): $dst" -ForegroundColor Green
+}
 
-Write-Host "`nRunning unit tests..." -ForegroundColor Cyan
-& $PythonExe $TestPy
-if ($LASTEXITCODE -ne 0) {
-  Write-Host "[ERROR] Unit tests failed." -ForegroundColor Red
-  exit $LASTEXITCODE
+$GeminiSkills = Join-Path $GeminiConfigDir "skills"
+foreach ($n in @("multi-agent-orchestrator", "multi-agent-offline", "meeting-room-worker")) {
+  Install-SkillDir -Name $n -DstParent $GeminiSkills
+}
+Install-SkillDir -Name "meeting-room-worker" -DstParent (Join-Path $HomeDir ".codex\skills")
+Install-SkillDir -Name "meeting-room-worker" -DstParent (Join-Path $HomeDir ".claude\skills")
+
+# magent CLI wrappers
+$MagentPy = Join-Path $RootDir "scripts\magent.py"
+$MagentBin = Join-Path $HomeDir ".magent\bin"
+New-Item -ItemType Directory -Force $MagentBin | Out-Null
+$cmdBody = "@echo off`r`n`"$PythonExe`" `"$MagentPy`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+$ps1Body = "& `"$PythonExe`" `"$MagentPy`" @args`r`nexit `$LASTEXITCODE`r`n"
+[System.IO.File]::WriteAllText((Join-Path $MagentBin "magent.cmd"), $cmdBody, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText((Join-Path $MagentBin "magent.ps1"), $ps1Body, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "[OK] Installed magent wrapper: $MagentBin\magent.cmd" -ForegroundColor Green
+
+if (-not $IsTest) {
+  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  $parts = @()
+  if ($userPath) { $parts = @($userPath -split ";" | Where-Object { $_ }) }
+  if (-not ($parts | Where-Object { $_.TrimEnd("\") -ieq $MagentBin.TrimEnd("\") })) {
+    $newPath = ($parts + $MagentBin) -join ";"
+    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    Write-Host "[OK] Added to user PATH (open a new terminal): $MagentBin" -ForegroundColor Green
+  } else {
+    Write-Host "[OK] User PATH already contains $MagentBin" -ForegroundColor Green
+  }
+}
+
+if ($IsTest) {
+  Write-Host "[SKIP] Unit tests skipped in -TestRoot mode (use scripts/verify_release.py)." -ForegroundColor Yellow
+} else {
+  Write-Host "`nRunning unit tests..." -ForegroundColor Cyan
+  & $PythonExe $TestPy
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "[ERROR] Unit tests failed." -ForegroundColor Red
+    exit $LASTEXITCODE
+  }
 }
 
 Write-Host "`n=== Installation Complete ===" -ForegroundColor Green

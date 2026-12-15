@@ -143,23 +143,31 @@ def inspect_worktree_diff(
     worktree_path: str,
     base_ref: str | None = None,
     max_diff_chars: int = 16000,
+    summary_only: bool = False,
 ) -> dict[str, Any]:
-    """Inspect git status, changed files, and unified diff inside a worktree."""
+    """Inspect worktree changes, optionally omitting the unified diff."""
     wt = Path(worktree_path).resolve()
     if not wt.exists():
         raise ValueError(f"Worktree path does not exist: {wt}")
 
     ref = _base_ref(base_ref)
-    branch = _git_output(["rev-parse", "--abbrev-ref", "HEAD"], wt)
+    branch = _git_output(["rev-parse", "--abbrev-ref", "HEAD"], wt) if not summary_only else ""
     status = _git_output(["status", "--short"], wt)
     diff = ["diff", "--no-ext-diff", "--no-textconv"]
     stats = [_git_output([*diff, "--stat", ref, "--"], wt)]
+    names = _git_output(["ls-files", "--others", "--exclude-standard", "-z"], wt)
+    untracked_files = [name for name in names.split("\0") if name]
+    if summary_only:
+        return {
+            "status_short": status.strip(),
+            "diff_stat": stats[0].strip(),
+            "untracked_files": untracked_files,
+        }
+
     # Keep one extra character to detect truncation without accumulating
     # every untracked file's contents in memory.
     limit = max(0, max_diff_chars)
     diff_text = _git_output([*diff, ref, "--"], wt)[:limit + 1]
-    names = _git_output(["ls-files", "--others", "--exclude-standard", "-z"], wt)
-    untracked_files = [name for name in names.split("\0") if name]
     for name in untracked_files:
         # --no-index uses exit 1 for a difference as well as some I/O errors.
         result = _run_git([*diff, "--no-index", "--stat", "--patch", "--", "/dev/null", name], wt)

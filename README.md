@@ -67,7 +67,7 @@ Clone https://github.com/RyanQuin7846/multi-agent-mcp.git to a local folder. On 
 Send this prompt to your Agent:
 
 ```text
-Check ~/.gemini/config/mcp_config.json and make sure multi-agent-dispatcher points to my real Python 3.10+ executable (not the Windows Store WindowsApps stub) and the local server.py, and install skill/multi-agent-orchestrator/SKILL.md into ~/.gemini/config/skills/multi-agent-orchestrator/SKILL.md. Do NOT ask me to paste my API key into chat — just open mcp_config.json for me so I can paste my DEEPSEEK_API_KEY myself.
+Check ~/.gemini/config/mcp_config.json and make sure multi-agent-dispatcher points to my real Python 3.10+ executable (not the Windows Store WindowsApps stub) and the local server.py, and install the whole skill/multi-agent-orchestrator directory (including references/) into ~/.gemini/config/skills/multi-agent-orchestrator/. Do NOT ask me to paste my API key into chat — just open mcp_config.json for me so I can paste my DEEPSEEK_API_KEY myself.
 ```
 
 > [!IMPORTANT]
@@ -140,9 +140,26 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 > [!WARNING]
-> `install.ps1` updates `%USERPROFILE%\.gemini\config\mcp_config.json`, overwrites `%USERPROFILE%\.gemini\config\skills\multi-agent-orchestrator\SKILL.md`, and runs `tests/test_dispatcher.py`. Updating an existing `multi-agent-dispatcher` entry replaces it wholesale (preserving only `DEEPSEEK_API_KEY` and dropping other custom `env` keys). If `mcp_config.json` is unparseable, it is backed up as `.bak.*` and replaced with a fresh config containing only `multi-agent-dispatcher`.
+> `install.ps1` updates `%USERPROFILE%\.gemini\config\mcp_config.json`, **recursively copies whole skill directories** (including `references/`): `multi-agent-orchestrator`, `multi-agent-offline` and `meeting-room-worker` into `%USERPROFILE%\.gemini\config\skills\`, plus `meeting-room-worker` into `.codex\skills\` and `.claude\skills\`. It also generates the `magent` CLI wrapper `%USERPROFILE%\.magent\bin\magent.cmd` (idempotently appended to the user PATH; open a new terminal afterwards) and runs `tests/test_dispatcher.py`. Updating an existing `multi-agent-dispatcher` entry replaces it wholesale (preserving only `DEEPSEEK_API_KEY` and dropping other custom `env` keys). If `mcp_config.json` is unparseable, it is backed up as `.bak.*` and replaced with a fresh config containing only `multi-agent-dispatcher`.
 
-Pass `-PythonPath` or `-DeepSeekApiKey` to override auto-detection.
+Pass `-PythonPath` or `-DeepSeekApiKey` to override auto-detection. Pass `-TestRoot <dir>` (implies `-NonInteractive`) to install everything into an isolated directory without touching your real home, PATH, or running tests.
+
+**`magent` CLI** (pure standard library; every command supports `--help` and `--json`):
+
+```powershell
+magent doctor                    # check .agent/BOARD.md, rejected.md, git status, worktrees
+magent board init                # inside a Git repo only
+magent board show --limit 20
+magent board append --owner claude --text "short note (<=200 chars)"
+magent reject add --id R-01 --title T --location L --reason R
+magent diff-summary --limit 40
+```
+
+**Unified release verification** (tests + skill validation + isolated install + CLI smoke):
+
+```bash
+python scripts/verify_release.py
+```
 
 **Manual setup (Windows / macOS / Linux):**
 

@@ -67,7 +67,7 @@
 把这句话发给 Agent：
 
 ```text
-帮我检查 ~/.gemini/config/mcp_config.json，确认 multi-agent-dispatcher 指向真实的 Python 3.10+ 路径（避开 Windows 应用商店的 WindowsApps 占位符）和本地 server.py，并把 skill/multi-agent-orchestrator/SKILL.md 安装到 ~/.gemini/config/skills/multi-agent-orchestrator/SKILL.md。不要让我在聊天里发 API Key，直接帮我打开 mcp_config.json，我自己把 DEEPSEEK_API_KEY 填进去。
+帮我检查 ~/.gemini/config/mcp_config.json，确认 multi-agent-dispatcher 指向真实的 Python 3.10+ 路径（避开 Windows 应用商店的 WindowsApps 占位符）和本地 server.py，并把整个 skill/multi-agent-orchestrator 目录（含 references/）安装到 ~/.gemini/config/skills/multi-agent-orchestrator/。不要让我在聊天里发 API Key，直接帮我打开 mcp_config.json，我自己把 DEEPSEEK_API_KEY 填进去。
 ```
 
 > [!IMPORTANT]
@@ -140,9 +140,26 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 > [!WARNING]
-> `install.ps1` 会更新 `%USERPROFILE%\.gemini\config\mcp_config.json`，覆盖 `%USERPROFILE%\.gemini\config\skills\multi-agent-orchestrator\SKILL.md`，并运行 `tests/test_dispatcher.py`。更新已有的 `multi-agent-dispatcher` 条目时会整块替换该条目（仅保留原有的 `DEEPSEEK_API_KEY`，其余自定义 `env` 键会被清除）。若 `mcp_config.json` 无法解析，脚本会将其备份为 `.bak.*`，并写入仅包含 `multi-agent-dispatcher` 的新配置。
+> `install.ps1` 会更新 `%USERPROFILE%\.gemini\config\mcp_config.json`，**以目录级递归方式复制完整 Skill**（含 `references/`）：将 `multi-agent-orchestrator`、`multi-agent-offline`、`meeting-room-worker` 安装到 `%USERPROFILE%\.gemini\config\skills\`，并把 `meeting-room-worker` 同步安装到 `.codex\skills\` 与 `.claude\skills\`；同时生成 `magent` CLI 包装器 `%USERPROFILE%\.magent\bin\magent.cmd`（幂等追加到用户 PATH，需新开终端生效），并运行 `tests/test_dispatcher.py`。更新已有的 `multi-agent-dispatcher` 条目时会整块替换该条目（仅保留原有的 `DEEPSEEK_API_KEY`，其余自定义 `env` 键会被清除）。若 `mcp_config.json` 无法解析，脚本会将其备份为 `.bak.*`，并写入仅包含 `multi-agent-dispatcher` 的新配置。
 
-可通过 `-PythonPath` 或 `-DeepSeekApiKey` 参数覆盖自动检测结果。
+可通过 `-PythonPath` 或 `-DeepSeekApiKey` 参数覆盖自动检测结果。传入 `-TestRoot <目录>`（隐含 `-NonInteractive`）可把全部内容安装到隔离目录，不触碰真实用户目录、PATH，也不运行测试。
+
+**`magent` CLI**（纯标准库；所有命令均支持 `--help` 与 `--json`）：
+
+```powershell
+magent doctor                    # 检查 .agent/BOARD.md、rejected.md、git 状态与 worktree
+magent board init                # 仅限 Git 仓内执行
+magent board show --limit 20
+magent board append --owner claude --text "简短备注（≤200 字）"
+magent reject add --id R-01 --title T --location L --reason R
+magent diff-summary --limit 40
+```
+
+**统一发布验收**（全量测试 + Skill 校验 + 隔离安装 + CLI 冒烟）：
+
+```bash
+python scripts/verify_release.py
+```
 
 **手动配置（Windows / macOS / Linux）：**
 

@@ -438,11 +438,12 @@ class TestWorktreeCleanupStrictBool(unittest.TestCase):
 
     def test_non_bool_flags_rejected_before_any_git_call(self) -> None:
         import server as server_mod
+        from dispatcher import manager as manager_mod
 
         srv = server_mod.build_server(state_dir=self.state_dir)
         base_args = {"repo_path": str(self.base), "worktree_path": str(self.base / "wt")}
         bad_values: list[Any] = ["false", "true", "0", "", 1, 0, "False"]
-        with mock.patch.object(server_mod, "cleanup_worktree") as cleanup:
+        with mock.patch.object(manager_mod, "cleanup_worktree") as cleanup:
             for key in ("force", "delete_branch"):
                 for bad in bad_values:
                     result = self._call(srv, {**base_args, key: bad})

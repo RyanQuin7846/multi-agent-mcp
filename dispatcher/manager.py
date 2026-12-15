@@ -9,9 +9,11 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .naming import format_task_label
 from .quota import (
@@ -20,13 +22,13 @@ from .quota import (
     extract_worker_quota_point,
     resolve_worker_default_model,
 )
-from .store import TaskStore
+from .store import TaskStore, interprocess_lock
 from .usage import merge_usage, normalize_usage, strip_lists, usage_is_empty
 from .workers.base import WorkerResult
 from .workers.claude_worker import check_claude_health, run_claude_task
 from .workers.codex_worker import check_codex_health, run_codex_task
 from .workers.deepseek_worker import check_deepseek_health, run_deepseek_task
-from .worktree import _run_git
+from .worktree import _run_git, cleanup_worktree
 
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,7 @@ VALID_WORKERS = {"claude", "codex", "deepseek"}
 VALID_SANDBOX_MODES = {"read-only", "workspace-write", "full-access"}
 VALID_REASONING_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 MAX_READ_ONLY_DIRS = 16
+MAX_CONTEXT_FILES = 16
 GIT_STATUS_VIEW_LIMIT = 10
 GEMINI_WEEKLY_LOW_PERCENT = 25.0
 GEMINI_WEEKLY_HINT = "Gemini weekly <25%: run /compact now, avoid local heavy reads, batch small tasks."
@@ -118,6 +121,7 @@ class DispatchManager:
 
     def __init__(self, state_dir: Path, quota_service: QuotaService | None = None) -> None:
         self.store = TaskStore(state_dir)
+        self._worktree_lock_path = state_dir.resolve() / "worktree.lock"
         self.quota_service = quota_service
         self._lock = threading.RLock()
         self._events: dict[str, threading.Event] = {}
@@ -284,6 +288,68 @@ class DispatchManager:
             return "tool-enforced"
         return "prompt-convention (CLI mode, not OS-enforced)"
 
+    @staticmethod
+    def _validate_context_files(
+        context_files: list[str] | None,
+        cwd: Path,
+        refs: list[Path],
+        *,
+        inherited: bool = False,
+    ) -> list[Path]:
+        if context_files is None:
+            return []
+        if not isinstance(context_files, list) or len(context_files) > MAX_CONTEXT_FILES:
+            raise ValueError(f"context_files must be a list of at most {MAX_CONTEXT_FILES} file paths.")
+        roots = [cwd, *refs]
+        files: list[Path] = []
+        for raw in context_files:
+            if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+                raise ValueError("context_files entries must be non-empty path strings without NUL bytes.")
+            path = (cwd / Path(raw).expanduser()).resolve()
+            if not any(path.is_relative_to(root) for root in roots) or not path.is_file():
+                if inherited:
+                    continue
+                raise ValueError(f"context_files entry must be an existing file inside working_dir or read_only_dirs: {raw!r}")
+            if path not in files:
+                files.append(path)
+        return files
+
+    @contextmanager
+    def _lock_worktree_state(self) -> Iterator[None]:
+        # Serialize task admission and worktree removal across servers sharing the task store.
+        with self._lock, interprocess_lock(self._worktree_lock_path) as acquired:
+            if not acquired:
+                raise TaskConflictError("Timed out coordinating task admission and worktree cleanup. Retry the request.")
+            yield
+
+    def worktree_cleanup(
+        self,
+        repo_path: str,
+        worktree_path: str,
+        delete_branch: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock_worktree_state():
+            if not force:
+                worktree = Path(worktree_path).resolve()
+                for task in self.store.list_tasks(limit=sys.maxsize):
+                    if task.get("status") not in ("running", "queued"):
+                        continue
+                    # A parent directory can contain unrelated worktrees. Only a
+                    # binding to the target itself or a path inside it claims it.
+                    if any(
+                        Path(bound_path).resolve().is_relative_to(worktree)
+                        for bound_path in (task.get("worktree_path"), task.get("working_dir"))
+                        if bound_path
+                    ):
+                        raise TaskConflictError(
+                            f"Worktree {worktree} is in use by {task['status']} task {task['task_id']}. "
+                            "Wait for it to finish or use force=true to remove the worktree anyway."
+                        )
+            return cleanup_worktree(
+                repo_path=repo_path, worktree_path=worktree_path, delete_branch=delete_branch, force=force
+            )
+
     def dispatch_task(
         self,
         worker: str,
@@ -298,6 +364,8 @@ class DispatchManager:
         auto_downgrade: bool = True,
         max_steps: int | None = None,
         read_only_dirs: list[str] | None = None,
+        stage: Literal["scaffold", "converge"] | None = None,
+        context_files: list[str] | None = None,
     ) -> dict[str, Any]:
         w = worker.strip().lower()
         if w not in VALID_WORKERS:
@@ -311,12 +379,15 @@ class DispatchManager:
             )
         if not prompt.strip():
             raise ValueError("prompt cannot be empty.")
+        if stage not in (None, "scaffold", "converge"):
+            raise ValueError("stage must be scaffold, converge, or null.")
 
         cwd = Path(working_dir).resolve()
         if not cwd.exists() or not cwd.is_dir():
             raise ValueError(f"working_dir does not exist or is not a directory: {cwd}")
 
         validated_refs = self._validate_read_only_dirs(read_only_dirs, working_dir=cwd)
+        validated_files = self._validate_context_files(context_files, cwd, validated_refs)
         effective_max_steps = max(3, min(100, int(max_steps))) if max_steps is not None else None
         norm_model = model.strip() if isinstance(model, str) and model.strip() else None
 
@@ -337,47 +408,49 @@ class DispatchManager:
             project_name=cwd.name,
             worker=w,
         )
-        self.store.create_task(
-            task_id,
-            {
-                "created_at": dispatched_at,
-                "updated_at": dispatched_at,
-                "started_at": dispatched_at,
-                "worker": w,
-                "label": formatted_label,
-                "working_dir": str(cwd),
-                "read_only_dirs": [str(p) for p in validated_refs],
-                "read_only_enforcement": self._read_only_enforcement(w, validated_refs, sandbox_mode),
-                "max_steps": effective_max_steps,
-                "sandbox_mode": sandbox_mode,
-                "model": effective_model,
-                "requested_model": norm_model,
-                "reasoning_effort": effective_effort,
-                "requested_effort": norm_effort,
-                "quota_guard": quota_guard,
-                "quota_recovered": quota_recovered,
-                "quota_before": quota_before,
-                "quota_after": None,
-                "status": "running",
-                "session_id": None,
-                "prompt": prompt,
-                "output": "",
-                "error": None,
-                "usage": {},
-                "usage_by_round": [],
-                "elapsed_by_round": [],
-                "usage_partial": False,
-                "usage_missing": False,
-                "git_status": [],
-                "files_touched": [],
-            },
-        )
+        record = {
+            "created_at": dispatched_at,
+            "updated_at": dispatched_at,
+            "started_at": dispatched_at,
+            "worker": w,
+            "label": formatted_label,
+            "working_dir": str(cwd),
+            "stage": stage,
+            "context_files": [str(p) for p in validated_files],
+            "read_only_dirs": [str(p) for p in validated_refs],
+            "read_only_enforcement": self._read_only_enforcement(w, validated_refs, sandbox_mode),
+            "max_steps": effective_max_steps,
+            "sandbox_mode": sandbox_mode,
+            "model": effective_model,
+            "requested_model": norm_model,
+            "reasoning_effort": effective_effort,
+            "requested_effort": norm_effort,
+            "quota_guard": quota_guard,
+            "quota_recovered": quota_recovered,
+            "quota_before": quota_before,
+            "quota_after": None,
+            "status": "running",
+            "session_id": None,
+            "prompt": prompt,
+            "output": "",
+            "error": None,
+            "usage": {},
+            "usage_by_round": [],
+            "elapsed_by_round": [],
+            "usage_partial": False,
+            "usage_missing": False,
+            "git_status": [],
+            "files_touched": [],
+        }
+        with self._lock_worktree_state():
+            if not cwd.is_dir():
+                raise ValueError(f"working_dir does not exist or is not a directory: {cwd}")
+            self.store.create_task(task_id, record)
+            self._active_rounds[task_id] = 1
         if quota_guard and quota_guard.get("message"):
             self.store.append_log(task_id, f"[quota] {quota_guard['message']}")
         elif quota_recovered:
             self.store.append_log(task_id, f"[quota] {quota_recovered}")
-        with self._lock:
-            self._active_rounds[task_id] = 1
         return self._launch_round(
             task_id=task_id,
             round_no=1,
@@ -392,6 +465,7 @@ class DispatchManager:
             timeout_seconds=timeout_seconds,
             max_steps=effective_max_steps,
             read_only_dirs=validated_refs,
+            context_files=validated_files,
         )
 
     def revise_task(
@@ -406,6 +480,8 @@ class DispatchManager:
         auto_downgrade: bool = True,
         max_steps: int | None = None,
         read_only_dirs: list[str] | None = None,
+        stage: Literal["scaffold", "converge"] | None = None,
+        context_files: list[str] | None = None,
     ) -> dict[str, Any]:
         """Same-thread revision: resume the original worker session with orchestrator review feedback.
 
@@ -417,14 +493,12 @@ class DispatchManager:
             raise KeyError(f"Task not found: {task_id}")
         if not isinstance(feedback, str) or not feedback.strip():
             raise ValueError("feedback cannot be empty.")
+        if stage not in (None, "scaffold", "converge"):
+            raise ValueError("stage must be scaffold, converge, or null.")
         if sandbox_mode is not None and sandbox_mode not in VALID_SANDBOX_MODES:
             raise ValueError(f"Unsupported sandbox_mode '{sandbox_mode}'. Must be one of: {sorted(VALID_SANDBOX_MODES)}")
         if self._task_is_running(task_id, task):
             raise TaskConflictError(f"Task {task_id} is still running. Wait for it or cancel it first.")
-
-        cwd = Path(task["working_dir"]).resolve()
-        if not cwd.exists():
-            raise ValueError(f"Task working_dir no longer exists: {cwd}")
 
         effective_sandbox = sandbox_mode or task.get("sandbox_mode") or "workspace-write"
         if effective_sandbox not in VALID_SANDBOX_MODES:
@@ -454,15 +528,8 @@ class DispatchManager:
             if max_steps is not None
             else task.get("max_steps")
         )
-        if read_only_dirs is not None:
-            validated_refs = self._validate_read_only_dirs(read_only_dirs, working_dir=cwd, drop_missing=False)
-        else:
-            validated_refs = self._validate_read_only_dirs(
-                task.get("read_only_dirs") or [], working_dir=cwd, drop_missing=True
-            )
-
         # --- atomic compare-and-set: (not running) -> running with a fresh round number ---
-        with self._lock:
+        with self._lock_worktree_state():
             current = self.store.get_task(task_id)
             if not current:
                 raise KeyError(f"Task not found: {task_id}")
@@ -470,11 +537,33 @@ class DispatchManager:
                 raise TaskConflictError(
                     f"Task {task_id} is already running (concurrent revise_task rejected). Wait for it or cancel it first."
                 )
+            session_id = current.get("session_id")
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise TaskConflictError(
+                    f"Task {task_id} has no resumable session_id. "
+                    "Call dispatch_task explicitly to start a new session."
+                )
+            cwd = Path(current["working_dir"]).resolve()
+            if not cwd.is_dir():
+                raise ValueError(f"Task working_dir no longer exists: {cwd}")
+            validated_refs = self._validate_read_only_dirs(
+                read_only_dirs if read_only_dirs is not None else current.get("read_only_dirs"),
+                working_dir=cwd,
+                drop_missing=read_only_dirs is None,
+            )
+            validated_files = self._validate_context_files(
+                context_files if context_files is not None else current.get("context_files"),
+                cwd,
+                validated_refs,
+                inherited=context_files is None,
+            )
             next_round = int(current.get("rounds") or 1) + 1
             self.store.update_task(
                 task_id,
                 status="running",
                 rounds=next_round,
+                stage=stage if stage is not None else current.get("stage"),
+                context_files=[str(p) for p in validated_files],
                 last_feedback=feedback,
                 started_at=time.time(),
                 error=None,
@@ -526,7 +615,7 @@ class DispatchManager:
             worker=current["worker"],
             prompt=feedback,
             cwd=cwd,
-            session_id=current.get("session_id"),
+            session_id=session_id,
             model=effective_model,
             reasoning_effort=effective_effort,
             sandbox_mode=effective_sandbox,
@@ -534,6 +623,7 @@ class DispatchManager:
             timeout_seconds=timeout_seconds,
             max_steps=effective_max_steps,
             read_only_dirs=validated_refs,
+            context_files=validated_files,
             done_event=done_event,
             cancel_event=cancel_event,
         )
@@ -655,6 +745,7 @@ class DispatchManager:
         read_only_dirs: list[Path] | None = None,
         done_event: threading.Event | None = None,
         cancel_event: threading.Event | None = None,
+        context_files: list[Path] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if done_event is None:
@@ -675,6 +766,9 @@ class DispatchManager:
                 pass
 
         ref_dirs = list(read_only_dirs or [])
+        if context_files:
+            pointers = "\n".join(f"- {path}" for path in context_files)
+            prompt = f"{prompt}\n\n[Read-only context files. Open as needed and do not modify.]\n{pointers}"
         cli_prompt = prompt
         if ref_dirs and worker in ("claude", "codex"):
             ref_list = "\n".join(f"- {p}" for p in ref_dirs)
@@ -884,6 +978,7 @@ class DispatchManager:
                     "model": t.get("model"),
                     "reasoning_effort": t.get("reasoning_effort"),
                     "status": t.get("status"),
+                    "stage": t.get("stage"),
                     "rounds": t.get("rounds"),
                     "elapsed_seconds": t.get("elapsed_seconds"),
                     "created_at_iso": _format_iso_ts(t.get("created_at")),
@@ -937,6 +1032,8 @@ class DispatchManager:
         compact: dict[str, Any] = {"input_tokens": n["input_total"], "output_tokens": n["output"]}
         if n["input_cached"]:
             compact["cache_read_tokens"] = n["input_cached"]
+            if n["input_total"] > 0:
+                compact["cache_read_ratio"] = round(n["input_cached"] / n["input_total"], 4)
         if n["input_cache_write"]:
             compact["cache_write_tokens"] = n["input_cache_write"]
         if n["reasoning"]:
@@ -962,6 +1059,7 @@ class DispatchManager:
             "worker": task.get("worker"),
             "label": task.get("label"),
             "status": status,
+            "stage": task.get("stage"),
             "rounds": task.get("rounds"),
             "model": task.get("model"),
             "reasoning_effort": task.get("reasoning_effort"),

@@ -206,7 +206,7 @@ class TestReviseTask(unittest.TestCase):
         self.mgr.store.create_task(
             "t1",
             {"status": "completed", "worker": "deepseek", "working_dir": str(self.root / "work"),
-             "rounds": 1, "sandbox_mode": "workspace-write"},
+             "rounds": 1, "sandbox_mode": "workspace-write", "session_id": "existing-session"},
         )
         self.launch = mock.patch.object(
             self.mgr, "_launch_round", side_effect=lambda **kw: {"task_id": kw["task_id"], "round": kw["round_no"]}
@@ -227,6 +227,7 @@ class TestReviseTask(unittest.TestCase):
     def test_valid_revise_bumps_round_and_sets_running(self) -> None:
         out = self.mgr.revise_task("t1", "fix it", sandbox_mode="read-only")
         self.assertEqual(out["round"], 2)
+        self.assertEqual(self.launch_mock.call_args.kwargs["session_id"], "existing-session")
         rec = self.mgr.store.get_task("t1")
         self.assertEqual((rec["status"], rec["rounds"], rec["sandbox_mode"]), ("running", 2, "read-only"))
         self.assertTrue(self.mgr._is_current_round("t1", 2))
