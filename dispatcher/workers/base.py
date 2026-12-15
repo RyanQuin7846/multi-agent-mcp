@@ -51,6 +51,8 @@ class WorkerResult:
     usage: dict[str, Any] = field(default_factory=dict)
     raw_exit_code: int = 0
     files_touched: list[str] = field(default_factory=list)
+    # True when ``usage`` was salvaged from a killed (timeout/cancel) run and is a lower bound, not the final tally.
+    usage_partial: bool = False
 
 
 def _unwrap_windows_npm_shim(name: str, resolved_path: str) -> str:

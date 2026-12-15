@@ -21,6 +21,7 @@ from .base import (
     validate_cli_arg,
     windows_no_window_kwargs,
 )
+from ..usage import TIMEOUT_MARKER
 
 
 SANDBOX_MAP = {
@@ -112,6 +113,7 @@ def _parse_codex_jsonl(raw_stdout: str) -> tuple[str | None, str, dict[str, Any]
     thread_id: str | None = None
     messages: list[str] = []
     usage: dict[str, Any] = {}
+    running_usage: dict[str, Any] = {}
 
     for line in raw_stdout.splitlines():
         stripped = line.strip()
@@ -132,6 +134,12 @@ def _parse_codex_jsonl(raw_stdout: str) -> tuple[str | None, str, dict[str, Any]
 
         if isinstance(event.get("usage"), dict):
             usage = event["usage"]
+        else:
+            # Running token_count events (info.total_token_usage) give a partial tally if no turn.completed arrives.
+            body = event.get("payload") if isinstance(event.get("payload"), dict) else event
+            info = body.get("info") if isinstance(body.get("info"), dict) else {}
+            if body.get("type") == "token_count" and isinstance(info.get("total_token_usage"), dict):
+                running_usage = info["total_token_usage"]
 
         # Capture assistant text across common Codex JSONL event shapes
         item = event.get("item")
@@ -147,7 +155,7 @@ def _parse_codex_jsonl(raw_stdout: str) -> tuple[str | None, str, dict[str, Any]
                 messages.append(text.strip())
 
     last_msg = messages[-1] if messages else ""
-    return thread_id, last_msg, usage
+    return thread_id, last_msg, usage or running_usage
 
 
 def run_codex_task(
@@ -227,15 +235,20 @@ def run_codex_task(
         )
 
         if cancelled:
+            _, _, partial_usage = _parse_codex_jsonl(stdout_text)
             return WorkerResult(
                 ok=False,
                 output="",
                 session_id=session_id,
                 error="Task cancelled by user/orchestrator.",
+                usage=partial_usage,
+                usage_partial=bool(partial_usage),
                 raw_exit_code=exit_code,
             )
 
         parsed_thread_id, parsed_msg, usage = _parse_codex_jsonl(stdout_text)
+        # A timed-out run only has whatever turn.completed events were flushed before the kill: a lower bound.
+        usage_partial = bool(usage) and TIMEOUT_MARKER in stderr_text
         resolved_session = parsed_thread_id or session_id
 
         file_msg = ""
@@ -254,6 +267,7 @@ def run_codex_task(
             session_id=resolved_session,
             error=None if ok else (stderr_text.strip() or reason),
             usage=usage,
+            usage_partial=usage_partial,
             raw_exit_code=exit_code,
         )
     finally:

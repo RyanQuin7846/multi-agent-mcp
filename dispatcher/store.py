@@ -299,11 +299,36 @@ class TaskStore:
                 if task.get("status") == "running" and lease_expired(task, self.lease_seconds, now):
                     task["status"] = "interrupted"
                     task["error"] = "MCP server restarted while task was running (owner process is gone)."
+                    self._record_interrupted_round(task, now)
                     task["updated_at"] = now
                     self._dirty.add(tid)
                     changed = True
             if changed or corrupt:
                 self._write_locked()
+
+    @staticmethod
+    def _record_interrupted_round(task: dict[str, Any], now: float) -> None:
+        """Persist the elapsed time of a round cut short by a crash/restart and flag its usage as unknown.
+
+        The round's end is approximated by the last heartbeat (the owner died after it), clamped to ``now``.
+        Needs ``started_at``; legacy records without it are left untouched.
+        """
+        started = task.get("started_at")
+        if isinstance(started, bool) or not isinstance(started, (int, float)) or started <= 0:
+            return
+        last = task.get("heartbeat_at") or task.get("updated_at")
+        end = float(last) if isinstance(last, (int, float)) and not isinstance(last, bool) else now
+        end = min(max(end, float(started)), now)
+        round_elapsed = round(end - float(started), 2)
+        prev = task.get("elapsed_seconds")
+        prev = float(prev) if isinstance(prev, (int, float)) and not isinstance(prev, bool) else 0.0
+        task["elapsed_seconds"] = round(prev + round_elapsed, 2)
+        by_round = [e for e in (task.get("elapsed_by_round") or []) if isinstance(e, dict)]
+        by_round.append(
+            {"round": int(task.get("rounds") or 1), "elapsed_seconds": round_elapsed, "interrupted": True}
+        )
+        task["elapsed_by_round"] = by_round
+        task["usage_missing"] = True
 
     def _merge_from_disk_locked(self) -> None:
         """Adopt other instances' newer records. Caller holds both the thread lock and the file lock."""

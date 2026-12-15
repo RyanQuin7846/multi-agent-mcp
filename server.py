@@ -21,9 +21,10 @@ if str(ROOT_DIR) not in sys.path:
 
 from dispatcher import __version__
 from dispatcher.benchmark import BenchmarkManager
-from dispatcher.manager import DispatchManager
+from dispatcher.manager import DispatchManager, clamp_limit, clamp_max_output_chars
 from dispatcher.mcp_protocol import StdioMCPServer, ToolResult
 from dispatcher.quota import QuotaService, resolve_worker_default_model
+from dispatcher.usage import normalize_usage
 from dispatcher.worktree import cleanup_worktree, create_worktree, inspect_worktree_diff
 
 
@@ -138,32 +139,39 @@ def _humanize_log_line(line: str) -> str:
     return s[:180]
 
 
+# DeepSeek bills cache-hit prompt tokens at a quarter of the cache-miss price.
+DEEPSEEK_CACHE_HIT_RATE_RATIO = 0.25
+
+
 def _summarize_task_cost(t: dict[str, Any]) -> dict[str, Any]:
     """Compute a clean per-task cost & token review summary for the Monitor UI."""
     usage = t.get("usage") or {}
     if not isinstance(usage, dict):
         usage = {}
     worker = str(t.get("worker") or "")
-    in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-    out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-    cache_read = int(usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens") or 0)
-    cache_create = int(usage.get("cache_creation_input_tokens") or 0)
-    out_details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
-    thinking = int(usage.get("reasoning_output_tokens") or out_details.get("thinking_tokens") or 0)
-
-    total_in = in_tok + cache_create + cache_read if worker == "claude" else in_tok
+    norm = normalize_usage(usage, worker)
+    # total_in: Claude = input + cache read + cache write; Codex/DeepSeek already include cached tokens.
+    total_in = norm["input_total"]
+    out_tok = norm["output"]
+    cache_read = norm["input_cached"]
+    cache_write = norm["input_cache_write"]
+    thinking = norm["reasoning"]
     cache_hit_pct = round((cache_read / total_in) * 100.0, 1) if total_in > 0 and cache_read > 0 else None
 
-    cost_usd = float(usage["total_cost_usd"]) if isinstance(usage.get("total_cost_usd"), (int, float)) else None
+    cost_usd = norm["cost_usd"]
     est_cny: float | None = None
-    if worker == "deepseek" and (in_tok > 0 or out_tok > 0):
-        # Approximate DeepSeek official CNY pricing (chat ~2/8 CNY per 1M, reasoner ~4/16 CNY per 1M)
+    if worker == "deepseek" and (total_in > 0 or out_tok > 0):
+        # Approximate DeepSeek official CNY pricing per 1M tokens: chat miss 2 / hit 0.5 / out 8,
+        # reasoner miss 4 / hit 1 / out 16. Cache-hit tokens (a subset of prompt_tokens) get the discounted rate;
+        # reasoning tokens are already inside completion_tokens, so they are not charged twice.
         model_name = str(t.get("model") or "").lower()
         effort = str(t.get("reasoning_effort") or "").lower()
         is_reasoner = "reasoner" in model_name or (not model_name and effort in ("high", "xhigh", "max"))
-        in_rate = 4.0 if is_reasoner else 2.0
+        miss_rate = 4.0 if is_reasoner else 2.0
+        hit_rate = miss_rate * DEEPSEEK_CACHE_HIT_RATE_RATIO
         out_rate = 16.0 if is_reasoner else 8.0
-        est_cny = round((in_tok * in_rate + out_tok * out_rate) / 1_000_000.0, 4)
+        cached = min(cache_read, total_in)
+        est_cny = round(((total_in - cached) * miss_rate + cached * hit_rate + out_tok * out_rate) / 1_000_000.0, 4)
 
     q_before = t.get("quota_before") if isinstance(t.get("quota_before"), dict) else None
     q_after = t.get("quota_after") if isinstance(t.get("quota_after"), dict) else None
@@ -182,11 +190,15 @@ def _summarize_task_cost(t: dict[str, Any]) -> dict[str, Any]:
         "input_tokens": total_in,
         "output_tokens": out_tok,
         "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
         "cache_hit_percent": cache_hit_pct,
         "thinking_tokens": thinking,
-        "turns_or_steps": usage.get("num_turns") or usage.get("steps"),
+        "turns_or_steps": norm["steps"],
         "cost_usd": round(cost_usd, 4) if cost_usd is not None else None,
         "estimated_cny": est_cny,
+        "est_cny": est_cny,  # explicit "estimate" alias (cache-hit discounted DeepSeek price)
+        "usage_partial": bool(t.get("usage_partial")),
+        "usage_missing": bool(t.get("usage_missing")),
         "five_hour_delta_percent": five_hour_delta,
     }
 
@@ -229,6 +241,10 @@ def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
         "output": t.get("output") or "",
         "error": t.get("error"),
         "usage": t.get("usage") or {},
+        "usage_by_round": t.get("usage_by_round") or [],
+        "elapsed_by_round": t.get("elapsed_by_round") or [],
+        "usage_partial": bool(t.get("usage_partial")),
+        "usage_missing": bool(t.get("usage_missing")),
         "cost_summary": _summarize_task_cost(t),
         "quota_guard": t.get("quota_guard"),
         "quota_before": t.get("quota_before"),
@@ -869,7 +885,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "task_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Batch of parallel task IDs to wait on together until all finish or wait_seconds elapses.",
+                    "maxItems": 50,
+                    "description": "Batch of parallel task IDs (max 50) to wait on together until all finish or wait_seconds elapses.",
                 },
                 "wait_seconds": {
                     "type": "integer",
@@ -878,20 +895,22 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "max_output_chars": {
                     "type": "integer",
                     "description": "Max output chars returned per task to prevent orchestrator context bloat (default 1200).",
+                    "minimum": 1,
+                    "maximum": 20000,
                 },
                 "full_output": {
                     "type": "boolean",
                     "description": "Return untruncated output when explicitly needed (default false).",
                 },
-                "limit": {"type": "integer", "description": "Max recent tasks to return when task_id/task_ids omitted (default 20)."},
+                "limit": {"type": "integer", "description": "Max recent tasks to return when task_id/task_ids omitted (default 20, max 100)."},
             },
         },
         handler=lambda args: manager.check_task(
             task_id=args.get("task_id"),
             task_ids=args.get("task_ids"),
             wait_seconds=_clamp_wait(args.get("wait_seconds"), 0),
-            limit=int(args.get("limit") or 20),
-            max_output_chars=int(args["max_output_chars"]) if args.get("max_output_chars") is not None else default_output_chars,
+            limit=clamp_limit(args.get("limit"), 20),
+            max_output_chars=clamp_max_output_chars(args.get("max_output_chars"), default_output_chars),
             full_output=_strict_bool_arg(args, "check_task", "full_output"),
         ),
     )
@@ -929,6 +948,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             sandbox_mode=args.get("sandbox_mode") or "read-only",
             wait_seconds=_clamp_wait(args.get("wait_seconds"), default_dispatch_wait),
             timeout_seconds=int(args.get("timeout_seconds") or 600),
+            confirm_critical_quota=_strict_bool_arg(args, "blind_benchmark", "confirm_critical_quota"),
         )
 
     _register_std_tool(
@@ -1003,6 +1023,13 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     "type": "integer",
                     "description": "Per-phase timeout in seconds (default 600).",
                 },
+                "confirm_critical_quota": {
+                    "type": "boolean",
+                    "description": (
+                        "Benchmarks never auto-downgrade (fair comparison). If any candidate/judge worker is at "
+                        "CRITICAL quota the run is refused unless this is true (default false)."
+                    ),
+                },
             },
             "required": ["prompt", "working_dir"],
         },
@@ -1022,14 +1049,19 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "benchmark_id": {"type": "string", "description": "Benchmark ID to inspect (omit for leaderboard + recent list)."},
                 "category": {"type": "string", "description": "Optional category filter when listing leaderboard."},
                 "wait_seconds": {"type": "integer", "description": "Optional seconds to wait for benchmark completion (default 0, max 120)."},
-                "limit": {"type": "integer", "description": "Max recent benchmarks to return (default 15)."},
+                "limit": {"type": "integer", "description": "Max recent benchmarks to return (default 15, max 100)."},
+                "full_output": {
+                    "type": "boolean",
+                    "description": "Return untruncated candidate outputs (default false: capped at 4000 chars each).",
+                },
             },
         },
         handler=lambda args: benchmark_manager.check_benchmark(
             benchmark_id=args.get("benchmark_id"),
             wait_seconds=_clamp_wait(args.get("wait_seconds"), 0),
             category=args.get("category"),
-            limit=int(args.get("limit") or 15),
+            limit=clamp_limit(args.get("limit"), 15),
+            full_output=_strict_bool_arg(args, "check_benchmark", "full_output"),
         ),
     )
 

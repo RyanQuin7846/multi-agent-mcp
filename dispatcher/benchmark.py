@@ -15,8 +15,15 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .manager import DispatchManager, VALID_REASONING_EFFORTS, VALID_SANDBOX_MODES, VALID_WORKERS
+from .manager import (
+    DispatchManager,
+    VALID_REASONING_EFFORTS,
+    VALID_SANDBOX_MODES,
+    VALID_WORKERS,
+    clamp_max_output_chars,
+)
 from .naming import extract_topic, format_task_label
+from .quota import evaluate_worker_quota
 from .store import (
     DEFAULT_LEASE_SECONDS,
     INSTANCE_ID,
@@ -100,6 +107,7 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
 
 
 MAX_JUDGE_SCORE = 10.0
+DEFAULT_VIEW_OUTPUT_CHARS = 4000  # per-candidate output cap in MCP views (full text: full_output / export_benchmark)
 
 # Lines a candidate could use to fake the end of its own block / the start of another candidate's block.
 _FORGED_HEADER_RE = re.compile(r"^[ \t]*={2,}[ \t]*(?:END[ \t]+)?CANDIDATE\b[^\n]*$", re.IGNORECASE | re.MULTILINE)
@@ -419,6 +427,38 @@ class BenchmarkManager:
             },
         }
 
+    def _critical_quota_workers(
+        self, workers: list[str], efforts: dict[str, str | None] | None = None
+    ) -> list[tuple[str, str | None]]:
+        """Workers (deduped, order-preserving) whose cached quota level is ``critical``. Probe failures are ignored."""
+        svc = getattr(self.dispatcher, "quota_service", None)
+        getter = getattr(svc, "get_quotas_for_worker", None)
+        if svc is None or not callable(getter):
+            return []
+        out: list[tuple[str, str | None]] = []
+        for w in dict.fromkeys(workers):
+            try:
+                quotas = getter(w, timeout_seconds=5)
+                if quotas is None:
+                    continue
+                guard = evaluate_worker_quota(
+                    quotas=quotas,
+                    worker=w,
+                    requested_effort=(efforts or {}).get(w),
+                    auto_downgrade=False,
+                )
+            except Exception:  # noqa: BLE001 - an unreadable quota must not block benchmarks
+                continue
+            if isinstance(guard, dict) and guard.get("level") == "critical":
+                out.append((w, guard.get("message")))
+        return out
+
+    @staticmethod
+    def _compact_usage(usage: Any, worker: str | None = None) -> dict[str, Any]:
+        """``check_task`` views already carry normalized compact usage (input_tokens/output_tokens/cost_usd/...);
+        pass it through untouched (re-normalizing would drop cache/thinking fields)."""
+        return dict(usage) if isinstance(usage, dict) else {}
+
     def start_benchmark(
         self,
         prompt: str,
@@ -433,6 +473,7 @@ class BenchmarkManager:
         sandbox_mode: str = "read-only",
         wait_seconds: int = 25,
         timeout_seconds: int = 600,
+        confirm_critical_quota: bool = False,
     ) -> dict[str, Any]:
         if not prompt.strip():
             raise ValueError("prompt cannot be empty.")
@@ -478,8 +519,21 @@ class BenchmarkManager:
             }
             norm_candidates.append(cand_entry)
 
+        # Benchmarks run with auto_downgrade=False (fair comparison), so refuse to silently burn CRITICAL quota.
+        if not confirm_critical_quota:
+            critical = self._critical_quota_workers(
+                [c["worker"] for c in norm_candidates] + [jw],
+                {c["worker"]: c.get("reasoning_effort") for c in norm_candidates} | {jw: je},
+            )
+            if critical:
+                raise ValueError(
+                    "Blind benchmark blocked: worker(s) at CRITICAL quota: "
+                    + ", ".join(f"{w} ({msg})" if msg else w for w, msg in critical)
+                    + ". Benchmarks never auto-downgrade; re-run with confirm_critical_quota=true to proceed anyway."
+                )
+
         clean_cat = (category or "general").strip() or "general"
-        clean_rubric = [str(r).strip() for r in (rubric or _default_rubric_for(clean_cat)) if str(r).strip()]
+        clean_rubric =[str(r).strip() for r in (rubric or _default_rubric_for(clean_cat)) if str(r).strip()]
         if not clean_rubric:
             clean_rubric = _default_rubric_for(clean_cat)
 
@@ -646,6 +700,21 @@ class BenchmarkManager:
                     if judge_view.get("status") != "running" or time.monotonic() >= judge_deadline:
                         break
 
+                judge_usage = self._compact_usage(judge_view.get("usage"), jw)
+                judge_record: dict[str, Any] = {
+                    "worker": jw,
+                    "model": judge_model,
+                    "reasoning_effort": je,
+                    "task_id": judge_tid,
+                    "judge_task_id": judge_tid,
+                    "status": judge_view.get("status"),
+                    "elapsed_seconds": judge_view.get("elapsed_seconds"),
+                    "usage": judge_usage,
+                }
+                if judge_usage.get("cost_usd") is not None:
+                    judge_record["cost_usd"] = judge_usage["cost_usd"]
+                self.store.update(benchmark_id, judge=judge_record)
+
                 if judge_view.get("status") != "completed":
                     self.store.update(
                         benchmark_id,
@@ -697,6 +766,7 @@ class BenchmarkManager:
                             "reasoning_effort": matched.get("reasoning_effort"),
                             "task_id": matched.get("task_id"),
                             "elapsed_seconds": matched.get("elapsed_seconds"),
+                            "usage": self._compact_usage(matched.get("usage"), matched.get("worker")),
                             "overall_score": overall,
                             "dimension_scores": dim_scores,
                             "strengths": ev["strengths"],
@@ -743,6 +813,7 @@ class BenchmarkManager:
         wait_seconds: int = 0,
         category: str | None = None,
         limit: int = 15,
+        full_output: bool = False,
     ) -> dict[str, Any]:
         if benchmark_id:
             if wait_seconds > 0:
@@ -753,7 +824,7 @@ class BenchmarkManager:
             rec = self.store.get(benchmark_id)
             if not rec:
                 raise KeyError(f"Benchmark not found: {benchmark_id}")
-            return self.format_view(rec)
+            return self.format_view(rec, full_output=full_output)
 
         recent = self.store.list_recent(limit=limit, category=category)
         return {
@@ -761,6 +832,23 @@ class BenchmarkManager:
             "leaderboard": self.get_leaderboard(category=category),
             "benchmarks": [self.format_summary(r) for r in recent],
         }
+
+    def export_benchmark(self, benchmark_id: str) -> dict[str, Any]:
+        """Unblinded export: full view plus per-candidate/judge usage and aggregate token/cost totals."""
+        rec = self.store.get(benchmark_id)
+        if not rec:
+            raise KeyError(f"Benchmark not found: {benchmark_id}")
+        view = self.format_view(rec, full_output=True)
+        usages = [c.get("usage") or {} for c in view["candidates"]]
+        judge_usage = (rec.get("judge") or {}).get("usage") or {}
+        usages.append(judge_usage if isinstance(judge_usage, dict) else {})
+        costs = [u["cost_usd"] for u in usages if isinstance(u.get("cost_usd"), (int, float))]
+        view["total_usage"] = {
+            "input_tokens": sum(int(u.get("input_tokens") or 0) for u in usages),
+            "output_tokens": sum(int(u.get("output_tokens") or 0) for u in usages),
+            "cost_usd": round(sum(costs), 4) if costs else None,
+        }
+        return view
 
     def get_leaderboard(self, category: str | None = None) -> dict[str, Any]:
         """Aggregate completed blind benchmarks into a per-category capability matrix."""
@@ -874,7 +962,22 @@ class BenchmarkManager:
         }
 
     @staticmethod
-    def format_view(rec: dict[str, Any]) -> dict[str, Any]:
+    def format_view(
+        rec: dict[str, Any],
+        full_output: bool = False,
+        max_output_chars: int = DEFAULT_VIEW_OUTPUT_CHARS,
+    ) -> dict[str, Any]:
+        limit = clamp_max_output_chars(max_output_chars, DEFAULT_VIEW_OUTPUT_CHARS)
+
+        def _clip(text: Any) -> tuple[str, bool]:
+            raw = str(text or "")
+            if full_output or len(raw) <= limit:
+                return raw, False
+            return (
+                raw[:limit] + f"\n...[truncated {len(raw) - limit} chars; pass full_output=true or use export_benchmark]",
+                True,
+            )
+
         view = {
             **BenchmarkManager.format_summary(rec),
             "prompt": rec.get("prompt"),
@@ -889,7 +992,9 @@ class BenchmarkManager:
                     "task_id": c.get("task_id"),
                     "status": c.get("status"),
                     "elapsed_seconds": c.get("elapsed_seconds"),
-                    "output": c.get("output") or "",
+                    "usage": BenchmarkManager._compact_usage(c.get("usage"), c.get("worker")),
+                    "output": _clip(c.get("output"))[0],
+                    **({"output_truncated": True} if _clip(c.get("output"))[1] else {}),
                     "error": c.get("error"),
                 }
                 for c in (rec.get("candidates") or [])

@@ -33,6 +33,82 @@ DEFAULT_MAX_STEPS = 40
 REQUEST_TIMEOUT = 120
 HIGH_EFFORTS = {"high", "xhigh", "max"}
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+DEFAULT_READ_FILE_MAX_CHARS = 14000
+KEEP_RECENT_TOOL_MESSAGES = 6
+READ_FILE_MAX_BYTES = 5 * 1024 * 1024
+FOLD_MIN_CHARS = 600
+FOLDED_PREFIX = "[folded "
+
+
+def _read_file_max_chars() -> int:
+    raw = os.environ.get("DEEPSEEK_READ_FILE_MAX_CHARS", "").strip()
+    if raw:
+        try:
+            return max(500, min(200_000, int(raw)))
+        except ValueError:
+            pass
+    return DEFAULT_READ_FILE_MAX_CHARS
+
+
+def _read_key_path(target: Path) -> str:
+    return os.path.normcase(str(target))
+
+
+def _invalidate_reads(read_cache: dict | None, target: Path | None = None) -> None:
+    """Drop cached read entries for one path (write/edit) or all of them (run_command)."""
+    if read_cache is None:
+        return
+    if target is None:
+        read_cache.clear()
+        return
+    norm = _read_key_path(target)
+    for key in [k for k in read_cache if k[0] == norm]:
+        del read_cache[key]
+
+
+def _fold_old_tool_messages(messages: list[dict[str, Any]]) -> set[str]:
+    """Fold bulky old ``tool`` results in place; keep the newest KEEP_RECENT_TOOL_MESSAGES intact.
+
+    Never removes messages or touches ``tool_call_id`` / non-tool roles. Idempotent and deterministic.
+    Returns the tool_call_ids that were folded by this call.
+    """
+    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(tool_idx) <= KEEP_RECENT_TOOL_MESSAGES:
+        return set()
+    meta: dict[str, tuple[str, dict[str, Any]]] = {}
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        for call in m.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            raw = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else dict(raw)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                args = {}
+            meta[str(call.get("id") or "")] = (str(fn.get("name") or "tool"), args if isinstance(args, dict) else {})
+
+    folded: set[str] = set()
+    for i in tool_idx[:-KEEP_RECENT_TOOL_MESSAGES]:
+        msg = messages[i]
+        content = msg.get("content")
+        if not isinstance(content, str) or len(content) <= FOLD_MIN_CHARS or content.startswith(FOLDED_PREFIX):
+            continue
+        call_id = str(msg.get("tool_call_id") or "")
+        name, args = meta.get(call_id, ("tool", {}))
+        if name == "read_file":
+            first = content.split("\n", 1)[0]
+            preview = first[len("File: "):] if first.startswith("File: ") else str(args.get("path") or first)
+        elif name in ("write_file", "edit_file", "list_files", "search_text"):
+            preview = str(args.get("path") or args.get("query") or ".")
+        else:
+            preview = ""
+        if not preview:
+            preview = content.split("\n", 1)[0]
+        preview = preview.strip()[:100]
+        msg["content"] = f"{FOLDED_PREFIX}{name} result: {preview}, originally {len(content)} chars]"
+        folded.add(call_id)
+    return folded
 
 
 def _default_max_steps() -> int:
@@ -336,6 +412,8 @@ def _execute_tool(
     read_only_dirs: list[Path] | None = None,
     cancel_event: threading.Event | None = None,
     deadline: float | None = None,
+    read_cache: dict[tuple[str, int, int], dict[str, Any]] | None = None,
+    call_id: str | None = None,
 ) -> str:
     ref_dirs = read_only_dirs or []
     try:
@@ -364,11 +442,88 @@ def _execute_tool(
             target, _disp_root, _disp_prefix = _safe_resolve_read(working_dir, rel, ref_dirs)
             if not target.is_file():
                 return f"File not found: {rel}"
-            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-            slice_lines = lines[start - 1 : end]
-            formatted = [f"{idx}: {text}" for idx, text in enumerate(slice_lines, start=start)]
-            header = f"File: {rel} (lines {start}-{min(end, len(lines))} of {len(lines)})"
-            return header + "\n" + "\n".join(formatted)
+            cache_key = (_read_key_path(target), start, end)
+            if read_cache is not None and cache_key in read_cache:
+                prev = read_cache[cache_key]
+                return (
+                    f"[Already read {rel} lines {start}-{end} ({prev['chars']} chars) earlier in this session; "
+                    "refer to prior output or read a different range / use search_text.]"
+                )
+            size = target.stat().st_size
+            if size > READ_FILE_MAX_BYTES:
+                return (
+                    f"File too large to read directly ({size} bytes > {READ_FILE_MAX_BYTES} limit): {rel}. "
+                    "Use search_text to locate content, or run_command (e.g. head/sed/grep) if available."
+                )
+            cap = _read_file_max_chars()
+            collected: list[str] = []
+            used = 0
+            overflow = False
+            eof = True
+            total = 0
+            with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                for idx, raw in enumerate(fh, start=1):
+                    total = idx
+                    if idx < start:
+                        continue
+                    if idx > end or overflow:
+                        eof = False
+                        break
+                    line = f"{idx}: {raw.rstrip(chr(13) + chr(10))}"
+                    collected.append(line)
+                    used += len(line) + 1
+                    if used > cap:
+                        overflow = True  # enough to know we must truncate; stop reading
+            if eof and total == 0:
+                return f"File: {rel} is empty (0 lines)."
+            if eof and start > total:
+                return f"File: {rel} has only {total} lines; start_line {start} is past the end of the file."
+            shown_last = start + len(collected) - 1
+            of_total = f" of {total}" if eof else ""
+            header = f"File: {rel} (lines {start}-{shown_last}{of_total})"
+            result = header + "\n" + "\n".join(collected)
+            partial = False
+            if overflow or len(result) > cap:
+
+                def _hint(last: int, cut: bool) -> str:
+                    if cut:
+                        more = (
+                            f", or read_file(path='{rel}', start_line={last + 1}, end_line={end}) for the following lines"
+                            if last < end
+                            else ""
+                        )
+                        return (
+                            f"\n[Output capped at {cap} chars; line {last} was cut at the cap (very long line). "
+                            f"Use search_text to locate content within it{more}.]"
+                        )
+                    return (
+                        f"\n[Output capped at {cap} chars; showed lines {start}-{last} of the requested {start}-{end}. "
+                        f"Continue with read_file(path='{rel}', start_line={last + 1}, end_line={end}) "
+                        "in a smaller range, or use search_text to locate what you need.]"
+                    )
+
+                def _hdr(last: int) -> str:
+                    return f"File: {rel} (lines {start}-{last}, truncated)"
+
+                # Worst-case (max digit width) sizes so header + body + hint can never exceed the cap.
+                reserve = max(len(_hint(end, True)), len(_hint(end, False))) + len(_hdr(end)) + 4
+                budget = max(0, cap - reserve)
+                kept: list[str] = []
+                acc = 0
+                for line in collected:
+                    if acc + len(line) + 1 > budget:
+                        break
+                    kept.append(line)
+                    acc += len(line) + 1
+                if not kept:
+                    kept = [collected[0][:budget]]
+                    partial = True
+                shown_last = start + len(kept) - 1
+                result = (_hdr(shown_last) + "\n" + "\n".join(kept) + _hint(shown_last, partial))[:cap]
+            # Never cache a cut-off single line: a repeat would otherwise be a useless dedup notice.
+            if read_cache is not None and not partial:
+                read_cache[cache_key] = {"chars": len(result), "call_id": str(call_id or "")}
+            return result
 
         if name == "search_text":
             query = str(args["query"]).lower()
@@ -402,6 +557,7 @@ def _execute_tool(
             target = _assert_writable(working_dir, Path(rel))
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
+            _invalidate_reads(read_cache, target)
             touched.add(str(target.relative_to(working_dir.resolve())).replace("\\", "/"))
             return f"Wrote {len(content)} chars to {rel}."
 
@@ -423,6 +579,7 @@ def _execute_tool(
             count = text.count(target_str)
             new_text = text.replace(target_str, replacement, 1)
             _atomic_replace(target, bom + new_text.encode(encoding))
+            _invalidate_reads(read_cache, target)
             touched.add(str(target.relative_to(working_dir.resolve())).replace("\\", "/"))
             note = " (replaced first occurrence)" if count > 1 else ""
             return f"Edited {rel} successfully{note}."
@@ -432,6 +589,7 @@ def _execute_tool(
                 return "Error: run_command requires sandbox_mode='full-access'."
             command = str(args["command"])
             timeout_s = min(180, max(5, int(args.get("timeout_seconds") or 60)))
+            _invalidate_reads(read_cache)  # a shell command may mutate any file
             return _run_command(command, working_dir, timeout_s, cancel_event, deadline)
 
         return f"Unknown tool: {name}"
@@ -541,7 +699,19 @@ def run_deepseek_task(
     messages.append({"role": "user", "content": user_prompt})
     tools = _build_tool_schemas(sandbox_mode)
     touched: set[str] = set()
-    usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "steps": 0}
+    # (normalized_path, start, end) -> {"chars", "call_id"} for reads still visible in context (per run).
+    read_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
+    # cached_input_tokens is always present (0 = measured zero hits; absent = legacy record without telemetry).
+    # prompt_tokens already INCLUDES cached_input_tokens; reasoning_tokens are INCLUDED in completion_tokens.
+    usage_totals = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "steps": 0,
+        "cached_input_tokens": 0,
+        "prompt_cache_miss_tokens": 0,
+        "reasoning_tokens": 0,
+    }
 
     if on_log:
         ref_tag = f" refs={len(resolved_ref_dirs)}" if resolved_ref_dirs else ""
@@ -568,6 +738,8 @@ def run_deepseek_task(
             session_id=resolved_session,
             error=error,
             usage=usage_totals,
+            # Stopped (timeout/cancel/API error) mid-run: the in-flight request's tokens are not counted.
+            usage_partial=usage_totals["steps"] > 0,
             raw_exit_code=1,
             files_touched=sorted(touched),
         )
@@ -577,6 +749,11 @@ def run_deepseek_task(
             return _fail(reason)
 
         is_final_step = step == effective_max_steps
+        # Fold aged tool results; a folded read is no longer "earlier output", so allow re-reading it.
+        folded_ids = _fold_old_tool_messages(messages)
+        if folded_ids:
+            for key in [k for k, v in read_cache.items() if v.get("call_id") in folded_ids]:
+                del read_cache[key]
         payload: dict[str, Any] = {
             "model": resolved_model,
             "messages": messages,
@@ -598,9 +775,7 @@ def run_deepseek_task(
             return _fail(_stop_reason() or f"DeepSeek API request timed out after {request_timeout:g}s.")
         except Exception as exc:  # noqa: BLE001
             return _fail(_stop_reason() or str(exc))
-        if reason := _stop_reason():
-            return _fail(reason)
-
+        # Account the response we already paid for BEFORE honouring a timeout/cancel that arrived meanwhile.
         usage_totals["steps"] = step
         step_usage = resp.get("usage") or {}
         for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
@@ -612,8 +787,20 @@ def run_deepseek_task(
             or details.get("cached_tokens")
             or 0
         )
-        if cache_hit > 0:
-            usage_totals["cached_input_tokens"] = int(usage_totals.get("cached_input_tokens") or 0) + cache_hit
+        usage_totals["cached_input_tokens"] += cache_hit
+        step_prompt = int(step_usage.get("prompt_tokens") or 0)
+        raw_miss = step_usage.get("prompt_cache_miss_tokens")
+        usage_totals["prompt_cache_miss_tokens"] += (
+            int(raw_miss) if isinstance(raw_miss, (int, float)) and not isinstance(raw_miss, bool)
+            else max(0, step_prompt - cache_hit)
+        )
+        comp_details = (
+            step_usage.get("completion_tokens_details")
+            if isinstance(step_usage.get("completion_tokens_details"), dict) else {}
+        )
+        usage_totals["reasoning_tokens"] += int(comp_details.get("reasoning_tokens") or 0)
+        if reason := _stop_reason():
+            return _fail(reason)
 
         choices = resp.get("choices") or []
         if not choices:
@@ -668,6 +855,8 @@ def run_deepseek_task(
                 read_only_dirs=resolved_ref_dirs,
                 cancel_event=cancel_event,
                 deadline=deadline,
+                read_cache=read_cache,
+                call_id=str(call.get("id") or f"call_{step}"),
             )
             # Keep the saved session resumable if a batch stops between calls.
             if idx_call == 0:
@@ -687,7 +876,7 @@ def run_deepseek_task(
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": call.get("id", f"call_{step}"),
+                    "tool_call_id": str(call.get("id") or f"call_{step}"),
                     "content": tool_out,
                 }
             )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import platform
 import shutil
 import sys
@@ -20,12 +21,15 @@ from .quota import (
     resolve_worker_default_model,
 )
 from .store import TaskStore
+from .usage import merge_usage, normalize_usage, strip_lists, usage_is_empty
 from .workers.base import WorkerResult
 from .workers.claude_worker import check_claude_health, run_claude_task
 from .workers.codex_worker import check_codex_health, run_codex_task
 from .workers.deepseek_worker import check_deepseek_health, run_deepseek_task
 from .worktree import _run_git
 
+
+logger = logging.getLogger(__name__)
 
 VALID_WORKERS = {"claude", "codex", "deepseek"}
 VALID_SANDBOX_MODES = {"read-only", "workspace-write", "full-access"}
@@ -43,6 +47,37 @@ READ_ONLY_DIRS_CLI_NOTE = (
     "modify, move or delete anything inside them. NOTE: in CLI mode this is a prompt-level agreement, NOT OS-enforced "
     "sandbox isolation, so honouring it is your responsibility]:"
 )
+
+DEFAULT_MAX_OUTPUT_CHARS = 1200
+MAX_OUTPUT_CHARS_CAP = 20000
+DEFAULT_LIST_LIMIT = 20
+MAX_LIST_LIMIT = 100
+MAX_TASK_IDS = 50
+
+
+def _coerce_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def clamp_max_output_chars(value: Any, default: int = DEFAULT_MAX_OUTPUT_CHARS) -> int:
+    """Clamp to 1..20000; missing/invalid/<=0 falls back to ``default`` (0 must never disable truncation)."""
+    num = _coerce_int(value)
+    if num is None or num <= 0:
+        num = default
+    return max(1, min(num, MAX_OUTPUT_CHARS_CAP))
+
+
+def clamp_limit(value: Any, default: int = DEFAULT_LIST_LIMIT) -> int:
+    """Clamp a list limit to 1..100; missing/invalid/<=0 falls back to ``default``."""
+    num = _coerce_int(value)
+    if num is None or num <= 0:
+        num = default
+    return max(1, min(num, MAX_LIST_LIMIT))
 
 
 class TaskConflictError(RuntimeError, ValueError):
@@ -307,6 +342,7 @@ class DispatchManager:
             {
                 "created_at": dispatched_at,
                 "updated_at": dispatched_at,
+                "started_at": dispatched_at,
                 "worker": w,
                 "label": formatted_label,
                 "working_dir": str(cwd),
@@ -328,6 +364,10 @@ class DispatchManager:
                 "output": "",
                 "error": None,
                 "usage": {},
+                "usage_by_round": [],
+                "elapsed_by_round": [],
+                "usage_partial": False,
+                "usage_missing": False,
                 "git_status": [],
                 "files_touched": [],
             },
@@ -436,6 +476,7 @@ class DispatchManager:
                 status="running",
                 rounds=next_round,
                 last_feedback=feedback,
+                started_at=time.time(),
                 error=None,
             )
             self._active_rounds[task_id] = next_round
@@ -512,17 +553,90 @@ class DispatchManager:
     def _finish_round_if_current(
         self, task_id: str, round_no: int, done_event: threading.Event, **updates: Any
     ) -> bool:
-        """Write a round's final state only if it is still the active round (never clobber a newer round)."""
+        """Write a round's final state only if it is still the active round (never clobber a newer round).
+
+        Optional accounting kwargs (consumed here, not stored verbatim): ``round_usage`` (this round's usage dict),
+        ``round_usage_partial`` (bool) and ``round_elapsed`` (seconds). They are folded into the task's cumulative
+        ``usage`` / ``elapsed_seconds`` and the per-round ``usage_by_round`` / ``elapsed_by_round`` lists, so a
+        revision never overwrites earlier rounds and an empty usage never wipes what was already accumulated.
+        """
+        has_acct = "round_usage" in updates or "round_elapsed" in updates
+        round_usage = updates.pop("round_usage", None)
+        round_partial = bool(updates.pop("round_usage_partial", False))
+        round_elapsed = updates.pop("round_elapsed", None)
         with self._lock:
             is_current = self._active_rounds.get(task_id) == round_no
             if is_current:
                 try:
+                    if has_acct:
+                        updates.update(
+                            self._accumulate_round(
+                                task_id, round_no, round_usage, round_partial, round_elapsed, updates.get("status")
+                            )
+                        )
                     self.store.update_task(task_id, **updates)
                 finally:
                     done_event.set()
                 return True
         done_event.set()
         return False
+
+    def _accumulate_round(
+        self,
+        task_id: str,
+        round_no: int,
+        round_usage: Any,
+        partial: bool,
+        round_elapsed: Any,
+        status: Any,
+    ) -> dict[str, Any]:
+        """Compute cumulative usage/elapsed + per-round records for one finished round (caller holds the lock).
+
+        Idempotent per ``round_no``: a round already recorded in ``usage_by_round`` / ``elapsed_by_round`` is never
+        added to the cumulative totals or appended a second time.
+        """
+        task = self.store.get_task(task_id) or {}
+        updates: dict[str, Any] = {}
+        usage = round_usage if isinstance(round_usage, dict) else {}
+        by_round = [e for e in (task.get("usage_by_round") or []) if isinstance(e, dict)]
+        elapsed_by_round = [e for e in (task.get("elapsed_by_round") or []) if isinstance(e, dict)]
+        usage_recorded = any(e.get("round") == round_no for e in by_round)
+        elapsed_recorded = any(e.get("round") == round_no for e in elapsed_by_round)
+
+        missing = usage_is_empty(usage)
+        if not usage_recorded:
+            prev_usage = task.get("usage") if isinstance(task.get("usage"), dict) else {}
+            # strip_lists keeps bulky blobs (e.g. Claude iterations[]) out of the persisted cumulative usage.
+            updates["usage"] = strip_lists(merge_usage(prev_usage, usage) if usage else prev_usage)
+            by_round.append(
+                {
+                    "round": round_no,
+                    "status": status,
+                    "usage": strip_lists(usage),
+                    "usage_partial": partial,
+                    "usage_missing": missing,
+                }
+            )
+            updates["usage_by_round"] = by_round
+            updates["usage_partial"] = bool(task.get("usage_partial")) or partial
+            updates["usage_missing"] = bool(task.get("usage_missing")) or missing
+
+        if isinstance(round_elapsed, (int, float)) and not elapsed_recorded:
+            prev_elapsed = task.get("elapsed_seconds")
+            prev_elapsed = float(prev_elapsed) if isinstance(prev_elapsed, (int, float)) else 0.0
+            updates["elapsed_seconds"] = round(prev_elapsed + float(round_elapsed), 2)
+            elapsed_by_round.append({"round": round_no, "elapsed_seconds": round(float(round_elapsed), 2)})
+            updates["elapsed_by_round"] = elapsed_by_round
+
+        if not usage_recorded and status in ("completed", "failed", "cancelled") and (missing or partial):
+            kind = "partial (process stopped early; lower bound)" if partial else "missing (none reported)"
+            msg = f"[usage] warning: round {round_no} {status} with usage {kind}"
+            try:
+                logger.warning("task %s %s", task_id, msg)
+                self.store.append_log(task_id, msg)
+            except Exception:  # noqa: BLE001 - a failing log sink must never fail the task
+                pass
+        return updates
 
     def _launch_round(
         self,
@@ -614,11 +728,12 @@ class DispatchManager:
                 elapsed = round(time.monotonic() - started, 2)
                 git_files = _git_status_files(cwd)
                 status = "cancelled" if cancel_event.is_set() else ("completed" if res.ok else "failed")
-                quota_after = (
-                    extract_worker_quota_point(self.quota_service.get_cached_quotas(), worker)
-                    if self.quota_service is not None
-                    else None
-                )
+                quota_after = None
+                if self.quota_service is not None:
+                    try:
+                        quota_after = extract_worker_quota_point(self.quota_service.get_cached_quotas(), worker)
+                    except Exception:  # noqa: BLE001 - a quota probe failure must never fail a finished task
+                        quota_after = None
                 self._finish_round_if_current(
                     task_id,
                     round_no,
@@ -627,14 +742,18 @@ class DispatchManager:
                     session_id=res.session_id or session_id,
                     output=res.output,
                     error=res.error,
-                    usage=res.usage,
+                    round_usage=res.usage,
+                    round_usage_partial=bool(getattr(res, "usage_partial", False)),
+                    round_elapsed=elapsed,
                     quota_after=quota_after,
-                    elapsed_seconds=elapsed,
                     git_status=git_files,
                     files_touched=res.files_touched,
                 )
                 if self.quota_service is not None:
-                    self.quota_service.trigger_background_refresh()
+                    try:
+                        self.quota_service.trigger_background_refresh()
+                    except Exception:  # noqa: BLE001 - runs AFTER the round was persisted; never flip its status
+                        pass
             except Exception as exc:  # noqa: BLE001
                 elapsed = round(time.monotonic() - started, 2)
                 try:
@@ -644,7 +763,8 @@ class DispatchManager:
                         done_event,
                         status="failed",
                         error=f"Unexpected worker exception: {exc}",
-                        elapsed_seconds=elapsed,
+                        round_usage={},
+                        round_elapsed=elapsed,
                     )
                 except Exception:  # noqa: BLE001
                     pass
@@ -669,8 +789,14 @@ class DispatchManager:
         max_output_chars: int = 1200,
         full_output: bool = False,
     ) -> dict[str, Any]:
+        max_output_chars = clamp_max_output_chars(max_output_chars)
+        limit = clamp_limit(limit)
         # Batch wait mode: wait until ALL listed parallel tasks finish (or shared deadline elapses) in 1 MCP call.
         clean_ids = [str(tid).strip() for tid in (task_ids or []) if str(tid).strip()]
+        if len(clean_ids) > MAX_TASK_IDS:
+            raise ValueError(
+                f"task_ids accepts at most {MAX_TASK_IDS} IDs per call (got {len(clean_ids)}); split into smaller batches."
+            )
         if clean_ids:
             wait_clamped = max(0, min(int(wait_seconds), 180))
             if wait_clamped > 0:
@@ -799,30 +925,26 @@ class DispatchManager:
         return {"task_id": task_id, "cancelled": True, "cancel_state": "done", "status": updated.get("status")}
 
     @staticmethod
-    def _compact_usage(usage: Any) -> dict[str, Any]:
-        """Strip verbose nested blobs (e.g. Claude iterations[]) to save orchestrator context tokens."""
+    def _compact_usage(usage: Any, worker: str | None = None) -> dict[str, Any]:
+        """Strip verbose nested blobs (e.g. Claude iterations[]) to save orchestrator context tokens.
+
+        ``input_tokens`` is the TOTAL input (Claude: input + cache read + cache write; Codex/DeepSeek: already
+        inclusive), via :func:`normalize_usage`.
+        """
         if not isinstance(usage, dict) or not usage:
             return {}
-        compact: dict[str, Any] = {}
-        in_tok = usage.get("input_tokens") or usage.get("prompt_tokens")
-        out_tok = usage.get("output_tokens") or usage.get("completion_tokens")
-        cache_read = usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens")
-        out_details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
-        thinking = usage.get("reasoning_output_tokens") or out_details.get("thinking_tokens")
-        steps = usage.get("num_turns") or usage.get("steps")
-        cost_usd = usage.get("total_cost_usd")
-        if in_tok is not None:
-            compact["input_tokens"] = int(in_tok)
-        if out_tok is not None:
-            compact["output_tokens"] = int(out_tok)
-        if cache_read:
-            compact["cache_read_tokens"] = int(cache_read)
-        if thinking:
-            compact["thinking_tokens"] = int(thinking)
-        if steps:
-            compact["turns_or_steps"] = int(steps)
-        if isinstance(cost_usd, (int, float)):
-            compact["cost_usd"] = round(float(cost_usd), 4)
+        n = normalize_usage(usage, worker)
+        compact: dict[str, Any] = {"input_tokens": n["input_total"], "output_tokens": n["output"]}
+        if n["input_cached"]:
+            compact["cache_read_tokens"] = n["input_cached"]
+        if n["input_cache_write"]:
+            compact["cache_write_tokens"] = n["input_cache_write"]
+        if n["reasoning"]:
+            compact["thinking_tokens"] = n["reasoning"]
+        if n["steps"]:
+            compact["turns_or_steps"] = int(n["steps"])
+        if n["cost_usd"] is not None:
+            compact["cost_usd"] = round(n["cost_usd"], 4)
         return compact
 
     @staticmethod
@@ -890,7 +1012,8 @@ class DispatchManager:
             return view
 
         raw_out = str(task.get("output") or "")
-        if not full_output and max_output_chars > 0 and len(raw_out) > max_output_chars:
+        max_output_chars = clamp_max_output_chars(max_output_chars)
+        if not full_output and len(raw_out) > max_output_chars:
             omitted = len(raw_out) - max_output_chars
             view["output"] = (
                 raw_out[:max_output_chars]
@@ -902,9 +1025,13 @@ class DispatchManager:
 
         if task.get("error"):
             view["error"] = task.get("error")
-        compact_u = DispatchManager._compact_usage(task.get("usage"))
+        compact_u = DispatchManager._compact_usage(task.get("usage"), task.get("worker"))
         if compact_u:
             view["usage"] = compact_u
+        if task.get("usage_partial"):
+            view["usage_partial"] = True
+        if task.get("usage_missing"):
+            view["usage_missing"] = True
         if task.get("files_touched"):
             view["files_touched"] = task.get("files_touched")
         if task.get("git_status"):

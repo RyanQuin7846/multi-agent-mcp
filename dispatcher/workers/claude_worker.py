@@ -18,6 +18,7 @@ from .base import (
     validate_cli_arg,
     windows_no_window_kwargs,
 )
+from ..usage import TIMEOUT_MARKER, merge_usage, strip_lists
 
 
 PERMISSION_MAP = {
@@ -99,6 +100,60 @@ def _extract_claude_payload(raw: str) -> dict[str, Any] | None:
     return {"result": text}
 
 
+def _extract_partial_claude_usage(raw: str) -> dict[str, Any]:
+    """Best-effort usage from stdout of a killed run (timeout/cancel).
+
+    Handles (a) a complete/result-like JSON line that was flushed before the kill and (b) stream-json style
+    ``assistant`` events carrying ``message.usage`` (de-duplicated per message id, then summed). Returns ``{}``
+    when nothing usable was received.
+    """
+    text = (raw or "").removeprefix("﻿")
+    if not text.strip():
+        return {}
+    events: list[dict[str, Any]] = []
+    whole = _try_json_dict(text.strip())
+    if whole is not None:
+        events.append(whole)
+    else:
+        for line in text.splitlines():
+            ev = _try_json_dict(line.strip())
+            if ev is not None:
+                events.append(ev)
+
+    final: dict[str, Any] | None = None
+    per_message: dict[str, dict[str, Any]] = {}
+    for idx, ev in enumerate(events):
+        usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else None
+        if usage is not None and ("total_cost_usd" in ev or ev.get("type") == "result" or "result" in ev):
+            final = dict(usage)
+            for key in ("total_cost_usd", "num_turns"):
+                if key in ev:
+                    final[key] = ev[key]
+            continue
+        msg = ev.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+            per_message[str(msg.get("id") or f"idx{idx}")] = msg["usage"]
+    if final is not None:
+        return final
+    if not per_message:
+        return {}
+    merged: dict[str, Any] = {}
+    for u in per_message.values():
+        merged = merge_usage(merged, strip_lists(u))
+    merged["num_turns"] = len(per_message)
+    return merged
+
+
+def _try_json_dict(text: str) -> dict[str, Any] | None:
+    if not text.startswith("{"):
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def run_claude_task(
     prompt: str,
     working_dir: Path,
@@ -168,14 +223,18 @@ def run_claude_task(
     )
 
     if cancelled:
+        partial = _extract_partial_claude_usage(stdout_text)
         return WorkerResult(
             ok=False,
             output=stdout_text.strip(),
             session_id=session_id,
             error="Task cancelled by user/orchestrator.",
+            usage=partial,
+            usage_partial=bool(partial),
             raw_exit_code=exit_code,
         )
 
+    timed_out = TIMEOUT_MARKER in stderr_text
     payload = _extract_claude_payload(stdout_text) or {}
     result_text = payload.get("result")
     if not isinstance(result_text, str) or not result_text.strip():
@@ -189,11 +248,16 @@ def run_claude_task(
     for key in ("total_cost_usd", "num_turns"):
         if key in payload:
             usage[key] = payload[key]
+    usage_partial = False
+    if timed_out and not usage:
+        usage = _extract_partial_claude_usage(stdout_text)
+        usage_partial = bool(usage)
     return WorkerResult(
         ok=error is None,
         output=result_text,
         session_id=payload.get("session_id") or session_id,
         error=error,
         usage=usage,
+        usage_partial=usage_partial,
         raw_exit_code=exit_code,
     )

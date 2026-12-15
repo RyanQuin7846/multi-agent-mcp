@@ -130,7 +130,8 @@ class TestDeepSeekWorkerFixes(unittest.TestCase):
         res, _ = self._run("high", [{"prompt_tokens": 10, "cached_tokens": 6}])
         self.assertEqual(res.usage["cached_input_tokens"], 6)
         res, _ = self._run("high", [{"prompt_tokens": 10, "completion_tokens": 1}])
-        self.assertNotIn("cached_input_tokens", res.usage)
+        # Telemetry is now explicit: 0 cache hits is recorded as 0 (distinguishable from legacy records without it).
+        self.assertEqual(res.usage["cached_input_tokens"], 0)
 
 
 class TestOrchestratorBudgetAndGuard(unittest.TestCase):

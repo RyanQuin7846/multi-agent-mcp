@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .usage import normalize_usage
 from .workers.base import (
     _build_windows_safe_cmd,
     _terminate_process_tree,
@@ -650,6 +651,7 @@ def _scan_claude_local_usage() -> dict[str, Any]:
     cutoff_7d = now - 7 * 86400
     tok_5h = 0
     tok_7d = 0
+    read_5h = read_7d = write_5h = write_7d = 0
     files_scanned = 0
 
     for path in projects_dir.rglob("*.jsonl"):
@@ -682,16 +684,27 @@ def _scan_claude_local_usage() -> dict[str, Any]:
                             pass
                     if rec_ts < cutoff_7d:
                         continue
-                    tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+                    # Claude semantics: input_tokens excludes cache, so total input adds cache read + write.
+                    norm = normalize_usage(usage, "claude")
+                    tokens = norm["input_total"] + norm["output"]
                     tok_7d += tokens
+                    read_7d += norm["input_cached"]
+                    write_7d += norm["input_cache_write"]
                     if rec_ts >= cutoff_5h:
                         tok_5h += tokens
+                        read_5h += norm["input_cached"]
+                        write_5h += norm["input_cache_write"]
         except OSError:
             continue
 
     return {
         "five_hour_tokens": tok_5h,
         "weekly_tokens": tok_7d,
+        # Totals above = input (incl. cache read/write) + output; the cache parts are broken out here.
+        "five_hour_cache_read_tokens": read_5h,
+        "weekly_cache_read_tokens": read_7d,
+        "five_hour_cache_write_tokens": write_5h,
+        "weekly_cache_write_tokens": write_7d,
         "sessions_scanned": files_scanned,
     }
 
