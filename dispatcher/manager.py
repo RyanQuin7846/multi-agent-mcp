@@ -31,6 +31,10 @@ VALID_WORKERS = {"claude", "codex", "deepseek"}
 VALID_SANDBOX_MODES = {"read-only", "workspace-write", "full-access"}
 VALID_REASONING_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 MAX_READ_ONLY_DIRS = 16
+GIT_STATUS_VIEW_LIMIT = 10
+GEMINI_WEEKLY_LOW_PERCENT = 25.0
+GEMINI_WEEKLY_HINT = "Gemini weekly <25%: run /compact now, avoid local heavy reads, batch small tasks."
+BYPASS_HINT = "auto_downgrade=false bypassed quota downgrade; use only when user-requested or weekly >30%."
 
 # Claude / Codex CLIs only *see* reference dirs through the prompt: nothing at the OS level stops them from writing
 # there (especially under full-access). DeepSeek's in-process tools enforce it. Say so explicitly, never imply more.
@@ -102,6 +106,35 @@ class DispatchManager:
             },
         }
 
+    def _orchestrator_budget(self) -> tuple[str | None, float | None]:
+        """Read-only view of the cached Gemini (orchestrator) quota: ("Gemini 5h:27% 7d:19%", weekly_remaining).
+
+        Never triggers a network request; returns (None, None) when there is no usable cache.
+        """
+        if self.quota_service is None:
+            return None, None
+        try:
+            cached = self.quota_service.get_cached_quotas()
+        except Exception:  # noqa: BLE001
+            return None, None
+        gem = (cached or {}).get("gemini") if isinstance(cached, dict) else None
+        if not isinstance(gem, dict) or gem.get("status") != "ok":
+            return None, None
+        fh = (gem.get("five_hour") or {}).get("remaining_percent")
+        wk = (gem.get("weekly") or {}).get("remaining_percent")
+        parts = []
+        if isinstance(fh, (int, float)):
+            parts.append(f"5h:{fh:.0f}%")
+        if isinstance(wk, (int, float)):
+            parts.append(f"7d:{wk:.0f}%")
+        if not parts:
+            return None, None
+        return "Gemini " + " ".join(parts), (float(wk) if isinstance(wk, (int, float)) else None)
+
+    def _view(self, task: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        budget, weekly = self._orchestrator_budget()
+        return self._format_task_view(task, orchestrator_budget=budget, gemini_weekly=weekly, **kwargs)
+
     def _apply_quota_guard(
         self,
         worker: str,
@@ -154,6 +187,8 @@ class DispatchManager:
                     recovered_msg = f"{worker} 余额已恢复充足，已自动切回期望配置（{target_label}）。"
             return baseline_model, requested_effort, None, point, recovered_msg
 
+        if not auto_downgrade and guard.get("level") in ("warning", "critical"):
+            guard["bypass"] = True
         if guard.get("auto_downgraded"):
             with self._lock:
                 self._degraded_workers.add(worker)
@@ -623,7 +658,7 @@ class DispatchManager:
         if wait_clamped > 0:
             done_event.wait(timeout=wait_clamped)
 
-        return self._format_task_view(self.store.get_task(task_id) or {})
+        return self._view(self.store.get_task(task_id) or {})
 
     def check_task(
         self,
@@ -631,7 +666,7 @@ class DispatchManager:
         task_ids: list[str] | None = None,
         wait_seconds: int = 0,
         limit: int = 20,
-        max_output_chars: int = 2500,
+        max_output_chars: int = 1200,
         full_output: bool = False,
     ) -> dict[str, Any]:
         # Batch wait mode: wait until ALL listed parallel tasks finish (or shared deadline elapses) in 1 MCP call.
@@ -680,11 +715,21 @@ class DispatchManager:
                 "failed_count": failed_count,
                 "tasks": views,
             }
+            hints: list[str] = []
             if running_count > 0:
-                res["hint"] = (
+                hints.append(
                     f"{running_count} task(s) still running. Call check_task(task_ids=..., wait_seconds=120) "
                     "once instead of frequent short polls to save orchestrator tokens."
                 )
+            budget, weekly = self._orchestrator_budget()
+            if budget:
+                res["orchestrator_budget"] = budget
+            if weekly is not None and weekly < GEMINI_WEEKLY_LOW_PERCENT:
+                hints.append(GEMINI_WEEKLY_HINT)
+            if any((v.get("quota_guard") or {}).get("bypass") for v in views):
+                hints.append(BYPASS_HINT)
+            if hints:
+                res["hint"] = " ".join(hints)
             return res
 
         if task_id:
@@ -696,7 +741,7 @@ class DispatchManager:
             task = self.store.get_task(task_id)
             if not task:
                 raise KeyError(f"Task not found: {task_id}")
-            return self._format_task_view(
+            return self._view(
                 task,
                 max_output_chars=max_output_chars,
                 full_output=full_output,
@@ -783,10 +828,13 @@ class DispatchManager:
     @staticmethod
     def _format_task_view(
         task: dict[str, Any],
-        max_output_chars: int = 2500,
+        max_output_chars: int = 1200,
         full_output: bool = False,
+        orchestrator_budget: str | None = None,
+        gemini_weekly: float | None = None,
     ) -> dict[str, Any]:
         status = task.get("status")
+        extra_hints: list[str] = []
         view: dict[str, Any] = {
             "task_id": task.get("task_id"),
             "worker": task.get("worker"),
@@ -808,18 +856,36 @@ class DispatchManager:
         if task.get("quota_guard"):
             guard = task["quota_guard"]
             view["quota_warning"] = guard.get("message")
-            view["quota_guard"] = guard
+            slim: dict[str, Any] = {
+                "level": guard.get("level"),
+                "window": guard.get("window"),
+                "remaining_percent": guard.get("remaining_percent"),
+                "downgraded": bool(guard.get("auto_downgraded")),
+                "bypass": bool(guard.get("bypass")),
+                "message": guard.get("message"),
+            }
+            view["quota_guard"] = slim
+            if slim["bypass"]:
+                extra_hints.append(BYPASS_HINT)
         if task.get("quota_recovered"):
             view["quota_recovered"] = task["quota_recovered"]
+
+        if orchestrator_budget:
+            view["orchestrator_budget"] = orchestrator_budget
+        if gemini_weekly is not None and gemini_weekly < GEMINI_WEEKLY_LOW_PERCENT:
+            extra_hints.append(GEMINI_WEEKLY_HINT)
 
         if status == "running":
             # Keep running poll responses ultra-tiny so orchestrator context doesn't bloat on polls.
             tail = [str(line)[:160] for line in (task.get("logs") or [])[-2:]]
             if tail:
                 view["recent_logs"] = tail
-            view["hint"] = (
-                "Task is still running asynchronously. Call check_task(task_id=..., wait_seconds=120) "
-                "or batch check_task(task_ids=[...], wait_seconds=120) to minimize poll turns."
+            view["hint"] = " ".join(
+                [
+                    "Task is still running asynchronously. Call check_task(task_id=..., wait_seconds=120) "
+                    "or batch check_task(task_ids=[...], wait_seconds=120) to minimize poll turns.",
+                    *extra_hints,
+                ]
             )
             return view
 
@@ -842,7 +908,9 @@ class DispatchManager:
         if task.get("files_touched"):
             view["files_touched"] = task.get("files_touched")
         if task.get("git_status"):
-            view["git_status"] = (task.get("git_status") or [])[:25]
+            view["git_status"] = (task.get("git_status") or [])[:GIT_STATUS_VIEW_LIMIT]
+        if extra_hints:
+            view["hint"] = " ".join(extra_hints)
         if status != "completed":
             tail = [str(line)[:200] for line in (task.get("logs") or [])[-4:]]
             if tail:

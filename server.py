@@ -240,6 +240,25 @@ def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+MONITOR_LOG_LINE_MAX_CHARS = 200
+OPEN_MONITOR_TEXT_MAX_CHARS = 1500
+
+
+def _slim_open_monitor_result(snap: dict[str, Any]) -> ToolResult:
+    """Model-visible open_monitor payload: tiny text + an empty snapshot shell.
+
+    The full snapshot (tasks, logs, leaderboard...) is served to the UI by the app-only ``monitor_snapshot`` tool;
+    the shell has no ``quotas.updated_at`` so the UI immediately fetches it instead of waiting.
+    """
+    text = _format_quota_summary(snap)
+    if len(text) > OPEN_MONITOR_TEXT_MAX_CHARS:
+        text = text[: OPEN_MONITOR_TEXT_MAX_CHARS - 3].rstrip() + "..."
+    shell: dict[str, Any] = {"quotas": {}, "tasks": [], "benchmarks": [], "leaderboard": {}, "defaults": {}}
+    if snap.get("preferred_view_mode"):
+        shell["preferred_view_mode"] = snap["preferred_view_mode"]
+    return ToolResult(text=text, structured_content=shell)
+
+
 def _format_quota_summary(snapshot: dict[str, Any]) -> str:
     q = snapshot.get("quotas") or {}
     lines = ["Multi-Agent Quota & Task Snapshot:"]
@@ -347,7 +366,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
     is_compact = _is_compact_mode_enabled(compact_mode)
     default_dispatch_wait = 0 if is_compact else 25
     max_wait_cap = 85 if is_compact else 180
-    default_output_chars = 1200 if is_compact else 2500
+    default_output_chars = 1200
     default_diff_chars = 3500 if is_compact else 6000
 
     def _clamp_wait(raw: Any, default: int) -> int:
@@ -416,7 +435,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     "has_output": bool((t.get("output") or "").strip()),
                     "output_preview": out_preview,
                     "activity_preview": last_activity,
-                    "recent_logs": raw_logs[-4:],
+                    "recent_logs": [str(x)[:MONITOR_LOG_LINE_MAX_CHARS] for x in raw_logs[-4:]],
                 }
             )
         recent_benchmarks = [
@@ -485,7 +504,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
             },
             handler=lambda args: (
-                lambda snap: ToolResult(text=_format_quota_summary(snap), structured_content=snap)
+                _slim_open_monitor_result
             )(
                 _build_snapshot(
                     force_refresh=_strict_bool_arg(args, "open_monitor", "force_refresh"),
@@ -740,14 +759,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
                 "task_label": {
                     "type": "string",
-                    "description": (
-                        "Task title in 'MMDD｜类型｜主题' (or '类型｜主题') format. "
-                        "MMDD is auto-set from the dispatch date in the user's local timezone; "
-                        "类型 must be one of 功能/设计/修复/优化/发布/探索/文档/研究 "
-                        "(overlap priority: 修复＞发布＞功能＞优化＞设计＞文档＞研究＞探索); "
-                        "主题 is 4-14 Chinese chars (<=24 mixed chars), core keyword first, matching user language, "
-                        "no project name repetition, no ｜/|/newlines/redundant punctuation; separator is full-width '｜' with no spaces."
-                    ),
+                    "description": "Title 'MMDD｜类型｜主题' (类型: 功能/设计/修复/优化/发布/探索/文档/研究; 主题 4-14字). See SKILL.md.",
                 },
                 "wait_seconds": {
                     "type": "integer",
@@ -760,9 +772,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "auto_downgrade": {
                     "type": "boolean",
                     "description": (
-                        "Automatically downgrade both model tier (e.g. opus->sonnet->haiku, gpt-6.2-sol->gpt-6.1-terra->gpt-6-luna) "
-                        "and reasoning_effort when cached 5h/weekly quota is low (<20% warning, <=10% critical), "
-                        "and automatically restore original model & effort after 5h reset. Default true."
+                        "Auto-downgrade model tier & reasoning_effort when quota is low: "
+                        "5h/7d <20%/<=10%; restores model & effort after 5h/7d reset. Default true."
                     ),
                 },
                 "max_steps": {
@@ -826,7 +837,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
                 "auto_downgrade": {
                     "type": "boolean",
-                    "description": "Automatically downgrade reasoning_effort when target worker quota is low (default true).",
+                    "description": "Auto-downgrade model & reasoning_effort when worker quota is low (5h/7d <20%/<=10%); default true.",
                 },
                 "max_steps": {
                     "type": "integer",
@@ -866,7 +877,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
                 "max_output_chars": {
                     "type": "integer",
-                    "description": "Max output chars returned per task to prevent orchestrator context bloat (default 2500).",
+                    "description": "Max output chars returned per task to prevent orchestrator context bloat (default 1200).",
                 },
                 "full_output": {
                     "type": "boolean",

@@ -258,8 +258,10 @@ class EditTests(TempCase):
                     self.assertEqual(self.touched, {self.path.name})
                     expected = f"第一行{nl}第二行{nl}你好{nl}世界{extra}"
                     self.assertEqual(self.path.read_bytes(), bom + expected.encode(encoding))
-                    replace.assert_called_once()
-                    src, dest = replace.call_args.args
+                    # Other tests' lingering background threads may call os.replace too: only count this file's.
+                    mine = [c for c in replace.call_args_list if Path(c.args[1]) == self.path]
+                    self.assertEqual(len(mine), 1)
+                    src, dest = mine[0].args
                     self.assertEqual((src.parent, dest), (self.root, self.path))
 
     def test_reject_invalid_bytes_unencodable_edits_and_missing_target(self):

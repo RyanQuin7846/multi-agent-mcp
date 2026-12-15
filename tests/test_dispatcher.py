@@ -28,8 +28,17 @@ class TestMultiAgentMCP(unittest.TestCase):
         self.state_dir = self.base / "state"
         self.workspace = self.base / "workspace"
         self.workspace.mkdir(parents=True, exist_ok=True)
+        # Hermetic: ambient model/effort env vars of the developer machine must not leak into default-model tests.
+        self._env_patch = mock.patch.dict(os.environ)
+        self._env_patch.start()
+        for key in (
+            "CLAUDE_MODEL", "CLAUDE_HIGH_MODEL", "CLAUDE_EFFORT", "CODEX_MODEL", "CODEX_HIGH_MODEL", "CODEX_EFFORT",
+            "DEEPSEEK_MODEL", "DEEPSEEK_REASONER_MODEL", "DEEPSEEK_EFFORT",
+        ):
+            os.environ.pop(key, None)
 
     def tearDown(self) -> None:
+        self._env_patch.stop()
         self.tmp.cleanup()
 
     def _make_python_cmd_wrapper(self, name: str, py_code: str) -> Path:
@@ -831,7 +840,7 @@ print(json.dumps({
             self.assertEqual(res["reasoning_effort"], "medium")
             self.assertEqual(res["output"], "ran_effort=medium")
             self.assertIn("quota_warning", res)
-            self.assertTrue(res["quota_guard"]["auto_downgraded"])
+            self.assertTrue(res["quota_guard"]["downgraded"])
 
         import server as server_mod
 
@@ -1128,7 +1137,7 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"model={model},effort={eff
             self.assertEqual(r1["model"], "sonnet")
             self.assertEqual(r1["reasoning_effort"], "medium")
             self.assertEqual(r1["output"], "model=sonnet,effort=medium")
-            self.assertTrue(r1["quota_guard"]["model_downgraded"])
+            self.assertTrue(r1["quota_guard"]["downgraded"])
             self.assertEqual(m_claude.call_count, 0)
 
             # Simulate 5h reset timestamp passing (resets_at now in the past)

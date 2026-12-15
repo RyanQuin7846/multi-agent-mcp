@@ -581,7 +581,7 @@ def run_deepseek_task(
             "model": resolved_model,
             "messages": messages,
         }
-        ds_effort = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}.get(effective_effort)
+        ds_effort = {"low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max"}.get(effective_effort)
         if ds_effort and (resolved_model in ("deepseek-flash", "deepseek-v4-pro") or effective_effort in ("low", "high", "xhigh", "max")):
             payload["reasoning_effort"] = ds_effort
         # On the final step, force a text summary (tool_choice='none') so work is never lost to a hard cap.
@@ -605,6 +605,15 @@ def run_deepseek_task(
         step_usage = resp.get("usage") or {}
         for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
             usage_totals[k] += int(step_usage.get(k) or 0)
+        details = step_usage.get("prompt_tokens_details") if isinstance(step_usage.get("prompt_tokens_details"), dict) else {}
+        cache_hit = int(
+            step_usage.get("prompt_cache_hit_tokens")
+            or step_usage.get("cached_tokens")
+            or details.get("cached_tokens")
+            or 0
+        )
+        if cache_hit > 0:
+            usage_totals["cached_input_tokens"] = int(usage_totals.get("cached_input_tokens") or 0) + cache_hit
 
         choices = resp.get("choices") or []
         if not choices:

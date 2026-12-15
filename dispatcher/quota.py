@@ -31,6 +31,9 @@ CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 
 DEFAULT_QUOTA_WARN_PERCENT = 20.0
 DEFAULT_QUOTA_CRITICAL_PERCENT = 10.0
+# 7d uses the same auto-downgrade thresholds as 5h (user decision: no higher 7d threshold, hints only).
+DEFAULT_QUOTA_WARN_PERCENT_7D = 20.0
+DEFAULT_QUOTA_CRITICAL_PERCENT_7D = 10.0
 DEFAULT_DEEPSEEK_WARN_CNY = 10.0
 DEFAULT_DEEPSEEK_CRITICAL_CNY = 2.0
 
@@ -234,6 +237,9 @@ def evaluate_worker_quota(
 
     warn_pct = warn_percent if warn_percent is not None else _env_float("QUOTA_WARN_PERCENT", DEFAULT_QUOTA_WARN_PERCENT)
     crit_pct = critical_percent if critical_percent is not None else _env_float("QUOTA_CRITICAL_PERCENT", DEFAULT_QUOTA_CRITICAL_PERCENT)
+    # Explicit overrides apply to both windows; otherwise the 7d window uses its own (higher) thresholds.
+    warn_pct_7d = warn_percent if warn_percent is not None else _env_float("QUOTA_WARN_PERCENT_7D", DEFAULT_QUOTA_WARN_PERCENT_7D)
+    crit_pct_7d = critical_percent if critical_percent is not None else _env_float("QUOTA_CRITICAL_PERCENT_7D", DEFAULT_QUOTA_CRITICAL_PERCENT_7D)
     ds_warn = deepseek_warn_cny if deepseek_warn_cny is not None else _env_float("DEEPSEEK_WARN_CNY", DEFAULT_DEEPSEEK_WARN_CNY)
     ds_crit = deepseek_critical_cny if deepseek_critical_cny is not None else _env_float("DEEPSEEK_CRITICAL_CNY", DEFAULT_DEEPSEEK_CRITICAL_CNY)
 
@@ -285,7 +291,11 @@ def evaluate_worker_quota(
             fh_rem = (alt_info.get("five_hour") or {}).get("remaining_percent")
             wk_rem = (alt_info.get("weekly") or {}).get("remaining_percent")
             vals = [v for v in (fh_rem, wk_rem) if isinstance(v, (int, float))]
-            if vals and min(vals) >= warn_pct:
+            if (
+                vals
+                and (not isinstance(fh_rem, (int, float)) or fh_rem >= warn_pct)
+                and (not isinstance(wk_rem, (int, float)) or wk_rem >= warn_pct_7d)
+            ):
                 alternatives.append(f"{alt} (5h 剩 {fh_rem:.0f}%)" if isinstance(fh_rem, (int, float)) else f"{alt} (周剩 {wk_rem:.0f}%)")
         elif alt == "deepseek" and alt_info.get("is_available"):
             bal, cur = _pick_deepseek_primary_balance(alt_info)
@@ -306,16 +316,23 @@ def evaluate_worker_quota(
         if not candidates:
             result["unknown_reason"] = f"{w} quota has no 5h/7d remaining_percent window"
             return result
-        min_rem, min_win, min_reset = min(candidates, key=lambda x: x[0])
+        def _severity(rem: float, win: str) -> int:
+            warn_t, crit_t = (warn_pct_7d, crit_pct_7d) if win == "7d" else (warn_pct, crit_pct)
+            return 2 if rem <= crit_t else (1 if rem < warn_t else 0)
+
+        # Binding window: highest severity first, then lowest remaining percent.
+        min_rem, min_win, min_reset = max(candidates, key=lambda x: (_severity(x[0], x[1]), -x[0]))
         result["remaining_percent"] = round(min_rem, 1)
         result["window"] = min_win
         result["resets_at"] = min_reset
-        if min_rem <= crit_pct:
+        sev = _severity(min_rem, min_win)
+        warn_t, crit_t = (warn_pct_7d, crit_pct_7d) if min_win == "7d" else (warn_pct, crit_pct)
+        if sev == 2:
             level = "critical"
-            reason_prefix = f"{w} {min_win} 额度紧张（仅剩 {min_rem:.1f}% ≤ {crit_pct:.0f}%）"
-        elif min_rem < warn_pct:
+            reason_prefix = f"{w} {min_win} 额度紧张（仅剩 {min_rem:.1f}% ≤ {crit_t:.0f}%）"
+        elif sev == 1:
             level = "warning"
-            reason_prefix = f"{w} {min_win} 额度偏低（剩余 {min_rem:.1f}% < {warn_pct:.0f}%）"
+            reason_prefix = f"{w} {min_win} 额度偏低（剩余 {min_rem:.1f}% < {warn_t:.0f}%）"
     elif w == "deepseek":
         bal, cur = _pick_deepseek_primary_balance(info)
         result["balance"] = bal
