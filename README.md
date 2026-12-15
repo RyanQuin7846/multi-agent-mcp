@@ -273,3 +273,14 @@ Four app-only tools (`monitor_snapshot`, `monitor_task_detail`, `monitor_benchma
 ## License
 
 Released under the [MIT License](LICENSE).
+
+---
+
+## Contributors
+
+Built and evolved in a four-agent meeting-room workflow:
+
+- **Google Gemini** — Team Lead & integration acceptance
+- **OpenAI GPT / Codex** — Core backend, boundary tests, acting-lead convergence & release verification
+- **Anthropic Claude** — Architecture design, installer & release gates, documentation
+- **DeepSeek** — `magent` CLI, red-team boundary audits & contract round-trip tests

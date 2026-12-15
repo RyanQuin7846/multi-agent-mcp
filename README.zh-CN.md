@@ -273,3 +273,14 @@ python3 -m unittest discover -s tests -v
 ## 许可证
 
 基于 [MIT License](LICENSE) 开源。
+
+---
+
+## 协作者（Contributors）
+
+本项目在四方会议室协同工作流下共同构建与演进：
+
+- **Google Gemini** — Team Lead 与集成验收
+- **OpenAI GPT / Codex** — 核心后端实现、边界测试、代理组长收敛与发布验证
+- **Anthropic Claude** — 架构设计、安装脚本与发布门禁、文档编写
+- **DeepSeek** — `magent` CLI、红队边界审计与契约往返测试
