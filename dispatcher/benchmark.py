@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .manager import DispatchManager, VALID_REASONING_EFFORTS, VALID_SANDBOX_MODES, VALID_WORKERS
+from .naming import extract_topic, format_task_label
 from .store import (
     DEFAULT_LEASE_SECONDS,
     INSTANCE_ID,
@@ -483,11 +484,22 @@ class BenchmarkManager:
             clean_rubric = _default_rubric_for(clean_cat)
 
         benchmark_id = f"bench_{uuid.uuid4().hex[:8]}"
-        clean_title = (title or f"[{clean_cat}] Blind Benchmark ({len(norm_candidates)} candidates)").strip()
+        dispatched_at = time.time()
+        raw_title = (title or f"{clean_cat}盲测（{len(norm_candidates)}候选）").strip()
+        clean_title = format_task_label(
+            raw_title,
+            prompt=prompt,
+            created_at=dispatched_at,
+            sandbox_mode="read-only",
+            project_name=cwd.name,
+        )
+        bench_topic = extract_topic(clean_title)
 
         self.store.create(
             benchmark_id,
             {
+                "created_at": dispatched_at,
+                "updated_at": dispatched_at,
                 "title": clean_title,
                 "category": clean_cat,
                 "prompt": prompt,
@@ -524,7 +536,7 @@ class BenchmarkManager:
                         sandbox_mode=sandbox_mode,
                         model=cand["model"],
                         reasoning_effort=cand["reasoning_effort"],
-                        task_label=f"[盲测候选 {idx + 1}] {clean_title}",
+                        task_label=f"[盲测候选 {idx + 1}] {bench_topic}",
                         wait_seconds=0,
                         timeout_seconds=timeout_seconds,
                         auto_downgrade=False,
@@ -613,7 +625,7 @@ class BenchmarkManager:
                     sandbox_mode="read-only",
                     model=judge_model,
                     reasoning_effort=je,
-                    task_label=f"[盲测评委] {clean_title}",
+                    task_label=f"[盲测评委] {bench_topic}",
                     wait_seconds=0,
                     timeout_seconds=min(timeout_seconds, 600),
                     auto_downgrade=False,

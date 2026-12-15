@@ -740,7 +740,14 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
                 "task_label": {
                     "type": "string",
-                    "description": "Optional short human-readable task name.",
+                    "description": (
+                        "Task title in 'MMDD｜类型｜主题' (or '类型｜主题') format. "
+                        "MMDD is auto-set from the dispatch date in the user's local timezone; "
+                        "类型 must be one of 功能/设计/修复/优化/发布/探索/文档/研究 "
+                        "(overlap priority: 修复＞发布＞功能＞优化＞设计＞文档＞研究＞探索); "
+                        "主题 is 4-14 Chinese chars (<=24 mixed chars), core keyword first, matching user language, "
+                        "no project name repetition, no ｜/|/newlines/redundant punctuation; separator is full-width '｜' with no spaces."
+                    ),
                 },
                 "wait_seconds": {
                     "type": "integer",
@@ -933,7 +940,13 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                         "'code', 'review', 'plotting', or a custom domain tag)."
                     ),
                 },
-                "title": {"type": "string", "description": "Optional short human-readable benchmark title."},
+                "title": {
+                    "type": "string",
+                    "description": (
+                        "Optional benchmark title in 'MMDD｜类型｜主题' (or '类型｜主题') format; "
+                        "MMDD is auto-set from the dispatch date in the user's local timezone."
+                    ),
+                },
                 "candidates": {
                     "type": "array",
                     "description": (

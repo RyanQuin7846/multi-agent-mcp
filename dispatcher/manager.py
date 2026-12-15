@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .naming import format_task_label
 from .quota import (
     QuotaService,
     evaluate_worker_quota,
@@ -257,11 +258,22 @@ class DispatchManager:
         )
 
         task_id = f"{w}_{uuid.uuid4().hex[:8]}"
+        dispatched_at = time.time()
+        formatted_label = format_task_label(
+            task_label,
+            prompt=prompt,
+            created_at=dispatched_at,
+            sandbox_mode=sandbox_mode,
+            project_name=cwd.name,
+            worker=w,
+        )
         self.store.create_task(
             task_id,
             {
+                "created_at": dispatched_at,
+                "updated_at": dispatched_at,
                 "worker": w,
-                "label": task_label or task_id,
+                "label": formatted_label,
                 "working_dir": str(cwd),
                 "read_only_dirs": [str(p) for p in validated_refs],
                 "read_only_enforcement": self._read_only_enforcement(w, validated_refs, sandbox_mode),
