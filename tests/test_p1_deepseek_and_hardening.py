@@ -269,7 +269,7 @@ class TestFolding(unittest.TestCase):
         snaps: list[list[dict]] = []
         script = list(calls)
 
-        def fake_chat(base_url, api_key, payload, timeout_seconds=None):  # noqa: ANN001
+        def fake_chat(base_url, api_key, payload, timeout_seconds=None, **_retry_options):  # noqa: ANN001
             snaps.append(json.loads(json.dumps(payload["messages"])))
             if script:
                 name, args = script.pop(0)
@@ -442,11 +442,12 @@ class TestBenchmarkUsageAndQuota(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _start(self, disp: _BenchDispatcher, **kw: Any) -> tuple[BenchmarkManager, dict]:
+    def _start(self, disp: _BenchDispatcher, candidates=None, **kw: Any) -> tuple[BenchmarkManager, dict]:
         mgr = BenchmarkManager(self.base / "state", dispatch_manager=disp)  # type: ignore[arg-type]
         view = mgr.start_benchmark(
             prompt="compare", working_dir=str(self.ws), rubric=["准确"],
-            candidates=[{"worker": "claude"}, {"worker": "codex"}], wait_seconds=0, timeout_seconds=60, **kw,
+            candidates=candidates or [{"worker": "claude"}, {"worker": "codex"}],
+            wait_seconds=0, timeout_seconds=60, **kw,
         )
         return mgr, view
 
@@ -459,6 +460,38 @@ class TestBenchmarkUsageAndQuota(unittest.TestCase):
                 break
             time.sleep(0.02)
         return rec
+
+    def test_write_mode_rejects_shared_candidate_directory(self) -> None:
+        disp = _BenchDispatcher()
+        candidates = [{"worker": "claude"}, {"worker": "codex", "working_dir": "."}]
+        for mode in ("workspace-write", "full-access"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "read-only.*separate worktree"):
+                self._start(disp, candidates, sandbox_mode=mode)
+        self.assertEqual(disp.dispatched, [])
+
+    def test_read_only_allows_shared_candidate_directory(self) -> None:
+        disp = _BenchDispatcher()
+        mgr, view = self._start(disp, sandbox_mode="read-only")
+        rec = self._wait(mgr, view["benchmark_id"])
+        self.assertEqual(rec["status"], "completed", rec.get("error"))
+        self.assertEqual([d["working_dir"] for d in disp.dispatched[:2]], [str(self.ws.resolve())] * 2)
+        self.assertEqual([d["sandbox_mode"] for d in disp.dispatched[:2]], ["read-only"] * 2)
+
+    def test_write_mode_dispatches_independent_candidate_directories(self) -> None:
+        disp = _BenchDispatcher()
+        first, second = self.base / "first", self.base / "second"
+        first.mkdir()
+        second.mkdir()
+        mgr, view = self._start(disp, [
+            {"worker": "claude", "working_dir": str(first)},
+            {"worker": "codex", "working_dir": "../second"},
+        ], sandbox_mode="workspace-write")
+        rec = self._wait(mgr, view["benchmark_id"])
+        self.assertEqual(rec["status"], "completed", rec.get("error"))
+        self.assertEqual([d["working_dir"] for d in disp.dispatched[:2]], [str(first.resolve()), str(second.resolve())])
+        self.assertEqual([d["sandbox_mode"] for d in disp.dispatched[:2]], ["workspace-write"] * 2)
+        self.assertEqual(disp.dispatched[2]["working_dir"], str(self.ws.resolve()))
+        self.assertEqual(disp.dispatched[2]["sandbox_mode"], "read-only")
 
     def test_usage_in_reveal_check_and_export_plus_judge_record(self) -> None:
         mgr, view = self._start(_BenchDispatcher())

@@ -317,7 +317,7 @@ if out_file:
         call_index = {"i": 0}
         captured_msg_counts: list[int] = []
 
-        def fake_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120) -> dict:
+        def fake_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120, **_retry_options) -> dict:
             captured_msg_counts.append(len(payload["messages"]))
             idx = call_index["i"]
             call_index["i"] += 1
@@ -480,7 +480,7 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
         ]
         ds_idx = {"i": 0}
 
-        def fake_ds_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120) -> dict:
+        def fake_ds_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120, **_retry_options) -> dict:
             seen_models.append(payload["model"])
             if ds_idx["i"] == 1:
                 has_rc = any("reasoning_content" in m for m in payload["messages"])
@@ -870,7 +870,7 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
 
         seen_judge_prompts: list[str] = []
 
-        def fake_judge_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120) -> dict:
+        def fake_judge_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120, **_retry_options) -> dict:
             user_msg = next(m["content"] for m in reversed(payload["messages"]) if m.get("role") == "user")
             seen_judge_prompts.append(user_msg)
             # Identify which blind candidate produced the natural prose without knowing model names
@@ -1025,7 +1025,7 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
         ]
         idx = {"i": 0}
 
-        def fake_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120) -> dict:
+        def fake_chat(_base_url: str, _api_key: str, payload: dict, timeout_seconds: int = 120, **_retry_options) -> dict:
             seen_payloads.append(json.loads(json.dumps(payload)))
             resp = turns[idx["i"]]
             idx["i"] += 1

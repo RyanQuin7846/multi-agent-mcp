@@ -134,7 +134,7 @@ class TestDeepSeekTelemetryAndCny(unittest.TestCase):
     def _run(self, usages: list[dict], model: str = "deepseek-flash") -> WorkerResult:
         replies = iter(usages)
 
-        def fake_chat(base_url, api_key, payload, timeout_seconds=None):  # noqa: ANN001
+        def fake_chat(base_url, api_key, payload, timeout_seconds=None, **_retry_options):  # noqa: ANN001
             return {"choices": [{"message": {"role": "assistant", "content": "done"}}], "usage": next(replies)}
 
         with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ", {"DEEPSEEK_API_KEY": "k"}), \
@@ -165,7 +165,7 @@ class TestDeepSeekTelemetryAndCny(unittest.TestCase):
         cancel = threading.Event()
         calls = {"n": 0}
 
-        def fake_chat(base_url, api_key, payload, timeout_seconds=None):  # noqa: ANN001
+        def fake_chat(base_url, api_key, payload, timeout_seconds=None, **_retry_options):  # noqa: ANN001
             calls["n"] += 1
             cancel.set()  # cancel right after the first response is accounted
             return {"choices": [{"message": {"role": "assistant", "content": "x", "tool_calls": [

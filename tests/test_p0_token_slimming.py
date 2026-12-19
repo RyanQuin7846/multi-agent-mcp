@@ -92,7 +92,7 @@ class TestDeepSeekWorkerFixes(unittest.TestCase):
         payloads: list[dict] = []
         replies = iter(usages)
 
-        def fake_chat(base_url, api_key, payload, timeout_seconds=None):  # noqa: ANN001
+        def fake_chat(base_url, api_key, payload, timeout_seconds=None, **_retry_options):  # noqa: ANN001
             payloads.append(dict(payload))
             return {"choices": [{"message": {"role": "assistant", "content": "done"}}], "usage": next(replies)}
 
