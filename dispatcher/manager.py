@@ -63,19 +63,26 @@ _PRIVATE_KEY_BLOCK = re.compile(
     rf"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?(?:(?P<end>{_PRIVATE_KEY_END.pattern})|\Z)",
     re.DOTALL,
 )
+_PRIVATE_KEY_LOG_LINE_LIMIT = 128
+_CREDENTIAL_NAME = r"[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)"
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?<![\w-])(?P<assignment>(?:[A-Z_][A-Z0-9_]*_)?(?:API_KEY|TOKEN|SECRET|PASSWORD)[ \t]*=[ \t]*)"
-    r"""(?:(?P<quote>\\\"|["'])[^\r\n]*?(?:(?P<close>(?P=quote))|(?=\r?$))|[^\s"'`;&|<>]+)""",
-    re.MULTILINE,
+    rf"""(?P<assignment>(?:(?<![\w-]){_CREDENTIAL_NAME}[ \t]*=[ \t]*|
+           (?P<name_quote>\\?"){_CREDENTIAL_NAME}(?P=name_quote)\s*:\s*(?=\\?")))"""
+    r"""(?:(?P<quote>\\?["'])
+           (?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))*
+           (?:(?P<close>(?P=quote))|\\?(?=\r?$))|
+           [^\s"'`;&|<>]+)""",
+    re.IGNORECASE | re.MULTILINE | re.VERBOSE,
 )
-_API_KEY = re.compile(r"(?<![\w-])(?:sk-|ghp_|xoxb-)[A-Za-z0-9_-]{20,}")
+# Require a long contiguous segment for sk- to avoid matching hyphenated names.
+_API_KEY = re.compile(r"(?<![\w-])(?:sk-(?=[A-Za-z0-9_-]*[A-Za-z0-9_]{20})|ghp_|xoxb-)[A-Za-z0-9_-]{20,}")
 _BEARER_TOKEN = re.compile(
     r"(?P<prefix>\b(?i:Bearer)[ \t]+)(?=[A-Za-z0-9._~+/-]*[0-9_~+/-]|\w+\.\w)"
     r"[A-Za-z0-9._~+/-]{19,}[A-Za-z0-9_~+/-]=*"
 )
 
 
-def _redact_credentials(text: str, open_private_keys: set[str] | None = None) -> str:
+def _redact_credentials(text: str, open_private_keys: dict[str, int] | None = None) -> str:
     """Redact credentials before persistence, tracking private keys across log callbacks."""
     stream = ""
     if open_private_keys is not None:
@@ -84,8 +91,13 @@ def _redact_credentials(text: str, open_private_keys: set[str] | None = None) ->
         if stream in open_private_keys:
             end = _PRIVATE_KEY_END.search(text)
             if end is None:
+                remaining = open_private_keys[stream] - (text.count("\n") + 1)
+                if remaining > 0:
+                    open_private_keys[stream] = remaining
+                else:
+                    del open_private_keys[stream]
                 return ""
-            open_private_keys.remove(stream)
+            del open_private_keys[stream]
             text = text[end.end():]
             if not text.strip():
                 return ""
@@ -94,7 +106,7 @@ def _redact_credentials(text: str, open_private_keys: set[str] | None = None) ->
 
     def replace_private_key(match: re.Match[str]) -> str:
         if open_private_keys is not None and match["end"] is None:
-            open_private_keys.add(stream)
+            open_private_keys[stream] = _PRIVATE_KEY_LOG_LINE_LIMIT
         return "[REDACTED:private-key]"
 
     def replace_assignment(match: re.Match[str]) -> str:
@@ -811,7 +823,7 @@ class DispatchManager:
                     self._cancel_events[task_id] = cancel_event
 
         log_lock = threading.Lock()
-        open_private_keys: set[str] = set()
+        open_private_keys: dict[str, int] = {}
 
         def _on_log(line: str) -> None:
             # A failing log sink must never break the worker's stdout/stderr pump.

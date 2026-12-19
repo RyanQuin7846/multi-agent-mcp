@@ -78,6 +78,43 @@ class DeepSeekRetryTests(unittest.TestCase):
         self.assertLessEqual(urlopen.call_args.kwargs['timeout'], 1)
         wait.assert_not_called()
 
+    def test_retry_after_over_30_seconds_skips_retry(self):
+        with mock.patch.object(self.cancel, 'wait') as wait:
+            result, urlopen = self.run_worker([self.http_error(429, {'Retry-After': '31'})])
+        self.assertIn('HTTP 429', result.error)
+        urlopen.assert_called_once()
+        wait.assert_not_called()
+
+    def test_invalid_retry_after_uses_default_backoff(self):
+        with mock.patch.object(self.cancel, 'wait', return_value=False) as wait:
+            result, urlopen = self.run_worker([
+                self.http_error(429, {'Retry-After': 'not a date'}), self.http_error(401),
+            ])
+        self.assertIn('HTTP 401', result.error)
+        self.assertEqual(urlopen.call_count, 2)
+        wait.assert_called_once_with(0.5)
+
+    def test_cancel_before_loop_prevents_request_and_backoff(self):
+        self.cancel.set()
+        with (
+            mock.patch.object(self.cancel, 'wait') as wait,
+            mock.patch.object(worker.urllib.request, 'urlopen') as urlopen,
+            self.assertRaisesRegex(RuntimeError, 'cancelled'),
+        ):
+            worker._chat_completion(worker.DEFAULT_BASE_URL, 'synthetic', {}, cancel_event=self.cancel)
+        urlopen.assert_not_called()
+        wait.assert_not_called()
+
+    def test_server_error_then_timeout_consumes_shared_retry_budget(self):
+        with mock.patch.object(self.cancel, 'wait', return_value=False) as wait:
+            result, urlopen = self.run_worker([
+                self.http_error(503), TimeoutError(), self.http_error(503),
+            ])
+        self.assertIn('HTTP 503', result.error)
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual(wait.call_args_list, [mock.call(0.5), mock.call(1.0)])
+        self.assertEqual(result.usage['steps'], 0)
+
     def test_timeout_allows_only_one_replay(self):
         with mock.patch.object(self.cancel, 'wait', return_value=False):
             result, urlopen = self.run_worker([TimeoutError(), TimeoutError()])

@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import UTC
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -612,8 +612,8 @@ def _retry_after_seconds(value: str | None) -> float | None:
             return float(value)
         retry_at = parsedate_to_datetime(value)
         if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=UTC)
-        return max(0.0, retry_at.timestamp() - time.time())
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -841,6 +841,7 @@ def run_deepseek_task(
             resp = _chat_completion(base_url, api_key, payload, deadline=deadline, cancel_event=cancel_event)
         except Exception as exc:  # noqa: BLE001
             return _fail(_stop_reason() or str(exc))
+        # Failed attempts, including potentially billable timeouts, have no reported usage to count.
         # Account the response we already paid for BEFORE honouring a timeout/cancel that arrived meanwhile.
         usage_totals["steps"] = step
         step_usage = resp.get("usage") or {}

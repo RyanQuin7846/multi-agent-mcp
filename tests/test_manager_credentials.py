@@ -57,3 +57,35 @@ class CredentialRedactionTests(unittest.TestCase):
             "[REDACTED:private-key]\n"
             "Use sk-short or read about Bearer AuthenticationRequired."
         ))
+
+    def test_redacts_assignments_and_json_fields_case_insensitively(self):
+        samples = {
+            'AWS_SECRET_ACCESS_KEY=synthetic': 'AWS_SECRET_ACCESS_KEY=[REDACTED:env]',
+            'SECRET_KEY=synthetic': 'SECRET_KEY=[REDACTED:env]',
+            'PRIVATE_KEY=synthetic': 'PRIVATE_KEY=[REDACTED:env]',
+            'password=synthetic': 'password=[REDACTED:env]',
+            'api_key=synthetic': 'api_key=[REDACTED:env]',
+            '{"token": "synthetic", "note": "ready"}': '{"token": "[REDACTED:env]", "note": "ready"}',
+            r'{"Password":"pass\"word", "note":"ready"}': '{"Password":"[REDACTED:env]", "note":"ready"}',
+            r'{\"ToKeN\": \"synthetic\"}': r'{\"ToKeN\": \"[REDACTED:env]\"}',
+        }
+        for text, expected in samples.items():
+            with self.subTest(text=text):
+                self.assertEqual(manager._redact_credentials(text), expected)
+
+    def test_preserves_ordinary_words_and_hyphenated_identifiers(self):
+        text = 'token limit, monkey, password is wrong, "token" count, sk-learn-pipeline-transformers'
+        self.assertEqual(manager._redact_credentials(text), text)
+        self.assertEqual(
+            manager._redact_credentials("sk-proj-AbCd0123EfGh4567IjKl8901-AnOtherPart"),
+            "[REDACTED:api-key]",
+        )
+
+    def test_recovers_logging_after_unterminated_private_key(self):
+        open_keys = {}
+        redact = manager._redact_credentials
+        self.assertEqual(redact("[out] -----BEGIN PRIVATE KEY-----", open_keys), "[out] [REDACTED:private-key]")
+        self.assertEqual(redact("[err] other stream", open_keys), "[err] other stream")
+        for _ in range(manager._PRIVATE_KEY_LOG_LINE_LIMIT):
+            self.assertEqual(redact("[out] synthetic key body", open_keys), "")
+        self.assertEqual(redact("[out] normal logging resumes", open_keys), "[out] normal logging resumes")

@@ -477,14 +477,36 @@ class TestBenchmarkUsageAndQuota(unittest.TestCase):
         self.assertEqual([d["working_dir"] for d in disp.dispatched[:2]], [str(self.ws.resolve())] * 2)
         self.assertEqual([d["sandbox_mode"] for d in disp.dispatched[:2]], ["read-only"] * 2)
 
+    def test_rejects_candidate_directories_outside_benchmark_root(self) -> None:
+        disp = _BenchDispatcher()
+        outside = self.base / "outside"
+        outside.mkdir()
+        for raw_dir in ("../outside", str(outside.resolve())):
+            candidates = [{"worker": "claude"}, {"worker": "codex", "working_dir": raw_dir}]
+            with self.subTest(raw_dir=raw_dir), self.assertRaisesRegex(ValueError, "within the benchmark working_dir"):
+                self._start(disp, candidates, sandbox_mode="read-only")
+        self.assertEqual(disp.dispatched, [])
+
+    def test_write_mode_rejects_nested_candidate_directories(self) -> None:
+        disp = _BenchDispatcher()
+        (self.ws / "parent" / "child").mkdir(parents=True)
+        candidates = [
+            {"worker": "claude", "working_dir": "parent"},
+            {"worker": "codex", "working_dir": "parent/child"},
+        ]
+        for order in (candidates, candidates[::-1]):
+            with self.subTest(order=order), self.assertRaisesRegex(ValueError, "directories overlap"):
+                self._start(disp, order, sandbox_mode="workspace-write")
+        self.assertEqual(disp.dispatched, [])
+
     def test_write_mode_dispatches_independent_candidate_directories(self) -> None:
         disp = _BenchDispatcher()
-        first, second = self.base / "first", self.base / "second"
+        first, second = self.ws / "first", self.ws / "second"
         first.mkdir()
         second.mkdir()
         mgr, view = self._start(disp, [
             {"worker": "claude", "working_dir": str(first)},
-            {"worker": "codex", "working_dir": "../second"},
+            {"worker": "codex", "working_dir": "second"},
         ], sandbox_mode="workspace-write")
         rec = self._wait(mgr, view["benchmark_id"])
         self.assertEqual(rec["status"], "completed", rec.get("error"))
@@ -574,11 +596,14 @@ class TestBenchmarkUsageAndQuota(unittest.TestCase):
         mgr, view = self._start(_BenchDispatcher(quota_service=svc), judge_worker="codex")
         self.assertEqual(self._wait(mgr, view["benchmark_id"])["status"], "completed")
 
-    def test_server_schema_exposes_confirm_flag(self) -> None:
+    def test_server_schema_exposes_confirm_flag_and_candidate_working_dir(self) -> None:
         srv = server_mod.build_server(state_dir=self.base / "srv", compact_mode=False)
         tools = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
         schema = next(t for t in tools if t["name"] == "blind_benchmark")["inputSchema"]
         self.assertEqual(schema["properties"]["confirm_critical_quota"]["type"], "boolean")
+        candidate_schema = schema["properties"]["candidates"]["items"]
+        self.assertEqual(candidate_schema["properties"]["working_dir"]["type"], "string")
+        self.assertNotIn("working_dir", candidate_schema["required"])
 
 
 if __name__ == "__main__":

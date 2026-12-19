@@ -988,7 +988,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "Identical task prompt sent to all blind candidates."},
-                "working_dir": {"type": "string", "description": "Absolute directory where candidates read context."},
+                "working_dir": {"type": "string", "description": "Absolute root directory for all candidate workspaces."},
                 "category": {
                     "type": "string",
                     "description": (
@@ -1007,7 +1007,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     "type": "array",
                     "description": (
                         "Optional list of 2-6 candidate specs (default: claude medium, codex medium, deepseek medium). "
-                        "Each item: {worker: 'claude'|'codex'|'deepseek', model?: string, reasoning_effort?: string}."
+                        "Each item can override the model, reasoning effort, and working directory."
                     ),
                     "items": {
                         "type": "object",
@@ -1015,6 +1015,10 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                             "worker": {"type": "string", "enum": ["claude", "codex", "deepseek"]},
                             "model": {"type": "string"},
                             "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
+                            "working_dir": {
+                                "type": "string",
+                                "description": "Directory within the benchmark root, relative to it or absolute. Defaults to the root.",
+                            },
                         },
                         "required": ["worker"],
                     },
@@ -1038,7 +1042,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "sandbox_mode": {
                     "type": "string",
                     "enum": ["read-only", "workspace-write", "full-access"],
-                    "description": "Sandbox mode for candidates (default 'read-only' to avoid file conflicts).",
+                    "description": "Defaults to read-only. Write modes require non-overlapping candidate directories.",
                 },
                 "wait_seconds": {
                     "type": "integer",

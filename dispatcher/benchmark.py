@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -517,6 +518,8 @@ class BenchmarkManager:
                 if not isinstance(raw_dir, str) or not raw_dir.strip():
                     raise ValueError(f"Candidate #{idx + 1} working_dir must be a non-empty path.")
                 candidate_dir = (cwd / raw_dir).resolve()
+                if not candidate_dir.is_relative_to(cwd):
+                    raise ValueError(f"Candidate #{idx + 1} working_dir must be within the benchmark working_dir: {cwd}")
                 if not candidate_dir.is_dir():
                     raise ValueError(f"Candidate #{idx + 1} working_dir is not a directory: {candidate_dir}")
             cand_entry = {
@@ -528,11 +531,13 @@ class BenchmarkManager:
             }
             norm_candidates.append(cand_entry)
 
-        if sandbox_mode != "read-only" and len({Path(c["working_dir"]) for c in norm_candidates}) < len(norm_candidates):
-            raise ValueError(
-                "Blind benchmark candidates share a working_dir. Use read-only or set a separate "
-                "worktree as working_dir for each candidate."
-            )
+        if sandbox_mode != "read-only":
+            candidate_dirs = [Path(c["working_dir"]) for c in norm_candidates]
+            if any(a.is_relative_to(b) or b.is_relative_to(a) for a, b in combinations(candidate_dirs, 2)):
+                raise ValueError(
+                    "Blind benchmark candidate working directories overlap. Use read-only or set a separate "
+                    "worktree under the benchmark working_dir for each candidate."
+                )
 
         # Benchmarks run with auto_downgrade=False (fair comparison), so refuse to silently burn CRITICAL quota.
         if not confirm_critical_quota:

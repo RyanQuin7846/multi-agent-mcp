@@ -80,7 +80,7 @@ magent --json doctor
 | `agent_doctor`、`get_quotas` | 检查运行环境和执行器配置，或查询带缓存的额度和 DeepSeek 余额。 |
 | `worktree_create`、`worktree_diff`、`worktree_cleanup` | 创建独立 Git 工作树、检查改动，并在结束后移除工作树。 |
 | `dispatch_task`、`check_task`、`revise_task`、`cancel_task` | 派发任务、检查单个任务或批量等待、向可恢复的执行器会话发送反馈，或取消运行中的任务。 |
-| `blind_benchmark`、`check_benchmark` | 在同一提示词下对执行器配置进行匿名盲评，随后查看结果或分类排名。 |
+| `blind_benchmark`、`check_benchmark` | 在同一提示词下对执行器配置进行匿名盲评，随后查看结果或分类排名。候选的 `working_dir` 解析后必须位于盲测根目录内，写入模式要求候选目录互不重叠。 |
 | `open_monitor` | 在 Antigravity 中打开 Agent Monitor。 |
 
 Agent Monitor 另用四个应用专用工具处理快照、任务详情、盲测详情和取消操作。在服务端环境中设置 `MULTI_AGENT_COMPACT_MODE=1` 会缩短工具定义并禁用监控工具，包括 `open_monitor`。[MCP 工具定义](server.py)

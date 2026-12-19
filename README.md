@@ -80,7 +80,7 @@ magent --json doctor
 | `agent_doctor`, `get_quotas` | Check environment and worker setup, or fetch quotas and DeepSeek balance with caching. |
 | `worktree_create`, `worktree_diff`, `worktree_cleanup` | Create an isolated Git worktree, inspect changes, and remove the worktree when finished. |
 | `dispatch_task`, `check_task`, `revise_task`, `cancel_task` | Start work, check one task or wait on a batch, send feedback to a resumable worker session, or cancel a running task. |
-| `blind_benchmark`, `check_benchmark` | Compare worker configurations on one prompt with blind judging, then retrieve results or category rankings. |
+| `blind_benchmark`, `check_benchmark` | Compare worker configurations on one prompt with blind judging, then retrieve results or category rankings. Candidate `working_dir` values must resolve within the benchmark root. Write modes require non-overlapping candidate directories. |
 | `open_monitor` | Open Agent Monitor in Antigravity. |
 
 Agent Monitor also uses four app-only tools for snapshots, task details, benchmark details, and cancellation. Setting `MULTI_AGENT_COMPACT_MODE=1` in the server's environment shortens tool schemas and disables the monitor tools, including `open_monitor`. [MCP tool definitions](server.py)
