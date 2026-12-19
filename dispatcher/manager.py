@@ -655,8 +655,8 @@ class DispatchManager:
         round_partial = bool(updates.pop("round_usage_partial", False))
         round_elapsed = updates.pop("round_elapsed", None)
         with self._lock:
-            is_current = self._active_rounds.get(task_id) == round_no
-            if is_current:
+            active_round = self._active_rounds.get(task_id)
+            if active_round == round_no:
                 try:
                     if has_acct:
                         updates.update(
@@ -669,6 +669,7 @@ class DispatchManager:
                     done_event.set()
                 return True
         done_event.set()
+        logger.debug("Skipping final state for task %s round %s (active round: %s)", task_id, round_no, active_round)
         return False
 
     def _accumulate_round(
@@ -820,7 +821,6 @@ class DispatchManager:
                     res = WorkerResult(ok=False, output="", error=f"Unknown worker: {worker}")
 
                 elapsed = round(time.monotonic() - started, 2)
-                git_files = _git_status_files(cwd)
                 status = "cancelled" if cancel_event.is_set() else ("completed" if res.ok else "failed")
                 quota_after = None
                 if self.quota_service is not None:
@@ -828,7 +828,7 @@ class DispatchManager:
                         quota_after = extract_worker_quota_point(self.quota_service.get_cached_quotas(), worker)
                     except Exception:  # noqa: BLE001 - a quota probe failure must never fail a finished task
                         quota_after = None
-                self._finish_round_if_current(
+                if not self._finish_round_if_current(
                     task_id,
                     round_no,
                     done_event,
@@ -840,14 +840,9 @@ class DispatchManager:
                     round_usage_partial=bool(getattr(res, "usage_partial", False)),
                     round_elapsed=elapsed,
                     quota_after=quota_after,
-                    git_status=git_files,
                     files_touched=res.files_touched,
-                )
-                if self.quota_service is not None:
-                    try:
-                        self.quota_service.trigger_background_refresh()
-                    except Exception:  # noqa: BLE001 - runs AFTER the round was persisted; never flip its status
-                        pass
+                ):
+                    return
             except Exception as exc:  # noqa: BLE001
                 elapsed = round(time.monotonic() - started, 2)
                 try:
@@ -861,7 +856,24 @@ class DispatchManager:
                         round_elapsed=elapsed,
                     )
                 except Exception:  # noqa: BLE001
-                    pass
+                    logger.warning("Failed to persist failure for task %s round %s", task_id, round_no, exc_info=True)
+            else:
+                try:
+                    git_files = _git_status_files(cwd)
+                    current = self.store.get_task(task_id)
+                    if current and current.get("git_status") != git_files:
+                        with self._lock_worktree_state():
+                            # A revision may have started on this or another server during the Git probe.
+                            current = self.store.get_task(task_id)
+                            if self._is_current_round(task_id, round_no) and current and current.get("rounds") == round_no:
+                                self.store.update_task(task_id, git_status=git_files)
+                except Exception:  # noqa: BLE001 - supplemental data must never change the final status
+                    logger.warning("Failed to update Git status for task %s round %s", task_id, round_no, exc_info=True)
+                if self.quota_service is not None:
+                    try:
+                        self.quota_service.trigger_background_refresh()
+                    except Exception:  # noqa: BLE001 - runs AFTER the round was persisted; never flip its status
+                        pass
             finally:
                 done_event.set()
 

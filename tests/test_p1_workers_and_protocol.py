@@ -207,6 +207,7 @@ class ProcessTests(TempCase):
                 kill.return_value.returncode = outcome
                 base._terminate_process_tree(proc)
                 self.assertEqual(kill.call_args.args[0], ["taskkill", "/F", "/T", "/PID", "123"])
+                self.assertEqual(kill.call_args.kwargs["stdin"], subprocess.DEVNULL)
                 self.assertEqual(proc.kill.called, outcome != 0)
                 proc.wait.assert_called_once_with(timeout=3)
 

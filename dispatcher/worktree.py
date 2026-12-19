@@ -17,6 +17,7 @@ def _run_git(args: list[str], cwd: Path, *, timeout: float | None = None) -> sub
         cwd=str(cwd),
         env=build_sanitized_subprocess_env({"GIT_CONFIG_NOSYSTEM": "1"}),
         timeout=timeout,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",

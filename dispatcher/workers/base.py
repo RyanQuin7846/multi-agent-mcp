@@ -492,6 +492,7 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
         if os.name == "nt":
             result = subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
                 timeout=3,

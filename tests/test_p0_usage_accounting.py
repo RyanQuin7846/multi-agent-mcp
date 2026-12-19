@@ -284,6 +284,9 @@ class TestMultiRoundAccumulation(unittest.TestCase):
         self.ws = Path(self.tmp.name) / "ws"
         self.ws.mkdir()
         self.mgr = DispatchManager(self.state)
+        git_status = mock.patch.object(manager_mod, "_git_status_files", return_value=[])
+        git_status.start()
+        self.addCleanup(git_status.stop)
 
     def _round(self, results: list, action: str = "dispatch", **kw):
         seq = iter(results)
@@ -352,6 +355,39 @@ class TestMultiRoundAccumulation(unittest.TestCase):
         self.assertGreater(t2["elapsed_seconds"], t["elapsed_seconds"])
         self.assertEqual(len(t2["elapsed_by_round"]), 3)
         self.assertEqual(t2["rounds"], 3)
+
+    def test_round_is_persisted_and_signalled_before_git_status_returns(self) -> None:
+        git_started = threading.Event()
+        release_git = threading.Event()
+        worker_thread = None
+
+        def blocked_git(_cwd):
+            nonlocal worker_thread
+            worker_thread = threading.current_thread()
+            git_started.set()
+            release_git.wait(10)
+            return ["M example.py"]
+
+        result = WorkerResult(ok=True, output="done", session_id="s", usage={"output_tokens": 5})
+        with (
+            mock.patch.object(manager_mod, "run_claude_task", return_value=result),
+            mock.patch.object(manager_mod, "_git_status_files", side_effect=blocked_git),
+        ):
+            view = self.mgr.dispatch_task("claude", "do it", str(self.ws), wait_seconds=0)
+            task_id = view["task_id"]
+            try:
+                self.assertTrue(git_started.wait(5))
+                self.assertTrue(self.mgr._events[task_id].is_set())
+                persisted = TaskStore(self.state).get_task(task_id)
+                self.assertEqual(persisted["status"], "completed")
+                self.assertEqual(persisted["output"], "done")
+                self.assertEqual(persisted["usage"]["output_tokens"], 5)
+                self.assertEqual(persisted["git_status"], [])
+            finally:
+                release_git.set()
+                if worker_thread is not None:
+                    worker_thread.join(5)
+            self.assertEqual(TaskStore(self.state).get_task(task_id)["git_status"], ["M example.py"])
 
     def test_partial_round_sets_flag_and_adds_lower_bound(self) -> None:
         tid = self._round([WorkerResult(ok=True, output="a", session_id="s", usage=_claude_usage(1, 0, 0, 1, 0.1, 1))])["task_id"]

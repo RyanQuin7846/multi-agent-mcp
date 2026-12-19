@@ -183,6 +183,9 @@ class TestBoardInit(MagentCliTestCase):
         self.assertIn("用户原话", text)
         self.assertIn("目标契约", text)
         self.assertIn("冻结契约与所有权", text)
+        self.assertIn("## 当前状态与下一步", text)
+        self.assertIn("- 当前状态：待填", text)
+        self.assertIn("- 下一步：待填", text)
         self.assertIn("会议室对齐记录", text)
         for stale in ("第一刀", "第二刀", "第三刀"):
             self.assertNotIn(stale, text)
@@ -209,6 +212,7 @@ class TestBoardAppend(MagentCliTestCase):
     def test_append_writes_role_timestamp_line(self) -> None:
         repo = self.make_repo()
         self.init_board(repo)
+        before = self.board_path(repo).read_text(encoding="utf-8")
         res, payload = run_json(
             "board", "append", "--repo", str(repo), "--owner", "codex", "--text", "契约已冻结", "--json"
         )
@@ -216,6 +220,7 @@ class TestBoardAppend(MagentCliTestCase):
         self.assertRegex(payload["line"], r"^\[codex\]\[\d{4} \d{2}:\d{2}\] 契约已冻结$")
         self.assertEqual(payload["chars"], len("契约已冻结"))
         text = self.board_path(repo).read_text(encoding="utf-8")
+        self.assertEqual(text, before + payload["line"] + "\n")
         self.assertEqual(text.rstrip("\n").splitlines()[-1], payload["line"])
 
     def test_append_accepts_exactly_200_chars(self) -> None:

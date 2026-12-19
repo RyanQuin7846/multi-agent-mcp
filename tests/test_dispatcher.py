@@ -28,6 +28,11 @@ class TestMultiAgentMCP(unittest.TestCase):
         self.state_dir = self.base / "state"
         self.workspace = self.base / "workspace"
         self.workspace.mkdir(parents=True, exist_ok=True)
+        # The post-finish Git probe is covered separately. Avoid holding the
+        # temporary workspace open after these tests observe task completion.
+        git_status = mock.patch("dispatcher.manager._git_status_files", return_value=[])
+        git_status.start()
+        self.addCleanup(git_status.stop)
         # Hermetic: ambient model/effort env vars of the developer machine must not leak into default-model tests.
         self._env_patch = mock.patch.dict(os.environ)
         self._env_patch.start()

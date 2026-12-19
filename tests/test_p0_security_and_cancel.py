@@ -89,6 +89,7 @@ class GitBoundaryTests(unittest.TestCase):
             for option in ("core.fsmonitor=", "core.hooksPath=", "core.attributesFile="):
                 self.assertIn(("-c", option), list(zip(cmd, cmd[1:])))
             self.assertEqual(call.kwargs["env"]["GIT_CONFIG_NOSYSTEM"], "1")
+            self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
         self.assertEqual(run.call_args.kwargs["timeout"], 5)
 
 
@@ -111,6 +112,9 @@ class CancellationTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.mgr = manager.DispatchManager(self.root / "state")
         self.cancel = threading.Event()
+        git_status = mock.patch.object(manager, "_git_status_files", return_value=[])
+        git_status.start()
+        self.addCleanup(git_status.stop)
         env = mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-only"})
         env.start()
         self.addCleanup(env.stop)

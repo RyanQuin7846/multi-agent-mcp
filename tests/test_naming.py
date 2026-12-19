@@ -189,6 +189,9 @@ class DispatchNamingIntegrationTests(unittest.TestCase):
         self.state_dir = self.root / ".state"
         self.workspace = self.root / "multi-agent-mcp"
         self.workspace.mkdir(parents=True, exist_ok=True)
+        git_status = mock.patch.object(manager_mod, "_git_status_files", return_value=[])
+        git_status.start()
+        self.addCleanup(git_status.stop)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
