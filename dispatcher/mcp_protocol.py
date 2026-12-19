@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 
 SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
+_SUPPORTED_PROTOCOL_VERSIONS = (SUPPORTED_PROTOCOL_VERSION,)
 _STDERR_LOCK = threading.Lock()
 
 
@@ -117,7 +118,11 @@ class StdioMCPServer:
 
         try:
             if method == "initialize":
-                client_version = params.get("protocolVersion") or SUPPORTED_PROTOCOL_VERSION
+                client_version = params.get("protocolVersion")
+                # Fall back to our latest supported version, as recommended by MCP.
+                protocol_version = SUPPORTED_PROTOCOL_VERSION
+                if client_version in _SUPPORTED_PROTOCOL_VERSIONS:
+                    protocol_version = client_version
                 capabilities: dict[str, Any] = {
                     "tools": {"listChanged": False},
                 }
@@ -126,7 +131,7 @@ class StdioMCPServer:
                 return self._ok(
                     req_id,
                     {
-                        "protocolVersion": client_version,
+                        "protocolVersion": protocol_version,
                         "capabilities": capabilities,
                         "serverInfo": {
                             "name": self.name,

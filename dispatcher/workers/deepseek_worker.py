@@ -6,6 +6,7 @@ import codecs
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -13,6 +14,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,9 @@ DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_REASONER_MODEL = "deepseek-reasoner"
 DEFAULT_MAX_STEPS = 40
 REQUEST_TIMEOUT = 120
+# Two retries absorb short outages without letting one completion dominate the task budget.
+_MAX_REQUEST_RETRIES = 2
+_MAX_RETRY_AFTER_SECONDS = 30
 HIGH_EFFORTS = {"high", "xhigh", "max"}
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
 DEFAULT_READ_FILE_MAX_CHARS = 14000
@@ -597,11 +603,29 @@ def _execute_tool(
         return f"Tool error ({name}): {exc}"
 
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            return float(value)
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _chat_completion(
     base_url: str,
     api_key: str,
     payload: dict[str, Any],
     timeout_seconds: int | float = REQUEST_TIMEOUT,
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -614,14 +638,55 @@ def _chat_completion(
             "Authorization": f"Bearer {api_key}",
         },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"DeepSeek API HTTP {exc.code}: {err_body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"DeepSeek API connection error: {exc.reason}") from exc
+    retried_timeout = False
+    for attempt in range(_MAX_REQUEST_RETRIES + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Task cancelled by user/orchestrator.")
+        request_timeout = timeout_seconds
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("DeepSeek task deadline reached.")
+            request_timeout = min(request_timeout, remaining)
+
+        retryable = attempt < _MAX_REQUEST_RETRIES
+        delay = 0.5 * 2**attempt
+        try:
+            with urllib.request.urlopen(req, timeout=request_timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                retryable = retryable and (exc.code == 429 or 500 <= exc.code < 600)
+                if retryable and exc.headers is not None:
+                    retry_after = _retry_after_seconds(exc.headers.get("Retry-After"))
+                    if retry_after is not None:
+                        delay = retry_after
+                        # Stop on long server backoffs instead of sending a request too soon.
+                        retryable = delay <= _MAX_RETRY_AFTER_SECONDS
+                message = f"DeepSeek API HTTP {exc.code}"
+                if not retryable:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(f"{message}: {err_body}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if isinstance(reason, TimeoutError):
+                message = f"DeepSeek API request timed out after {request_timeout:g}s."
+                # A timed-out POST may have been billed. Allow at most one replay.
+                retryable = retryable and not retried_timeout
+                retried_timeout = True
+            else:
+                message = f"DeepSeek API connection error: {reason}"
+                retryable = retryable and not isinstance(reason, ssl.SSLCertVerificationError)
+            if not retryable:
+                raise RuntimeError(message) from exc
+
+        if deadline is not None and delay >= deadline - time.monotonic():
+            raise RuntimeError(f"{message}. Retry delay exceeds the remaining task time.")
+        if cancel_event is not None:
+            if cancel_event.wait(delay):
+                raise RuntimeError("Task cancelled by user/orchestrator.")
+        else:
+            time.sleep(delay)
 
 
 def run_deepseek_task(
@@ -772,15 +837,11 @@ def run_deepseek_task(
             payload["tools"] = tools
             payload["tool_choice"] = "none" if is_final_step else "auto"
 
-        request_timeout: int | float = REQUEST_TIMEOUT
-        if deadline is not None:
-            request_timeout = min(REQUEST_TIMEOUT, max(1.0, deadline - time.monotonic()))
         try:
-            resp = _chat_completion(base_url, api_key, payload, timeout_seconds=request_timeout)
-        except TimeoutError:
-            return _fail(_stop_reason() or f"DeepSeek API request timed out after {request_timeout:g}s.")
+            resp = _chat_completion(base_url, api_key, payload, deadline=deadline, cancel_event=cancel_event)
         except Exception as exc:  # noqa: BLE001
             return _fail(_stop_reason() or str(exc))
+        # Failed attempts, including potentially billable timeouts, have no reported usage to count.
         # Account the response we already paid for BEFORE honouring a timeout/cancel that arrived meanwhile.
         usage_totals["steps"] = step
         step_usage = resp.get("usage") or {}

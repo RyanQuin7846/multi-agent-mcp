@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -118,6 +119,7 @@ class CancellationTests(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-only"})
         env.start()
         self.addCleanup(env.stop)
+        self.chat_completion = worker._chat_completion
         chat = mock.patch.object(worker, "_chat_completion")
         self.chat = chat.start()
         self.addCleanup(chat.stop)
@@ -133,13 +135,17 @@ class CancellationTests(unittest.TestCase):
         self.assertIn("timed out", result.error)
         self.chat.assert_not_called()
 
-    def test_request_timeout_has_a_clear_error_and_no_retry(self):
-        self.chat.side_effect = TimeoutError()
-        result = self.run_worker()
+    def test_request_timeout_has_a_clear_error_after_one_retry(self):
+        self.chat.side_effect = self.chat_completion
+        with (
+            mock.patch.object(self.cancel, "wait", return_value=False),
+            mock.patch.object(worker.urllib.request, "urlopen", side_effect=TimeoutError) as urlopen,
+        ):
+            result = self.run_worker()
         self.assertFalse(result.ok)
         self.assertIn("timed out", result.error)
         self.chat.assert_called_once()
-        self.assertEqual(self.chat.call_args.kwargs["timeout_seconds"], 120)
+        self.assertEqual([c.kwargs["timeout"] for c in urlopen.call_args_list], [120, 120])
 
     def test_cancel_during_http_prevents_all_tool_calls(self):
         def reply(*args, **kwargs):
@@ -170,16 +176,21 @@ class CancellationTests(unittest.TestCase):
         self.assertEqual(messages[-1]["tool_call_id"], "0")
 
     def test_request_timeout_shrinks_and_late_response_is_discarded(self):
-        with mock.patch.object(worker, "time") as clock:
+        self.chat.side_effect = self.chat_completion
+        with (
+            mock.patch.object(worker, "time") as clock,
+            mock.patch.object(worker.urllib.request, "urlopen") as urlopen,
+        ):
             clock.monotonic.return_value = 0
 
             def reply(*args, **kwargs):
                 clock.monotonic.return_value += 125
-                return tool_response(("list_files", {})) if self.chat.call_count == 1 else tool_response(WRITE)
+                response = tool_response(("list_files", {})) if urlopen.call_count == 1 else tool_response(WRITE)
+                return io.BytesIO(json.dumps(response).encode())
 
-            self.chat.side_effect = reply
+            urlopen.side_effect = reply
             result = self.run_worker(timeout_seconds=130)
-        self.assertEqual([c.kwargs["timeout_seconds"] for c in self.chat.call_args_list], [120, 5])
+        self.assertEqual([c.kwargs["timeout"] for c in urlopen.call_args_list], [120, 5])
         self.assertFalse(result.ok)
         self.assertIn("timed out", result.error)
         self.assertFalse((self.root / "output").exists())
@@ -192,7 +203,7 @@ class CancellationTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 5.5)
         self.assertFalse(result.ok)
         self.assertIn("timed out", result.error)
-        self.assertEqual(self.chat.call_args.kwargs["timeout_seconds"], 1.0)
+        self.assertLessEqual(self.chat.call_args.kwargs["deadline"], start + 0.6)
         self.chat.assert_called_once()
         self.assertFalse((self.root / "output").exists())
 
@@ -220,7 +231,7 @@ class CancellationTests(unittest.TestCase):
         self.assertTrue((self.root / "started").exists())
         self.assertEqual(cancelled, {"task_id": tid, "cancelled": True, "cancel_state": "done", "status": "cancelled"})
         self.assertFalse((self.root / "output").exists())
-        self.assertLessEqual(self.chat.call_args.kwargs["timeout_seconds"], 30)
+        self.assertIs(self.chat.call_args.kwargs["cancel_event"], self.mgr._cancel_events[tid])
         again = self.mgr.cancel_task(tid)
         self.assertFalse(again["cancelled"])
         self.assertEqual(again["cancel_state"], "none")

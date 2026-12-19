@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -511,13 +512,32 @@ class BenchmarkManager:
             eff_raw = str(c.get("reasoning_effort") or "").strip().lower() or None
             if eff_raw and eff_raw not in VALID_REASONING_EFFORTS:
                 raise ValueError(f"Candidate #{idx + 1} has unsupported reasoning_effort '{eff_raw}'.")
+            candidate_dir = cwd
+            if c.get("working_dir") is not None:
+                raw_dir = c["working_dir"]
+                if not isinstance(raw_dir, str) or not raw_dir.strip():
+                    raise ValueError(f"Candidate #{idx + 1} working_dir must be a non-empty path.")
+                candidate_dir = (cwd / raw_dir).resolve()
+                if not candidate_dir.is_relative_to(cwd):
+                    raise ValueError(f"Candidate #{idx + 1} working_dir must be within the benchmark working_dir: {cwd}")
+                if not candidate_dir.is_dir():
+                    raise ValueError(f"Candidate #{idx + 1} working_dir is not a directory: {candidate_dir}")
             cand_entry = {
                 "worker": w,
                 "model": m,
                 "reasoning_effort": eff_raw,
                 "profile": _candidate_profile_key({"worker": w, "model": m, "reasoning_effort": eff_raw}),
+                "working_dir": str(candidate_dir),
             }
             norm_candidates.append(cand_entry)
+
+        if sandbox_mode != "read-only":
+            candidate_dirs = [Path(c["working_dir"]) for c in norm_candidates]
+            if any(a.is_relative_to(b) or b.is_relative_to(a) for a, b in combinations(candidate_dirs, 2)):
+                raise ValueError(
+                    "Blind benchmark candidate working directories overlap. Use read-only or set a separate "
+                    "worktree under the benchmark working_dir for each candidate."
+                )
 
         # Benchmarks run with auto_downgrade=False (fair comparison), so refuse to silently burn CRITICAL quota.
         if not confirm_critical_quota:
@@ -586,7 +606,7 @@ class BenchmarkManager:
                     t_res = self.dispatcher.dispatch_task(
                         worker=cand["worker"],
                         prompt=prompt,
-                        working_dir=str(cwd),
+                        working_dir=cand["working_dir"],
                         sandbox_mode=sandbox_mode,
                         model=cand["model"],
                         reasoning_effort=cand["reasoning_effort"],
@@ -988,6 +1008,7 @@ class BenchmarkManager:
                     "worker": c.get("worker"),
                     "model": c.get("model"),
                     "reasoning_effort": c.get("reasoning_effort"),
+                    "working_dir": c.get("working_dir", rec.get("working_dir")),
                     "blind_label": c.get("blind_label"),
                     "task_id": c.get("task_id"),
                     "status": c.get("status"),

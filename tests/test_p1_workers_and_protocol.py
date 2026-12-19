@@ -308,14 +308,14 @@ class ProtocolTests(unittest.TestCase):
             def read(self, size=-1):
                 return super().read(min(size, 2))
 
-        first = '{"id":1,"method":"initialize","params":{"protocolVersion":"中文🚀"}}'.encode()
-        second = '{"id":2,"method":"initialize","params":{"protocolVersion":"版本"}}'.encode()
-        line = '{"id":3,"method":"initialize","params":{"protocolVersion":"行"}}\n'.encode()
+        first = '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"中文🚀"}}}'.encode()
+        second = '{"id":2,"method":"initialize","params":{"clientInfo":{"name":"版本"}}}'.encode()
+        line = '{"id":3,"method":"initialize","params":{"clientInfo":{"name":"行"}}}\n'.encode()
         data = self.frame(first) + self.frame(second) + line + self.frame(first)
         for stream in (io.TextIOWrapper(io.BytesIO(data)), ShortReads(data), io.StringIO(data.decode())):
             with self.subTest(stream=type(stream)), stream:
                 out, errors = self.serve(stream)
-                for expected_id, version in ((1, "中文🚀"), (2, "版本"), (3, "行"), (1, "中文🚀")):
+                for expected_id in (1, 2, 3, 1):
                     if expected_id == 3:
                         payload, out = out.split(b"\n", 1)
                     else:
@@ -324,9 +324,25 @@ class ProtocolTests(unittest.TestCase):
                         payload, out = out[:length], out[length:]
                     response = json.loads(payload)
                     self.assertEqual(response["id"], expected_id)
-                    self.assertEqual(response["result"]["protocolVersion"], version)
+                    self.assertEqual(response["result"]["serverInfo"]["name"], "测试")
                 self.assertFalse(out)
                 self.assertNotIn("Invalid", errors)
+
+    def test_initialize_negotiates_supported_version(self):
+        server = mcp_protocol.StdioMCPServer("test")
+        default = mcp_protocol.SUPPORTED_PROTOCOL_VERSION
+        for params in (
+            {"protocolVersion": default},
+            {"protocolVersion": "中文🚀"},
+            {},
+            {"protocolVersion": ""},
+            {"protocolVersion": None},
+            {"protocolVersion": 0},
+            {"protocolVersion": []},
+        ):
+            with self.subTest(params=params):
+                response = server.handle_message({"id": 1, "method": "initialize", "params": params})
+                self.assertEqual(response["result"]["protocolVersion"], default)
 
     def test_bad_frames_do_not_consume_following_messages(self):
         data = b"Content-Length: -1\n\n" + self.frame(b"\xff") + self.frame(b"{")
