@@ -71,6 +71,31 @@
 7. **替换前确认**：外部证据表明需要替换原定交付物或验收标准时，向 Team Lead 提交证据、当前缺口和替代方案，由 Team Lead 先向用户确认。等待期间继续推进可独立完成的工作，禁止静默替换或按替代标准宣告完成。
 ```
 
+### `[AC-n]` 验收编号示例（派单 / 汇报）
+
+派单传入 `acceptance` 时，服务端按序生成 `[AC-1]`..`[AC-n]` 清单并附于派单 prompt 尾部；未传 `acceptance` 时沿用上方第 4、5 条的文字写法，不要求编号。
+
+派单侧（写入第 4 条「验收标准」）：
+
+```text
+4. 验收标准：
+   - [AC-1] `python -m unittest tests.test_skill_rules -v` → 期望 exit 0，全部通过
+   - [AC-2] `git status --porcelain` → 仅限授权范围
+```
+
+Worker 汇报侧（写入第 5 条「验收证据」，逐条引用编号）：
+
+```text
+验收证据:
+- [AC-1] `python -m unittest tests.test_skill_rules -v` → exit 0，<通过数/失败断言原文>
+- [AC-2] 未执行（原因：<一句话>）
+```
+
+- 每条 `[AC-n]` 须在汇报中逐条出现；已执行的附 `exit <码>`，未执行写「未执行」并给原因。
+- 服务端 `ac_gate` 仅检查**格式完备性**（声明的编号是否全部被引用、是否附 exit 码或「未执行」）。它不运行命令、不证明命令真的通过；`ac_gate` 完备不等于「已验证」，汇报与白板不得据此写「已验证」。
+- 有「未执行」或部分通过时，状态行必须为 ⚠️（口径见 `AGENTS.md`），`ac_gate` 的提示不替代该判定。
+- Lead 签收时仍须实跑关键 `[AC-n]` 命令并核对 exit 码（`AGENTS.md` 第 7 条）。
+
 ### 派单 Harness 防作弊条款（按需并入派单 prompt 第 3~4 条）
 
 1. **基线不可退**：测试总数不得低于基线，且 `skipped=0`。
@@ -203,3 +228,26 @@
 一致性硬规矩：Worker 汇报 / 白板行 / 用户回复三处状态 emoji 必须一致；Lead 降级须在「遗留」写明原因；先 `magent board append` 再回复用户，保证用户所见与白板一致；证据只取 Lead 复跑的那一条命令，Worker 的 [阻塞]/[风险] 必须带进「遗留」，不得被 Lead 吞掉。
 
 换行硬规矩（1220 用户反馈修正）：用户回复中套模板时，字段行之间必须空一行（或整块用 ```text 代码块包裹），否则终端 markdown 会把相邻字段行合并成一段，破坏「一眼跳读」。
+
+---
+
+## 5. 工位预设（Presets）
+
+四个内置工位是**单次派单的建议默认值与文档约定**，单一事实源在代码 `dispatcher/presets.py`，查询入口是 `magent preset`。本阶段**不改 MCP tool schema**：`dispatch_task` 不接受 `role` 参数，预设不会自动展开，调用方仍需显式传 `worker`、`sandbox_mode` 等参数。沙箱与只读约束不做路径级程序强制，只作为派单约定。
+
+| 工位 | 默认执行器 | 档位 | 默认 `sandbox_mode` | 定位 |
+| --- | --- | --- | --- | --- |
+| `architect` | `claude` | S3 | `workspace-write` | 方案设计；约定把报告写入 `.agent/reports/` |
+| `implementer` | `codex` | S2 | `workspace-write` | 按授权范围实现改动，运行验收命令并报告 |
+| `reviewer` | `claude` | S2 | `read-only` | bad-cop 对抗审阅，只找可举证缺陷 |
+| `scout` | `deepseek` | S1 | `read-only` | 只读检索，汇报相关路径与证据 |
+
+- **模型与 effort 不写死在本文**：由 `magent preset show <role>` 按 quota 降级规则解析，随额度状态变化。
+- **`implementer` 默认 `workspace-write`**。Windows 下若按本 Skill 第五条需要 `full-access`，由调用方在 `dispatch_task` 显式传 `sandbox_mode="full-access"`；预设本身不默认 `full-access`。
+- **`reviewer` 的 bad-cop 序言**：默认实现有缺陷；只报可举证（`file:line` 或命令输出）的问题；无证据标 `GUESS`；建议与 `implementer` 使用不同来源的执行器。序言由 `magent preset show reviewer` 输出，调用方复制到派单 prompt 尾部，本阶段不自动注入。
+- **查询**（纯文本，无副作用）：
+  - `magent preset list`：列出四个工位的执行器、档位与沙箱。
+  - `magent preset show <role> [--json]`：输出该工位解析后的全部默认值（含模型、effort 与序言）。未知工位名退出码非 0。
+- **用户覆盖**：设置环境变量 `MULTI_AGENT_PRESETS_FILE` 指向 JSON 文件，键为内置工位名，值仅允许 `worker`、`tier`、`sandbox_mode`、`preamble` 四个字段，例如 `{"implementer": {"tier": "S1"}}`。
+  - 整份文件先整体校验，任一字段非法则**整份覆盖作废**并回退全部内置，输出 warning，不抛错；文件缺失或非 JSON 同样回退。
+  - **不可提权**：`reviewer` 与 `scout` 的 `sandbox_mode` 只能是 `read-only`；`architect` 与 `implementer` 只能是 `read-only` 或 `workspace-write`，`full-access` 只能由派单参数显式指定。覆盖文件把只读工位改为 `workspace-write` 即整体作废。

@@ -110,6 +110,14 @@ interface TaskItem {
   quota_guard?: QuotaGuard | null;
   cost_summary?: CostSummary | null;
   has_output?: boolean;
+  report?: {
+    conclusion?: string | null;
+    status?: string | null;
+    pending?: string | null;
+    conform?: boolean;
+  } | null;
+  report_conform?: boolean;
+  acked?: boolean;
   output_preview?: string | null;
   activity_preview?: string | null;
   recent_logs?: string[];
@@ -244,6 +252,7 @@ const app = new App({ name: 'Multi-Agent Monitor', version: '1.0.0' }, {});
 let latestSnapshot: MonitorSnapshot | null = null;
 let panelTab: 'tasks' | 'benchmarks' = 'tasks';
 let taskFilter: 'all' | 'running' | 'completed' | 'failed' = 'all';
+let taskLayout: 'list' | 'board' = 'list';
 let viewMode: 'auto' | 'compact' | 'full' = 'auto';
 let userToggledMode = false;
 let isRefreshing = false;
@@ -253,6 +262,17 @@ let selectedTaskId: string | null = null;
 let selectedTaskDetail: TaskDetail | null = null;
 let detailLoading = false;
 let detailError = '';
+interface TaskDiff {
+  task_id: string;
+  changed_file_count: number;
+  untracked_count: number;
+  diff_stat: string;
+  timed_out?: boolean;
+  error?: string | null;
+}
+let diffState: { loading?: boolean; result?: TaskDiff; error?: string } = {};
+const ackInFlight = new Set<string>();
+let ackError = '';
 let showRawLogs = false;
 let showRawOutput = false;
 let copyFeedback = '';
@@ -1175,6 +1195,48 @@ function renderBenchmarkDetailOverlay(): string {
   `;
 }
 
+// Keep the shared label searchable in the ASCII-escaped monitor bundle.
+const pendingLabel = String.raw`待裁决`;
+
+function renderTaskCardPreview(t: TaskItem): string {
+  const report = t.report;
+  const conclusion = report?.conclusion?.trim();
+  const pending = report?.pending?.trim();
+  const parts: string[] = [];
+  if (conclusion && (t.report_conform ?? report?.conform ?? true)) {
+    parts.push(
+      `<div class="task-preview task-preview-out">结论：${escapeHtml(conclusion)}</div>`,
+      `<div class="task-preview task-preview-out">状态：${escapeHtml(report?.status)}</div>`,
+    );
+  } else if (!t.error) {
+    const preview = getTaskPreviewText(t);
+    if (preview.text) {
+      parts.push(`<div class="task-preview ${preview.isOutput ? 'task-preview-out' : ''}">${escapeHtml(preview.text)}</div>`);
+    }
+  }
+  if (pending) {
+    parts.push(`<div class="banner" style="overflow-wrap:anywhere"><strong>${pendingLabel}：</strong>${escapeHtml(pending)}</div>`);
+  }
+  if (t.error) parts.push(`<div class="task-err">${escapeHtml(t.error)}</div>`);
+  return parts.join('');
+}
+
+const boardColumns = {
+  running: 'Running',
+  needs_decision: 'Needs Decision',
+  to_review: 'To Review',
+  done: 'Done',
+} as const;
+
+function taskBoardColumn(task: TaskItem): keyof typeof boardColumns {
+  if (task.status === 'running') return 'running';
+  if (task.report?.pending?.trim() || /⚠|❌/.test(task.report?.status ?? '') ||
+      ['failed', 'interrupted', 'cancelled'].includes(task.status)) {
+    return 'needs_decision';
+  }
+  return task.acked === true ? 'done' : 'to_review';
+}
+
 function renderTasksSection(
   tasks: TaskItem[],
   benchmarks: BenchmarkSummary[],
@@ -1191,8 +1253,9 @@ function renderTasksSection(
     return t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted';
   });
 
-  const rows = filtered.length
-    ? filtered
+  const board = taskLayout === 'board';
+  const renderRows = (items: TaskItem[]) => items.length
+    ? items
         .map((t) => {
           const isRunning = t.status === 'running';
           const statusBadge = renderStatusBadge(t.status, false);
@@ -1214,15 +1277,13 @@ function renderTasksSection(
               ? `<span class="badge badge-warn" title="${escapeHtml(t.quota_guard.message || '')}">低额度</span>`
               : '';
 
-          const preview = getTaskPreviewText(t);
-
           const workerAvatar = AVATARS[t.worker]
             ? `<img class="avatar-mini avatar-${escapeHtml(t.worker)}" src="${AVATARS[t.worker]}" alt="" />`
             : '';
 
           return `
             <div class="task-row task-clickable" data-open-task="${escapeHtml(t.task_id)}" role="button" tabindex="0" title="点击查看任务详情与完整返回">
-              <div class="task-top">
+              <div class="task-top"${board ? ' style="flex-direction:column;align-items:stretch;gap:4px"' : ''}>
                 <div class="task-left">
                   ${workerAvatar}
                   <span class="worker-tag worker-${escapeHtml(t.worker)}">${escapeHtml(t.worker)}</span>
@@ -1236,23 +1297,34 @@ function renderTasksSection(
                 </div>
               </div>
               <div class="task-meta">${escapeHtml(metaParts.join(' · '))}</div>
-              ${
-                t.error
-                  ? `<div class="task-err">${escapeHtml(t.error)}</div>`
-                  : preview.text
-                    ? `<div class="task-preview ${preview.isOutput ? 'task-preview-out' : ''}">${escapeHtml(preview.text)}</div>`
-                    : ''
-              }
+              ${renderTaskCardPreview(t)}
             </div>
           `;
         })
         .join('')
+    : board ? '<div class="empty-tasks">暂无任务</div>'
     : `<div class="empty-tasks">当前筛选下暂无派单任务。在对话里让 Gemini 调用 <code>dispatch_task</code> 即可在此实时查看。</div>`;
+
+  const rows = board
+    ? `<div id="task-board" style="display:grid;grid-template-columns:repeat(4,minmax(230px,1fr));gap:10px;overflow-x:auto;align-items:start">
+        ${Object.entries(boardColumns).map(([key, title]) => {
+          const items = filtered.filter((task) => taskBoardColumn(task) === key);
+          return `<section class="task-list" style="min-width:0;overflow-wrap:anywhere">
+            <div class="detail-sec-head"><h4>${escapeHtml(title)}</h4><span class="pill">${escapeHtml(items.length)}</span></div>
+            ${renderRows(items)}
+          </section>`;
+        }).join('')}
+      </div>`
+    : renderRows(filtered);
 
   return `
     <section class="tasks-panel">
       <header class="tasks-head">
         ${renderPanelTabSwitch(tasks.length, benchmarks.length, false)}
+        ${panelTab === 'tasks' ? `<div class="filter-group" role="group" aria-label="任务视图">
+          <button class="filter-btn ${board ? '' : 'active'}" data-layout="list" aria-pressed="${!board}">列表</button>
+          <button class="filter-btn ${board ? 'active' : ''}" data-layout="board" aria-pressed="${board}">看板</button>
+        </div>` : ''}
         ${
           panelTab === 'tasks'
             ? `<div class="filter-group">
@@ -1366,6 +1438,8 @@ function renderCompactTasks(
     return t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted';
   });
 
+  filtered.sort((a, b) => Number(!!b.report?.pending?.trim()) - Number(!!a.report?.pending?.trim()));
+
   const rows = filtered.length
     ? filtered
         .map((t) => {
@@ -1401,6 +1475,7 @@ function renderCompactTasks(
                   <span class="mini-task-name" title="${escapeHtml(t.task_id)}">${escapeHtml(t.label || t.task_id)}</span>
                 </div>
                 <div class="mini-task-right">
+                  ${t.report?.pending?.trim() ? `<span class="badge badge-warn badge-xs">${pendingLabel}</span>` : ''}
                   ${guardBadge}
                   ${statusBadge}
                   ${isRunning ? `<button class="btn-cancel btn-cancel-xs" data-cancel-id="${escapeHtml(t.task_id)}">停</button>` : ''}
@@ -1524,6 +1599,26 @@ function renderCostReviewSection(d: Partial<TaskDetail>): string {
   `;
 }
 
+function renderTaskActions(task?: TaskItem): string {
+  const diff = diffState.result;
+  const saving = task && ackInFlight.has(task.task_id);
+  return `
+    <div class="detail-chips">
+      <button id="btn-task-diff" class="btn-ghost btn-sm" ${diffState.loading ? 'disabled' : ''}>${diffState.loading ? '正在读取 Diff…' : '查看 Diff'}</button>
+      ${task && task.status !== 'running' ? `
+        ${task.acked ? '<span class="badge badge-ok">已签收</span>' : ''}
+        <button id="btn-task-ack" class="btn-ghost btn-sm" ${saving ? 'disabled' : ''}>${saving ? '保存中…' : task.acked ? '取消签收' : '签收'}</button>
+      ` : ''}
+    </div>
+    ${ackError ? `<div class="banner banner-danger" role="alert">${escapeHtml(ackError)}</div>` : ''}
+    ${diffState.error ? `<div class="banner" role="alert">${escapeHtml(diffState.error)}</div>` : ''}
+    ${diff ? `<section class="detail-section">
+      <div class="detail-sec-head"><h4>工作区变更 · ${escapeHtml(diff.changed_file_count)} 个文件（含 ${escapeHtml(diff.untracked_count)} 个未跟踪）</h4></div>
+      <pre class="detail-pre">${escapeHtml(diff.diff_stat || '暂无 Diff 统计')}</pre>
+    </section>` : ''}
+  `;
+}
+
 function renderTaskDetailOverlay(): string {
   if (!selectedTaskId) return '';
 
@@ -1585,6 +1680,7 @@ function renderTaskDetailOverlay(): string {
 
         <div class="detail-body">
           ${detailError ? `<div class="banner banner-sm">${escapeHtml(detailError)}</div>` : ''}
+          ${renderTaskActions(fallbackSummary)}
 
           ${
             d.quota_guard?.message
@@ -1761,7 +1857,24 @@ function render(): void {
       </div>
     `;
 
+  const boardScroll = document.getElementById('task-board')?.scrollLeft ?? 0;
   root.innerHTML = mainHtml + renderTaskDetailOverlay() + renderBenchmarkDetailOverlay();
+  const boardElement = document.getElementById('task-board');
+  if (boardElement) boardElement.scrollLeft = boardScroll;
+
+  root.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      taskLayout = btn.dataset.layout === 'board' ? 'board' : 'list';
+      render();
+    });
+  });
+  document.getElementById('btn-task-diff')?.addEventListener('click', () => {
+    if (selectedTaskId) void loadTaskDiff(selectedTaskId);
+  });
+  document.getElementById('btn-task-ack')?.addEventListener('click', () => {
+    const task = tasks.find((t) => t.task_id === selectedTaskId);
+    if (task) void toggleTaskAck(task);
+  });
 
   const modeBtn = document.getElementById('btn-mode');
   if (modeBtn) {
@@ -1917,7 +2030,56 @@ function render(): void {
   }
 }
 
+async function loadTaskDiff(taskId: string): Promise<void> {
+  if (diffState.loading) return;
+  const request = { loading: true };
+  diffState = request;
+  render();
+  try {
+    const res = await app.callServerTool({ name: 'monitor_task_diff', arguments: { task_id: taskId } });
+    if (diffState !== request) return;
+    const diff = res.structuredContent as unknown as TaskDiff | undefined;
+    const message = res.content?.find((item) => item.type === 'text')?.text;
+    if (diff?.timed_out) {
+      diffState = { error: `读取 Diff 超时，请重试。${diff.error || ''}` };
+    } else if (res.isError || diff?.error || !diff || diff.task_id !== taskId) {
+      diffState = { error: diff?.error || message || '未能读取 Diff。' };
+    } else {
+      diffState = { result: diff };
+    }
+  } catch (err) {
+    if (diffState !== request) return;
+    diffState = { error: `读取 Diff 失败：${String(err)}` };
+  }
+  render();
+}
+
+async function toggleTaskAck(task: TaskItem): Promise<void> {
+  const taskId = task.task_id;
+  if (ackInFlight.has(taskId) || task.status === 'running') return;
+  ackInFlight.add(taskId);
+  ackError = '';
+  render();
+  try {
+    const acked = !task.acked;
+    const res = await app.callServerTool({ name: 'monitor_ack_task', arguments: { task_id: taskId, acked } });
+    const result = res.structuredContent;
+    if (res.isError || result?.task_id !== taskId || result.acked !== acked) {
+      throw new Error(res.content?.find((item) => item.type === 'text')?.text || '未收到签收确认');
+    }
+    const current = latestSnapshot?.tasks?.find((t) => t.task_id === taskId);
+    if (current) current.acked = acked;
+  } catch (err) {
+    if (selectedTaskId === taskId) ackError = `更新签收状态失败：${String(err)}`;
+  } finally {
+    ackInFlight.delete(taskId);
+    render();
+  }
+}
+
 function closeTaskDetail(): void {
+  diffState = {};
+  ackError = '';
   selectedTaskId = null;
   selectedTaskDetail = null;
   detailError = '';
@@ -1929,6 +2091,8 @@ function closeTaskDetail(): void {
 }
 
 async function openTaskDetail(taskId: string): Promise<void> {
+  diffState = {};
+  ackError = '';
   selectedTaskId = taskId;
   selectedTaskDetail = null;
   detailError = '';

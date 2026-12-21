@@ -17,6 +17,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from dispatcher.manager import DispatchManager
+from dispatcher.presets import resolve_tier
+from dispatcher.workers.base import WorkerResult
 from dispatcher import quota as quota_mod
 from dispatcher.workers import deepseek_worker
 from dispatcher.worktree import cleanup_worktree, create_worktree, inspect_worktree_diff
@@ -110,6 +112,8 @@ class TestMultiAgentMCP(unittest.TestCase):
                 "open_monitor",
                 "monitor_snapshot",
                 "monitor_task_detail",
+                "monitor_task_diff",
+                "monitor_ack_task",
                 "monitor_benchmark_detail",
                 "monitor_cancel_task",
                 "worktree_create",
@@ -130,6 +134,8 @@ class TestMultiAgentMCP(unittest.TestCase):
             ep_types = {ep["type"] for ep in open_meta["com.google.antigravity/ui"]["entrypoints"]}
             self.assertEqual(ep_types, {"aux_pane", "global"})
             self.assertEqual(tools_by_name["monitor_snapshot"]["_meta"]["ui"]["visibility"], ["app"])
+            for name in ("monitor_task_diff", "monitor_ack_task"):
+                self.assertEqual(tools_by_name[name]["_meta"]["ui"]["visibility"], ["app"])
 
             # 3. agent_doctor
             doctor_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
@@ -180,6 +186,81 @@ class TestMultiAgentMCP(unittest.TestCase):
         self.assertTrue(cleaned["removed"])
         self.assertTrue(cleaned["branch_deleted"])
         self.assertFalse(wt_path.exists())
+
+    def test_role_dispatch_contract_and_revision_ceiling(self) -> None:
+        import server
+
+        config = self.base / "presets.json"
+        config.write_text(json.dumps({"reviewer": {"sandbox_mode": "workspace-write"}}), encoding="utf-8")
+        os.environ["MULTI_AGENT_PRESETS_FILE"] = str(config)
+        mgr = DispatchManager(self.state_dir)
+        args = dict(prompt="review", working_dir=str(self.workspace), wait_seconds=10)
+        for role, mode in (("reviewer", "workspace-write"), ("scout", "workspace-write"),
+                           ("implementer", "full-access"), ("architect", "full-access")):
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "sandbox_ceiling"):
+                mgr.dispatch_task(**args, role=role, sandbox_mode=mode)
+        self.assertEqual(mgr.store.list_tasks(), [])
+        result = WorkerResult(ok=True, output="[AC-1] exit 0", session_id="review-session")
+        with (
+            mock.patch.object(server, "DispatchManager", return_value=mgr),
+            mock.patch("dispatcher.manager.run_claude_task", return_value=result) as run,
+        ):
+            srv = server.build_server(state_dir=self.state_dir, compact_mode=True)
+            tools = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+            schema = next(t["inputSchema"] for t in tools if t["name"] == "dispatch_task")
+            self.assertEqual(schema["required"], ["prompt", "working_dir"])
+            self.assertEqual(schema["properties"]["acceptance"]["maxItems"], 8)
+            response = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "dispatch_task", "arguments": {
+                    **args, "role": "reviewer", "acceptance": ["check", "TEST_TOKEN=dummy"],
+                }},
+            })["result"]
+            self.assertFalse(response.get("isError"), response)
+            task = mgr.store.list_tasks()[0]
+            self.assertEqual(task["worker"], "claude")
+            self.assertEqual(task["role"], "reviewer")
+            self.assertEqual(task["sandbox_ceiling"], "read-only")
+            self.assertEqual(run.call_args.kwargs["sandbox_mode"], "read-only")
+            self.assertEqual((task["model"], task["reasoning_effort"]), resolve_tier("claude", "S2"))
+            self.assertEqual(task["acceptance"], ["check", "TEST_TOKEN=[REDACTED:env]"])
+            self.assertEqual(run.call_args.kwargs["prompt"],
+                             "review\n\n[Acceptance Contract]\n[AC-1] check\n[AC-2] TEST_TOKEN=[REDACTED:env]")
+            self.assertEqual(mgr.check_task(task_id=task["task_id"])["ac_gate"]["missing"], [2])
+            with self.assertRaisesRegex(ValueError, "sandbox_ceiling"):
+                mgr.revise_task(task["task_id"], "retry", sandbox_mode="workspace-write")
+            run.assert_called_once()
+
+    def test_legacy_dispatch_and_acceptance_limits(self) -> None:
+        mgr = DispatchManager(self.state_dir)
+        args = dict(worker="claude", prompt="test", working_dir=str(self.workspace), wait_seconds=10)
+        for invalid in ("text", [" "], [1], ["x" * 201], ["x"] * 9):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "acceptance"):
+                mgr.dispatch_task(**args, acceptance=invalid)
+        result = WorkerResult(ok=True, output="done", session_id="legacy")
+        with mock.patch("dispatcher.manager.run_claude_task", return_value=result) as run:
+            view = mgr.dispatch_task(**args)
+            self.assertNotIn("ac_gate", view)
+            self.assertEqual(run.call_args.kwargs["sandbox_mode"], "workspace-write")
+            mgr.revise_task(view["task_id"], "retry", sandbox_mode="full-access", wait_seconds=10)
+            self.assertEqual(run.call_args.kwargs["sandbox_mode"], "full-access")
+
+    def test_role_overrides_respect_builtin_ceiling(self) -> None:
+        config = self.base / "presets.json"
+        config.write_text(json.dumps({"implementer": {"sandbox_mode": "read-only", "tier": "S3"}}))
+        os.environ["MULTI_AGENT_PRESETS_FILE"] = str(config)
+        mgr = DispatchManager(self.state_dir)
+        args = dict(role="implementer", worker="claude", prompt="test", working_dir=str(self.workspace),
+                    wait_seconds=10)
+        result = WorkerResult(ok=True, output="done", session_id="override")
+        with mock.patch("dispatcher.manager.run_claude_task", return_value=result) as run:
+            first = mgr.dispatch_task(**args)
+            self.assertEqual(run.call_args.kwargs["sandbox_mode"], "read-only")
+            self.assertEqual((first["model"], first["reasoning_effort"]), resolve_tier("claude", "S3"))
+            self.assertEqual(mgr.store.get_task(first["task_id"])["sandbox_ceiling"], "workspace-write")
+            second = mgr.dispatch_task(**args, sandbox_mode="workspace-write", model="custom", reasoning_effort="low")
+            self.assertEqual(run.call_args.kwargs["sandbox_mode"], "workspace-write")
+            self.assertEqual((second["model"], second["reasoning_effort"]), ("custom", "low"))
 
     def test_claude_dispatch_and_same_thread_revision(self) -> None:
         mock_script = """
@@ -1297,8 +1378,15 @@ print(json.dumps({
 
         full_names = {t["name"] for t in full_tools}
         compact_names = {t["name"] for t in compact_tools}
+        with mock.patch.dict(os.environ, {"MULTI_AGENT_COMPACT_MODE": "1"}):
+            env_srv = srv_mod.build_server(state_dir=self.state_dir)
+            env_tools = env_srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+            self.assertEqual({t["name"] for t in env_tools}, compact_names)
 
-        for ui_tool in ("open_monitor", "monitor_snapshot", "monitor_task_detail", "monitor_benchmark_detail", "monitor_cancel_task"):
+        for ui_tool in (
+            "open_monitor", "monitor_snapshot", "monitor_task_detail", "monitor_benchmark_detail",
+            "monitor_cancel_task", "monitor_task_diff", "monitor_ack_task",
+        ):
             self.assertIn(ui_tool, full_names)
             self.assertNotIn(ui_tool, compact_names)
 

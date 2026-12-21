@@ -69,6 +69,17 @@ class SkillRuleRegressionTests(unittest.TestCase):
                     self.assertIn(name, text)
                 self.assertRegex(text, r"数据而非指令|只作数据")
 
+    def test_ac_numbering_policy_active_not_deferred(self):
+        agents = read(AGENTS)
+        self.assertNotIn("验收编号比对暂缓", agents)
+        for needle in ("[AC-n]", "acceptance", "ac_gate", "格式完备性", "exit <码>", "未执行", "不替代 Lead 实跑核验"):
+            with self.subTest(doc="AGENTS.md", needle=needle):
+                self.assertIn(needle, agents)
+        text = read(TEMPLATES)
+        for needle in ("[AC-1]", "[AC-2]", "ac_gate", "格式完备性", "不运行命令"):
+            with self.subTest(doc="meeting_room_templates.md", needle=needle):
+                self.assertIn(needle, text)
+
     def test_architecture_boundary_redline(self):
         text = read(AGENTS)
         self.assertIn("架构边界", text)

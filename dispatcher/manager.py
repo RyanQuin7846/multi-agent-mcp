@@ -18,12 +18,14 @@ from typing import Any, Literal
 
 from .credentials import _redact_credentials, redact_log_lines
 from .naming import format_task_label
+from .presets import BUILTIN_PRESETS, load_presets, resolve_tier
 from .quota import (
     QuotaService,
     evaluate_worker_quota,
     extract_worker_quota_point,
     resolve_worker_default_model,
 )
+from .report_parse import parse_ac_gate
 from .store import TaskStore, interprocess_lock
 from .usage import merge_usage, normalize_usage, strip_lists, usage_is_empty
 from .workers.base import WorkerResult
@@ -36,7 +38,8 @@ from .worktree import ReadOnlySnapshot, _run_git, cleanup_worktree, diff_read_on
 logger = logging.getLogger(__name__)
 
 VALID_WORKERS = {"claude", "codex", "deepseek"}
-VALID_SANDBOX_MODES = {"read-only", "workspace-write", "full-access"}
+_SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "full-access": 2}
+VALID_SANDBOX_MODES = set(_SANDBOX_RANK)
 VALID_REASONING_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 MAX_READ_ONLY_DIRS = 16
 MAX_CONTEXT_FILES = 16
@@ -144,6 +147,13 @@ def _format_iso_ts(ts: Any) -> str | None:
         return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
     except (OverflowError, OSError, ValueError):
         return None
+
+
+def _check_sandbox_ceiling(mode: str, ceiling: str | None) -> None:
+    if mode not in VALID_SANDBOX_MODES:
+        raise ValueError(f"Unsupported sandbox_mode '{mode}'. Must be one of: {sorted(VALID_SANDBOX_MODES)}")
+    if ceiling is not None and _SANDBOX_RANK[mode] > _SANDBOX_RANK.get(ceiling, -1):
+        raise ValueError(f"sandbox_mode '{mode}' exceeds sandbox_ceiling '{ceiling}'")
 
 
 class DispatchManager:
@@ -384,10 +394,10 @@ class DispatchManager:
 
     def dispatch_task(
         self,
-        worker: str,
-        prompt: str,
-        working_dir: str,
-        sandbox_mode: str = "workspace-write",
+        worker: str | None = None,
+        prompt: str = "",
+        working_dir: str = "",
+        sandbox_mode: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
         task_label: str | None = None,
@@ -398,12 +408,33 @@ class DispatchManager:
         read_only_dirs: list[str] | None = None,
         stage: Literal["scaffold", "converge"] | None = None,
         context_files: list[str] | None = None,
+        role: str | None = None,
+        acceptance: list[str] | None = None,
     ) -> dict[str, Any]:
-        w = worker.strip().lower()
+        ceiling = None
+        default_mode = "workspace-write"
+        w = worker.strip().lower() if isinstance(worker, str) else ""
+        if role is not None:
+            if not isinstance(role, str) or role not in BUILTIN_PRESETS:
+                raise ValueError("Unsupported role")
+            ceiling = "read-only" if role in ("reviewer", "scout") else BUILTIN_PRESETS[role]["sandbox_mode"]
+            presets, _ = load_presets()
+            preset = presets[role]
+            default_mode = preset["sandbox_mode"]
+            w = w or preset["worker"]
+            default_model, default_effort = preset["model"], preset["reasoning_effort"]
+            if w != preset["worker"]:
+                default_model, default_effort = resolve_tier(w, preset["tier"])
+            if model is None:
+                model = default_model
+            if reasoning_effort is None:
+                reasoning_effort = default_effort
         if w not in VALID_WORKERS:
             raise ValueError(f"Unsupported worker '{worker}'. Must be one of: {sorted(VALID_WORKERS)}")
-        if sandbox_mode not in VALID_SANDBOX_MODES:
-            raise ValueError(f"Unsupported sandbox_mode '{sandbox_mode}'. Must be one of: {sorted(VALID_SANDBOX_MODES)}")
+        _check_sandbox_ceiling(default_mode if sandbox_mode is None else sandbox_mode, ceiling)
+        sandbox_mode = sandbox_mode or default_mode
+        if not working_dir or not str(working_dir).strip():
+            raise ValueError("working_dir cannot be empty.")
         norm_effort = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
         if norm_effort and norm_effort not in VALID_REASONING_EFFORTS:
             raise ValueError(
@@ -412,6 +443,16 @@ class DispatchManager:
         if not prompt.strip():
             raise ValueError("prompt cannot be empty.")
         prompt = _redact_credentials(prompt)
+        if acceptance is not None:
+            if not isinstance(acceptance, list) or len(acceptance) > 8 or any(
+                not isinstance(item, str) or not item.strip() or len(item) > 200 for item in acceptance
+            ):
+                raise ValueError("acceptance must contain at most 8 non-empty strings of up to 200 characters.")
+            acceptance = [_redact_credentials(item.strip()) for item in acceptance]
+            if acceptance:
+                prompt += "\n\n[Acceptance Contract]\n" + "\n".join(
+                    f"[AC-{n}] {item}" for n, item in enumerate(acceptance, 1)
+                )
         if stage not in (None, "scaffold", "converge"):
             raise ValueError("stage must be scaffold, converge, or null.")
 
@@ -448,6 +489,9 @@ class DispatchManager:
             "updated_at": dispatched_at,
             "started_at": dispatched_at,
             "worker": w,
+            "role": role,
+            "sandbox_ceiling": ceiling,
+            "acceptance": acceptance,
             "label": formatted_label,
             "working_dir": str(cwd),
             "stage": stage,
@@ -591,6 +635,7 @@ class DispatchManager:
         effective_sandbox = sandbox_mode or task.get("sandbox_mode") or "workspace-write"
         if effective_sandbox not in VALID_SANDBOX_MODES:
             effective_sandbox = "workspace-write"
+        _check_sandbox_ceiling(effective_sandbox, task.get("sandbox_ceiling"))
         if model is not None:
             requested_model = model.strip() if isinstance(model, str) and model.strip() else None
         elif "requested_model" in task:
@@ -1227,6 +1272,14 @@ class DispatchManager:
             return view
 
         raw_out = str(task.get("output") or "")
+        acceptance = task.get("acceptance")
+        gate = parse_ac_gate(task.get("output"), acceptance)
+        if gate:
+            view["ac_gate"] = gate
+            for field, label in (("missing", "缺少引用"), ("unexecuted", "未执行")):
+                for n in gate[field]:
+                    excerpt = _redact_credentials(acceptance[n - 1]).replace("已验证", "…")[:80]
+                    extra_hints.append(f"{label} [AC-{n}] {excerpt}")
         max_output_chars = clamp_max_output_chars(max_output_chars)
         if not full_output and len(raw_out) > max_output_chars:
             omitted = len(raw_out) - max_output_chars

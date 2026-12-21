@@ -44,6 +44,8 @@ description: >-
 | `claude` | `sonnet` + `medium` | `sonnet` + `medium` | `opus` + `high` | 架构/方案设计、长文档评审、学术写作主笔与精修、核心重构、终审、**盲测评委首选**（`sonnet:medium`，跳过 `opus:medium`） |
 | `deepseek` | `deepseek-flash` + `low` | `deepseek-flash` + `high` | `deepseek-flash` + `max` | 批量脚本/初筛/基础单测与常规排查（`low`/`high`）；长文档红队初审与省额度备选评委（`max` + `read-only`；避开 `v4-pro`） |
 
+工位预设（`architect` / `implementer` / `reviewer` / `scout`）的单一事实源是 `magent preset show <role>`，说明见 [references/meeting_room_templates.md](references/meeting_room_templates.md) §5。
+
 5. **Windows 沙箱、省 Token 与命名规范**：
    - **沙箱**：Windows 下写代码/跑测试/读工作区外 Skill 目录，首次 `dispatch_task` 对 `claude`/`codex` 传 `sandbox_mode="full-access"`（`revise_task` 无法热切 Codex 沙箱，运行中任务再次 `revise_task` 会被拒绝）；纯审阅/红队/盲评一律 `sandbox_mode="read-only"`。`read_only_dirs` 须为绝对路径（DeepSeek 为 `@refN` 强只读；Claude/Codex 为提示词约定，防篡改参考库请派 DeepSeek 或 `read-only`）。
    - **省 Token**：并行派发后用 `check_task(task_ids=[...], wait_seconds=120)` 批量长等待（`<60s` 微任务合批，`check_task` 默认只回前 1200 字）；禁止 Team Lead 读大日志或大改工程文件（单次 `read_file` ≤200 行，仅 `converge` 局部参数可直改）；优先 `worktree_diff(..., summary_only=true)` 或 `scripts/magent.py diff-summary`；派单 ≥8~10 次或上下文 ~100KB 时 `/compact`。派单公共前缀保持稳定顺序（公共规则在前、动态任务/轮次证据附后，不夹动态时间戳），以提升 prefix cache 命中率。

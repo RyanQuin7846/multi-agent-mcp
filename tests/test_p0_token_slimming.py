@@ -260,7 +260,8 @@ class TestServerSlimming(unittest.TestCase):
         TaskStore(self.state).create_task(
             "claude_slim01",
             {
-                "worker": "claude", "label": "slim", "status": "completed", "output": "done", "rounds": 1,
+                "worker": "claude", "label": "slim", "status": "completed", "rounds": 1,
+                "output": "结论: done\n状态: ✅完成",
                 "logs": [long_log] * 4,
             },
         )
@@ -272,12 +273,16 @@ class TestServerSlimming(unittest.TestCase):
         sc = om["structuredContent"]
         blob = json.dumps(sc)
         self.assertNotIn("recent_logs", blob)
+        self.assertNotIn('"report"', blob)
+        self.assertNotIn('"report_conform"', blob)
         self.assertNotIn("claude_slim01", blob)
         self.assertEqual(sc["tasks"], [])
         self.assertFalse(sc["quotas"].get("updated_at"))  # makes the UI fetch monitor_snapshot immediately
 
         snap = self._call(srv, "monitor_snapshot")["structuredContent"]
         task = next(t for t in snap["tasks"] if t["task_id"] == "claude_slim01")
+        self.assertEqual(task["report"]["conclusion"], "done")
+        self.assertTrue(task["report_conform"])
         self.assertEqual(len(task["recent_logs"]), 4)
         self.assertTrue(all(len(x) <= 200 for x in task["recent_logs"]))
         self.assertIn("leaderboard", snap)

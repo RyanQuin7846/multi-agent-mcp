@@ -29,6 +29,9 @@ SCRIPT = ROOT / "scripts" / "magent.py"
 ALL_HELP_ARGV = (
     ("--help",),
     ("doctor", "--help"),
+    ("preset", "--help"),
+    ("preset", "list", "--help"),
+    ("preset", "show", "--help"),
     ("board", "--help"),
     ("board", "init", "--help"),
     ("board", "show", "--help"),
@@ -169,6 +172,48 @@ class TestFrozenContract(MagentCliTestCase):
         self.assertEqual(code, 2)
         self.assertFalse(json.loads(out.getvalue())["ok"])
         self.assertIn("error:", err.getvalue())
+
+
+class TestPreset(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("MULTI_AGENT_PRESETS_FILE", None)
+
+    def test_list_outside_repo_is_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            res = run_cli("preset", "list", cwd=cwd)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            roles = {line.split()[0] for line in res.stdout.splitlines()}
+            self.assertEqual(roles, {"architect", "implementer", "reviewer", "scout"})
+            res, payload = run_json("preset", "list", "--json", cwd=cwd)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(set(payload["presets"]), roles)
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_show_reviewer_json(self) -> None:
+        res, payload = run_json("preset", "show", "reviewer", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(payload["role"], "reviewer")
+        self.assertEqual(payload["sandbox_mode"], "read-only")
+        self.assertIn("GUESS", payload["preamble"])
+        self.assertEqual(payload["warnings"], [])
+
+    def test_bad_file_warns_in_text_and_json(self) -> None:
+        os.environ["MULTI_AGENT_PRESETS_FILE"] = str(ROOT)  # directory
+        res = run_cli("preset", "show", "scout")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("warning:", res.stderr)
+        self.assertIn("sandbox_mode: read-only", res.stdout)
+        res, payload = run_json("--json", "preset", "show", "scout")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(payload["warnings"])
+
+    def test_unknown_role_fails(self) -> None:
+        res, payload = run_json("preset", "show", "missing", "--json")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(payload["ok"])
+        self.assertIn("unknown preset role", payload["error"])
 
 
 class TestWhy(MagentCliTestCase):

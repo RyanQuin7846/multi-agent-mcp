@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -155,8 +156,19 @@ def _run_git(args: list[str], cwd: Path, *, timeout: float | None = None) -> sub
     )
 
 
-def _git_output(args: list[str], cwd: Path) -> str:
-    result = _run_git(args, cwd)
+def _run_git_before_deadline(
+    args: list[str], cwd: Path, deadline: float | None
+) -> subprocess.CompletedProcess[str]:
+    if deadline is None:
+        return _run_git(args, cwd)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(["git", *args], 0)
+    return _run_git(args, cwd, timeout=remaining)
+
+
+def _git_output(args: list[str], cwd: Path, *, deadline: float | None = None) -> str:
+    result = _run_git_before_deadline(args, cwd, deadline)
     if result.returncode:
         reason = result.stderr.strip() or result.stdout.strip()
         raise RuntimeError(f"git {args[0]} failed ({result.returncode}): {reason}")
@@ -273,18 +285,38 @@ def inspect_worktree_diff(
     base_ref: str | None = None,
     max_diff_chars: int = 16000,
     summary_only: bool = False,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Inspect worktree changes, optionally omitting the unified diff."""
+    """Inspect changes with an optional shared timeout in seconds for all Git calls."""
+    deadline = time.monotonic() + timeout if timeout is not None else None
     wt = Path(worktree_path).resolve()
     if not wt.exists():
         raise ValueError(f"Worktree path does not exist: {wt}")
 
     ref = _base_ref(base_ref)
-    branch = _git_output(["rev-parse", "--abbrev-ref", "HEAD"], wt) if not summary_only else ""
-    status = _git_output(["status", "--short"], wt)
+    try:
+        return _inspect_worktree_diff(wt, ref, max_diff_chars, summary_only, deadline)
+    except subprocess.TimeoutExpired:
+        return {
+            "status_short": "",
+            "diff_stat": "",
+            "untracked_files": [],
+            "error": "Worktree diff inspection timed out",
+            "timed_out": True,
+        }
+
+
+def _inspect_worktree_diff(
+    wt: Path, ref: str, max_diff_chars: int, summary_only: bool, deadline: float | None
+) -> dict[str, Any]:
+    def output(args: list[str]) -> str:
+        return _git_output(args, wt, deadline=deadline)
+
+    branch = output(["rev-parse", "--abbrev-ref", "HEAD"]) if not summary_only else ""
+    status = output(["status", "--short"])
     diff = ["diff", "--no-ext-diff", "--no-textconv"]
-    stats = [_git_output([*diff, "--stat", ref, "--"], wt)]
-    names = _git_output(["ls-files", "--others", "--exclude-standard", "-z"], wt)
+    stats = [output([*diff, "--stat", ref, "--"])]
+    names = output(["ls-files", "--others", "--exclude-standard", "-z"])
     untracked_files = [name for name in names.split("\0") if name]
     if summary_only:
         return {
@@ -296,10 +328,12 @@ def inspect_worktree_diff(
     # Keep one extra character to detect truncation without accumulating
     # every untracked file's contents in memory.
     limit = max(0, max_diff_chars)
-    diff_text = _git_output([*diff, ref, "--"], wt)[:limit + 1]
+    diff_text = output([*diff, ref, "--"])[:limit + 1]
     for name in untracked_files:
         # --no-index uses exit 1 for a difference as well as some I/O errors.
-        result = _run_git([*diff, "--no-index", "--stat", "--patch", "--", "/dev/null", name], wt)
+        result = _run_git_before_deadline(
+            [*diff, "--no-index", "--stat", "--patch", "--", "/dev/null", name], wt, deadline
+        )
         stat, marker, patch = result.stdout.partition("\ndiff --git ")
         if result.returncode != 1 or not marker:
             raise RuntimeError(f"git diff failed for {name} ({result.returncode}): {result.stderr.strip()}")

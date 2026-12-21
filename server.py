@@ -331,6 +331,10 @@ def _is_compact_mode_enabled(explicit: bool | None = None) -> bool:
 
 def _require_args(args: dict[str, Any], tool_name: str, *required_keys: str) -> None:
     missing = [k for k in required_keys if k not in args or args[k] is None or (isinstance(args[k], str) and not args[k].strip())]
+    if tool_name == "dispatch_task" and not any(
+        isinstance(args.get(key), str) and args[key].strip() for key in ("worker", "role")
+    ):
+        missing.append("worker or role")
     if missing:
         raise ValueError(
             f"{tool_name} missing required parameter(s): {', '.join(missing)}. "
@@ -411,6 +415,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
         fast_cached: bool = False,
         preferred_view_mode: str | None = None,
     ) -> dict[str, Any]:
+        from dispatcher.report_parse import parse_report
+
         if fast_cached and not force_refresh:
             cached = quota_service.get_cached_quotas()
             if cached is not None:
@@ -426,7 +432,12 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
         tasks_view = []
         for t in recent:
             raw_logs = redact_log_lines(t.get("logs") or [])
-            out_preview = _make_output_preview(t.get("output"))
+            output = t.get("output")
+            # Redact before either display path truncates a credential.
+            safe_output = _redact_credentials(output) if isinstance(output, str) else ""
+            out_preview = _make_output_preview(safe_output)
+            report = parse_report(safe_output)
+            report_conform = report.pop("conform") if report else False
             formatted_tail = [_humanize_log_line(x) for x in raw_logs[-4:]]
             last_activity = ""
             for item in reversed(formatted_tail):
@@ -439,6 +450,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     "worker": t.get("worker"),
                     "label": t.get("label"),
                     "status": t.get("status"),
+                    "acked": bool(t.get("acked", False)),
                     "rounds": t.get("rounds"),
                     "model": t.get("model") or resolve_worker_default_model(str(t.get("worker") or ""), t.get("reasoning_effort")),
                     "reasoning_effort": t.get("reasoning_effort"),
@@ -449,7 +461,9 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     "error": t.get("error"),
                     "quota_guard": t.get("quota_guard"),
                     "cost_summary": _summarize_task_cost(t),
-                    "has_output": bool((t.get("output") or "").strip()),
+                    "has_output": bool(safe_output.strip()),
+                    "report": report,
+                    "report_conform": report_conform,
                     "output_preview": out_preview,
                     "activity_preview": last_activity,
                     "recent_logs": [str(x)[:MONITOR_LOG_LINE_MAX_CHARS] for x in raw_logs[-4:]],
@@ -570,6 +584,81 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     manager.store.get_task(args["task_id"])
                 )
             ),
+        )
+
+        def _monitor_task_id(args: dict[str, Any], *optional: str) -> str:
+            task_id = args.get("task_id")
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("A non-empty string task_id is required.")
+            if args.keys() - {"task_id", *optional}:
+                raise ValueError("Unexpected monitor task argument.")
+            return task_id
+
+        def _monitor_task_diff(args: dict[str, Any]) -> ToolResult:
+            task_id = _monitor_task_id(args)
+            task = manager.store.get_task(task_id)
+            if not task:
+                return ToolResult(text="Task not found.", is_error=True)
+            working_dir = task.get("working_dir")
+            if not isinstance(working_dir, str) or not working_dir.strip():
+                return ToolResult(text="Task has no working_dir.", is_error=True)
+            try:
+                summary = inspect_worktree_diff(working_dir, summary_only=True, timeout=5.0)
+            except (OSError, RuntimeError, ValueError) as exc:
+                summary = {"error": str(exc)}
+
+            # Git status can collapse an entire untracked directory into one entry.
+            lines = (summary.get("status_short") or "").splitlines()
+            tracked = sum(not line.startswith("?? ") for line in lines if line.strip())
+            untracked = summary.get("untracked_files") or []
+            error = _redact_credentials(summary.get("error") or "") or None
+            timed_out = bool(summary.get("timed_out"))
+            result = {
+                "task_id": task_id,
+                "changed_file_count": tracked + len(untracked),
+                "untracked_count": len(untracked),
+                "diff_stat": _redact_credentials(summary.get("diff_stat") or ""),
+                "error": error,
+                "timed_out": timed_out,
+            }
+            return ToolResult(text=error or "ok", structured_content=result, is_error=bool(error or timed_out))
+
+        def _monitor_ack_task(args: dict[str, Any]) -> ToolResult:
+            task_id = _monitor_task_id(args, "acked")
+            acked = args.get("acked", True)
+            if not isinstance(acked, bool):
+                raise ValueError("acked must be a JSON boolean.")
+            if not manager.store.get_task(task_id, require_current=True):
+                return ToolResult(text="Task not found.", is_error=True)
+            manager.store.update_task(task_id, acked=acked)
+            return ToolResult(text="ok", structured_content={"task_id": task_id, "acked": acked})
+
+        server.register_tool(
+            name="monitor_task_diff",
+            title="Inspect Task Changes",
+            description="Summarize changes in the task's stored working directory.",
+            input_schema={
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+                "additionalProperties": False,
+            },
+            meta={"ui": {"visibility": ["app"]}},
+            handler=_monitor_task_diff,
+        )
+
+        server.register_tool(
+            name="monitor_ack_task",
+            title="Acknowledge Task",
+            description="Set or clear the task acknowledgement without changing status.",
+            input_schema={
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}, "acked": {"type": "boolean", "default": True}},
+                "required": ["task_id"],
+                "additionalProperties": False,
+            },
+            meta={"ui": {"visibility": ["app"]}},
+            handler=_monitor_ack_task,
         )
 
         server.register_tool(
@@ -720,12 +809,14 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
     )
 
     def _handle_dispatch_task(args: dict[str, Any]) -> dict[str, Any]:
-        _require_args(args, "dispatch_task", "worker", "prompt", "working_dir")
+        _require_args(args, "dispatch_task", "prompt", "working_dir")
         return manager.dispatch_task(
-            worker=args["worker"],
+            worker=args.get("worker"),
+            role=args.get("role"),
+            acceptance=args.get("acceptance"),
             prompt=args["prompt"],
             working_dir=args["working_dir"],
-            sandbox_mode=args.get("sandbox_mode") or "workspace-write",
+            sandbox_mode=args.get("sandbox_mode") or None,
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
             task_label=args.get("task_label"),
@@ -758,6 +849,15 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             "properties": {
                 "stage": {**stage_schema, "description": "Optional stage to record for this task."},
                 "context_files": context_files_schema,
+                "role": {
+                    "type": "string",
+                    "enum": ["architect", "implementer", "reviewer", "scout"],
+                    "description": "Worker preset. Supply worker or role. Reviewer and scout are read-only.",
+                },
+                "acceptance": {
+                    "type": ["array", "null"], "items": {"type": "string"}, "maxItems": 8,
+                    "description": "Checks (≤200 chars each) cited as [AC-n] in reports.",
+                },
                 "worker": {
                     "type": "string",
                     "enum": ["claude", "codex", "deepseek"],
@@ -774,7 +874,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "sandbox_mode": {
                     "type": "string",
                     "enum": ["read-only", "workspace-write", "full-access"],
-                    "description": "Execution permission level (default 'workspace-write'). Use 'read-only' for review tasks.",
+                    "description": "Defaults to role preset or workspace-write. Cannot exceed role ceiling.",
                 },
                 "model": {
                     "type": "string",
@@ -823,7 +923,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     ),
                 },
             },
-            "required": ["worker", "prompt", "working_dir"],
+            "required": ["prompt", "working_dir"],
         },
         handler=_handle_dispatch_task,
     )

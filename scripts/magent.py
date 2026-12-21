@@ -5,11 +5,11 @@ Design goals:
   * pure Python standard library, zero third-party dependencies;
   * every command supports ``--help`` and ``--json``;
   * deterministic, bounded output (token friendly for team leads);
-  * no hidden state: the CLI only reads/writes ``.agent/BOARD.md``,
-    ``.agent/rejected.md`` and shells out to ``git``.
+  * preset queries only read defaults and optional MULTI_AGENT_PRESETS_FILE.
 
 Commands:
   doctor        check .agent/BOARD.md, .agent/rejected.md, git status, worktrees
+  preset        list | show ROLE
   board         board init | show [--limit N] | append --owner ROLE --text MSG
   reject        reject add --id ID --title T --location L --reason R [--reopen C] | list
   diff-summary  compact ``git status --short`` + ``git diff --stat`` (<= 40 lines)
@@ -242,6 +242,33 @@ def _parse_rejected(text: str) -> list[dict[str, str]]:
         for key in ("id", "title", *REJECT_KEYS):
             entry.setdefault(key, "")
     return entries
+
+
+# --------------------------------------------------------------------------- #
+# preset
+# --------------------------------------------------------------------------- #
+def cmd_preset(args: argparse.Namespace, json_out: bool) -> int:
+    from dispatcher.presets import load_presets
+
+    presets, warnings = load_presets()
+    role = args.role if args.preset_action == "show" else None
+    if role is not None and role not in presets:
+        raise CliError(f"unknown preset role (choose from {', '.join(presets)})")
+    if json_out:
+        data = {"presets": presets} if role is None else {"role": role, **presets[role]}
+        print(_dump({"ok": True, **data, "warnings": warnings}))
+        return 0
+
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    if role is None:
+        for name, preset in presets.items():
+            print(f"{name:14} {preset['worker']:9} {preset['tier']}  {preset['sandbox_mode']}")
+    else:
+        print(f"role: {role}")
+        for key, value in presets[role].items():
+            print(f"{key}: {value}")
+    return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -885,6 +912,15 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     )
     _add_common(p_doctor, leaf=True)
 
+    p_preset = sub.add_parser("preset", help="inspect worker role presets")
+    _add_common(p_preset, leaf=True)
+    preset_sub = p_preset.add_subparsers(dest="preset_action", required=True)
+    p_list = preset_sub.add_parser("list", help="list worker roles")
+    _add_common(p_list, leaf=True)
+    p_show = preset_sub.add_parser("show", help="show resolved defaults for a role")
+    _add_common(p_show, leaf=True)
+    p_show.add_argument("role")
+
     # board ----------------------------------------------------------------
     p_board = sub.add_parser(
         "board",
@@ -993,6 +1029,8 @@ def _dispatch(args: argparse.Namespace, json_out: bool) -> int:
     command = args.command
     if command == "doctor":
         return cmd_doctor(args, json_out)
+    if command == "preset":
+        return cmd_preset(args, json_out)
     if command == "board":
         action = args.board_action
         if not action:
