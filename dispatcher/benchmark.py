@@ -26,6 +26,7 @@ from .manager import (
 )
 from .naming import extract_topic, format_task_label
 from .quota import evaluate_worker_quota
+from .usage import summarize_tasks_telemetry
 from .store import (
     DEFAULT_LEASE_SECONDS,
     INSTANCE_ID,
@@ -870,7 +871,31 @@ class BenchmarkManager:
             "output_tokens": sum(int(u.get("output_tokens") or 0) for u in usages),
             "cost_usd": round(sum(costs), 4) if costs else None,
         }
+        view["latency_summary"] = self.latency_summary(rec.get("candidates") or [])
         return view
+
+    @staticmethod
+    def latency_summary(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+        """Latency percentile summary over candidates (reuses usage telemetry; usage is dropped so token/cost
+        fields of compact candidate usage never leak into the arm summaries)."""
+        tasks = [
+            {k: c.get(k) for k in ("status", "error", "timed_out", "elapsed_seconds", "arm", "workflow_arm", "worker")}
+            for c in candidates
+            if isinstance(c, dict)
+        ]
+        s = summarize_tasks_telemetry(tasks)
+        out = {
+            k: s[k]
+            for k in (
+                "elapsed_sample_count", "p50_elapsed_seconds", "p90_elapsed_seconds",
+                "percentile_low_sample_warning", "timeout_count",
+            )
+        }
+        if s["by_arm"]:
+            keep = ("count", "completed", "pass_rate", "elapsed_sample_count", "p50_elapsed_seconds",
+                    "p90_elapsed_seconds", "timeout_count")
+            out["by_arm"] = {arm: {k: v[k] for k in keep} for arm, v in s["by_arm"].items()}
+        return out
 
     def get_leaderboard(self, category: str | None = None) -> dict[str, Any]:
         """Aggregate completed blind benchmarks into a per-category capability matrix."""

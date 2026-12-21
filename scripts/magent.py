@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -672,6 +673,99 @@ def cmd_diff_summary(args: argparse.Namespace, json_out: bool) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# stats (batch telemetry)
+# --------------------------------------------------------------------------- #
+def _load_stored_tasks(state_dir: Path) -> dict[str, dict]:
+    path = state_dir / "tasks.json"
+    if not path.is_file():
+        raise CliError(f"task store not found: {path} (use --state-dir or MULTI_AGENT_STATE_DIR)")
+    try:
+        data = json.loads(_read_text(path))
+    except ValueError as exc:
+        raise CliError(f"task store is not valid JSON: {path} ({exc})")
+    if isinstance(data, dict) and isinstance(data.get("tasks"), dict):
+        data = data["tasks"]
+    if not isinstance(data, dict):
+        raise CliError(f"unexpected task store layout: {path}")
+    return {k: v for k, v in data.items() if isinstance(v, dict)}
+
+
+def _fmt_ratio(value: float | None) -> str:
+    return "n/a" if value is None else f"{value * 100:.1f}%"
+
+
+def _fmt_secs(value: float | None) -> str:
+    return "n/a" if value is None else f"{value}s"
+
+
+def cmd_stats(args: argparse.Namespace, json_out: bool) -> int:
+    from dispatcher.usage import summarize_tasks_telemetry
+
+    last = _positive_int(args.last, "--last")
+    raw_state = args.state_dir or os.environ.get("MULTI_AGENT_STATE_DIR") or str(ROOT_DIR / ".state")
+    state_dir = Path(raw_state).expanduser()
+    task_map = _load_stored_tasks(state_dir)
+    if args.task_ids:
+        wanted = [t.strip() for t in args.task_ids.split(",") if t.strip()]
+        if not wanted:
+            raise CliError("--task-ids must list at least one id")
+        missing = [t for t in wanted if t not in task_map]
+        selected = [task_map[t] for t in wanted if t in task_map]
+    else:
+        missing = []
+        selected = sorted(task_map.values(), key=lambda t: t.get("updated_at") or 0, reverse=True)[:last]
+    summary = summarize_tasks_telemetry(selected)
+    if missing:
+        summary["missing_task_ids"] = missing
+    payload = {"ok": True, "state_dir": str(state_dir), **summary}
+    if json_out:
+        print(_dump(payload))
+        return 0
+    s = summary
+    print(
+        f"tasks={s['total_tasks']} completed={s['completed']} failed={s['failed']} running={s['running']} "
+        f"cancelled={s['cancelled']} interrupted={s['interrupted']} pass_rate={_fmt_ratio(s['pass_rate'])}"
+    )
+    print(f"revise: rounds_total={s['revise_rounds_total']} revised_tasks={s['revised_tasks_count']}")
+    wall = s["end_to_end_wall_seconds"]
+    print(
+        f"time: end_to_end_wall={'n/a' if wall is None else f'{wall}s'} "
+        f"sum_worker_elapsed={s['sum_worker_elapsed_seconds']}s"
+    )
+    print(
+        f"latency: p50={_fmt_secs(s['p50_elapsed_seconds'])} p90={_fmt_secs(s['p90_elapsed_seconds'])} "
+        f"N={s['elapsed_sample_count']}{' ref(N<20)' if s['percentile_low_sample_warning'] else ''} "
+        f"timeouts={s['timeout_count']}"
+    )
+    for arm, a in s["by_arm"].items():
+        print(
+            f"  arm {arm}: n={a['count']} ok={a['completed']} pass={_fmt_ratio(a['pass_rate'])} "
+            f"p50={_fmt_secs(a['p50_elapsed_seconds'])} p90={_fmt_secs(a['p90_elapsed_seconds'])} "
+            f"timeouts={a['timeout_count']} cache={_fmt_ratio(a['cache_read_ratio'])} "
+            f"revise={a['revise_rounds_total']}"
+        )
+    print(
+        f"tokens: input={s['input_tokens_total']} cache_read={s['cache_read_tokens_total']} "
+        f"cache_read_ratio={_fmt_ratio(s['cache_read_ratio'])} usage_missing={s['usage_missing_count']} "
+        f"partial={s['partial_count']}"
+    )
+    cost = s["api_cost_usd_total"]
+    print(
+        f"api_cost_usd={'n/a' if cost is None else f'{cost:.4f}'} "
+        f"(priced={s['cost_usd_tasks_count']} unknown={s['cost_unknown_count']}; subscription quota not included)"
+    )
+    for worker, bw in sorted(s["by_worker"].items()):
+        print(
+            f"  {worker}: tasks={bw['tasks']} ok={bw['completed']} fail={bw['failed']} "
+            f"in={bw['input_tokens']} cache={bw['cache_read_tokens']} out={bw['output_tokens']} "
+            f"elapsed={bw['elapsed_seconds']}s"
+        )
+    if missing:
+        print(f"WARN: unknown task ids: {', '.join(missing)}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # argparse wiring
 # --------------------------------------------------------------------------- #
 def _add_common(parser: argparse.ArgumentParser, *, leaf: bool) -> None:
@@ -797,6 +891,19 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
         help=f"max output lines (default {DEFAULT_DIFF_LIMIT})",
     )
 
+    # stats ----------------------------------------------------------------
+    p_stats = sub.add_parser(
+        "stats",
+        help="batch telemetry summary over stored tasks (pass rate, revise rounds, cache ratio, cost)",
+        description="Aggregate task telemetry from the local task store (tasks.json).",
+    )
+    _add_common(p_stats, leaf=True)
+    p_stats.add_argument("--last", metavar="N", type=int, default=10, help="most recent N tasks (default 10)")
+    p_stats.add_argument("--task-ids", metavar="IDS", default=None, help="comma-separated task ids (overrides --last)")
+    p_stats.add_argument(
+        "--state-dir", metavar="PATH", default=None, help="task state dir (default: MULTI_AGENT_STATE_DIR or <repo>/.state)"
+    )
+
     return parser
 
 
@@ -824,6 +931,8 @@ def _dispatch(args: argparse.Namespace, json_out: bool) -> int:
         return {"add": cmd_reject_add, "list": cmd_reject_list}[action](args, json_out)
     if command == "diff-summary":
         return cmd_diff_summary(args, json_out)
+    if command == "stats":
+        return cmd_stats(args, json_out)
     raise CliError(f"unknown command: {command}")
 
 

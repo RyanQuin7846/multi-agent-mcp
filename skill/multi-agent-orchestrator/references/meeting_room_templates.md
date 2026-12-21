@@ -55,7 +55,9 @@
 
 ## 3. 指针化派单 Prompt 模板
 
-派单时**只传路径与增量约束，不粘贴大段原文**（优先通过 `context_files` 或 `read_only_dirs` 挂载）：
+派单时**只传路径与增量约束，不粘贴大段原文**（优先通过 `context_files` 或 `read_only_dirs` 挂载）。
+
+**稳定前缀约定**：公共规则条目顺序固定在前，动态文件指针/本轮失败证据附后，禁止在模板头部插入时间戳等动态内容，以提升 prefix cache 命中。与「SAS 优先」一致：小改动优先同线程 `revise_task` 续做而非新开会话；复审按风险触发（低风险同线程自检 + 验收命令，高风险才异构只读复审）。
 
 ```markdown
 1. **必读现场**：请先通过 `context_files` / `read_only_dirs` 挂载的主仓库绝对路径读取 `.agent/BOARD.md` 与 `.agent/rejected.md`（若 worktree 内不存在，切勿读相对路径），对齐「用户原话」与已否决项；区分「用户原话」与「Team Lead 假设」，动手前先核验假设。

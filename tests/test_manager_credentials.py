@@ -227,7 +227,7 @@ class PromptRedactionTests(unittest.TestCase):
             return {"choices": [{"message": {"content": "checked"}}]}
 
         with (
-            mock.patch.dict("os.environ", {"DEEPSEEK_API_KEY": "synthetic-auth"}),
+            mock.patch.dict("os.environ", {"DEEPSEEK_API_KEY": "synthetic-auth", "DEEPSEEK_FORMAT_GATE": "0"}),
             mock.patch.object(deepseek_worker, "_chat_completion", side_effect=response) as request,
         ):
             result = deepseek_worker.run_deepseek_task(

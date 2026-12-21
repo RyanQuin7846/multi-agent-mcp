@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 from dispatcher import mcp_protocol, worktree
+from dispatcher.usage import merge_usage, normalize_usage
 from dispatcher.workers import base, claude_worker, codex_worker, deepseek_worker
 
 
@@ -149,6 +150,105 @@ class WorkerTests(TempCase):
         result = codex_worker.run_codex_task("x", self.root, self.cancel)
         self.assertTrue(result.ok)
         self.assertEqual((result.output, result.session_id, result.usage), ("结果", "t", {"tokens": 1}))
+
+    @staticmethod
+    def codex_counts(total, last=None, *, wrapped=False):
+        info = {"total_token_usage": total}
+        if last is not None:
+            info["last_token_usage"] = last
+        event = {"type": "token_count", "info": info}
+        return {"type": "event_msg", "payload": event} if wrapped else event
+
+    def run_codex_stream(self, events, *, session_id=None, timeout=False, cancelled=False):
+        stdout = "\n".join(json.dumps(event) for event in events) + "\n{incomplete"
+        stderr = "Process timed out after 5s." if timeout else ""
+        self.codex.return_value = (-1 if timeout or cancelled else 0, stdout, stderr, cancelled)
+        return codex_worker.run_codex_task("x", self.root, self.cancel, session_id=session_id)
+
+    def test_codex_multiple_turns_count_each_completion_once(self):
+        first = {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 10}
+        second = {"input_tokens": 40, "cached_input_tokens": 20, "output_tokens": 5}
+        total = {"input_tokens": 140, "cached_input_tokens": 80, "output_tokens": 15}
+        result = self.run_codex_stream([
+            {"type": "turn.started"},
+            self.codex_counts({"input_tokens": 50, "output_tokens": 2}),
+            {"type": "usage", "usage": {"input_tokens": 70, "output_tokens": 7}},
+            self.codex_counts(first, wrapped=True),
+            {"type": "turn.completed", "usage": first},
+            {"type": "turn.started"},
+            self.codex_counts(total),
+            {"type": "turn.completed", "usage": second},
+            {"type": "usage", "usage": total},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}},
+        ])
+        self.assertTrue(result.ok)
+        self.assertFalse(result.usage_partial)
+        self.assertEqual(result.usage, total)
+        normalized = normalize_usage(result.usage, "codex")
+        self.assertEqual((normalized["input_total"], normalized["input_cached"]), (140, 80))
+
+    def test_codex_resume_returns_only_new_usage(self):
+        first = {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 10}
+        second = {"input_tokens": 40, "cached_input_tokens": 20, "output_tokens": 5}
+        total = {"input_tokens": 140, "cached_input_tokens": 80, "output_tokens": 15}
+        output = {"type": "agent_message", "text": "done"}
+        initial = self.run_codex_stream([
+            {"type": "thread.started", "thread_id": "t1"},
+            {"type": "turn.completed", "usage": first},
+            output,
+        ])
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "resume help")):
+            resumed = self.run_codex_stream([
+                {"type": "thread.started", "thread_id": "t1"},
+                self.codex_counts(first, first),
+                {"type": "turn.started"},
+                self.codex_counts(total, second, wrapped=True),
+                {"type": "turn.completed", "usage": second},
+                output,
+            ], session_id=initial.session_id)
+        self.assertTrue(initial.ok and resumed.ok)
+        self.assertEqual(self.codex.call_args.kwargs["cmd"][4:6], ["resume", "t1"])
+        self.assertEqual(resumed.usage, second)
+        self.assertEqual(merge_usage(initial.usage, resumed.usage), total)
+        self.assertFalse(resumed.usage_partial)
+
+    def test_codex_interruption_salvages_only_attributable_usage(self):
+        first = {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 10}
+        current = {"input_tokens": 40, "cached_input_tokens": 20, "output_tokens": 5}
+        total = {"input_tokens": 140, "cached_input_tokens": 80, "output_tokens": 15}
+        start = {"type": "turn.started"}
+        historical = self.codex_counts(first, first)
+        running = self.codex_counts(total, current, wrapped=True)
+        complete = {"type": "turn.completed", "usage": first}
+        cases = (
+            ("fresh without output", None, [], {}),
+            ("fresh running", None, [start, self.codex_counts(first)], first),
+            ("legacy usage only", None, [start, {"type": "usage", "usage": current}], current),
+            ("fresh completed", None, [start, complete], first),
+            ("fresh completed and running", None, [start, complete, start, running], total),
+            ("fresh mixed counters", None, [
+                start, complete, start, self.codex_counts({**total, "total_tokens": 155}),
+            ], {**total, "total_tokens": 155}),
+            ("resume baseline only", "t1", [historical, start], {}),
+            ("resume first total ambiguous", "t1", [start, self.codex_counts(total)], {}),
+            ("resume with baseline", "t1", [historical, start, running, running], current),
+            ("resume without baseline", "t1", [
+                start,
+                self.codex_counts({"input_tokens": 120, "cached_input_tokens": 70, "output_tokens": 12},
+                                  {"input_tokens": 20, "cached_input_tokens": 10, "output_tokens": 2}),
+                running, running,
+            ], current),
+        )
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "resume help")):
+            for cancelled in (False, True):
+                for name, session_id, events, expected in cases:
+                    with self.subTest(cancelled=cancelled, case=name):
+                        result = self.run_codex_stream(
+                            events, session_id=session_id, timeout=not cancelled, cancelled=cancelled
+                        )
+                        self.assertFalse(result.ok)
+                        self.assertEqual(result.usage, expected)
+                        self.assertIs(result.usage_partial, bool(expected))
 
 
 class ProcessTests(TempCase):
@@ -285,6 +385,26 @@ class EditTests(TempCase):
         self.assertEqual(self.path.read_bytes(), b"old\r\n")
         self.assertEqual(list(self.root.iterdir()), [self.path])
         self.assertFalse(self.touched)
+
+    def test_missing_target_reports_closest_line_with_60_character_preview(self):
+        line = "  closest line " + "abc" * 20
+        self.path.write_bytes(f"unrelated\r\n\r\n{line}\r\nanother line".encode("utf-8"))
+        self.assertEqual(
+            self.edit("\n  \n" + line.replace("closest", "closesx") + "\nmissing", "new"),
+            f'Error: target snippet not found in sample.txt. Closest match near line 3: "{line[:60]}"',
+        )
+        self.assertFalse(self.touched)
+
+    def test_missing_target_redacts_preview_and_omits_it_without_candidates(self):
+        # Place the dummy value across the 60-character boundary to verify redaction precedes slicing.
+        line = " " * 48 + "API_KEY=dummy-test-value"
+        self.path.write_text(line, encoding="utf-8")
+        result = self.edit(" " * 48 + "API_KEY=missing", "new")
+        self.assertIn('Closest match near line 1: "' + " " * 48 + 'API_KEY=[RED"', result)
+        self.assertNotIn("dummy", result)
+        for contents in ("", " \r\n\t"):
+            self.path.write_bytes(contents.encode("utf-8"))
+            self.assertEqual(self.edit("missing", "new"), "Error: target snippet not found in sample.txt.")
 
 
 class ProtocolTests(unittest.TestCase):
@@ -451,6 +571,236 @@ class WorktreeTests(TempCase):
             with self.subTest(failure=failure), mock.patch.object(worktree, "_run_git", side_effect=fake_git):
                 with self.assertRaisesRegex(RuntimeError, "read failed"):
                     worktree.inspect_worktree_diff(str(repo))
+
+
+class DeepSeekLoopTests(TempCase):
+    REPORT = (
+        "结论: 可签收\n状态: ✅完成\n做了什么: 无\n改动文件: 无\n"
+        "验收证据: 无\n遗留问题: 无\n待裁决: 无"
+    )
+
+    @staticmethod
+    def response(content="", *, usage=None, tool_calls=None):
+        message = {"role": "assistant", "content": content}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        return {"choices": [{"message": message}], "usage": usage or {}}
+
+    def run_script(self, responses, *, env=None, prompt="test prompt", **options):
+        self.store = mock.Mock()
+        self.store.load_session_messages.return_value = None
+        self.requests = []
+        script = iter(responses)
+
+        def complete(_base_url, _api_key, payload, **kwargs):
+            self.requests.append(json.loads(json.dumps(payload)))
+            response = next(script)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        with (
+            mock.patch.dict(os.environ, {
+                "DEEPSEEK_API_KEY": "test-only", "DEEPSEEK_FORMAT_GATE": "1",
+                "DEEPSEEK_FOLD_PROMPT_TOKENS": "40000", "DEEPSEEK_FOLD_INTERVAL": "4",
+                **(env or {}),
+            }),
+            mock.patch.object(deepseek_worker, "_chat_completion", side_effect=complete),
+        ):
+            return deepseek_worker.run_deepseek_task(
+                prompt, self.root, self.store, threading.Event(),
+                sandbox_mode="read-only", **options,
+            )
+
+    def test_step_budget_truncates_only_when_final_tool_work_remains(self):
+        for exhausted in (True, False):
+            with self.subTest(exhausted=exhausted):
+                calls = [
+                    {"id": f"call_{step}", "function": {"name": "list_files", "arguments": "{}"}}
+                    for step in range(3)
+                ]
+                result = self.run_script([
+                    self.response(tool_calls=[calls[0]]),
+                    self.response(tool_calls=[calls[1]]),
+                    self.response(tool_calls=[calls[2]]) if exhausted else self.response(self.REPORT),
+                ], max_steps=3)
+                self.assertTrue(result.ok)
+                self.assertEqual(result.usage["steps"], 3)
+                self.assertIs(result.usage["truncated"], exhausted)
+                self.assertEqual(self.requests[-1]["tool_choice"], "none")
+                self.assertEqual(
+                    result.output, "Reached max_steps (3). Files touched: []" if exhausted else self.REPORT
+                )
+                saved_messages = self.store.save_session_messages.call_args.args[1]
+                self.assertEqual([m["tool_call_id"] for m in saved_messages if m["role"] == "tool"],
+                                 ["call_0", "call_1"])
+
+    def test_fold_threshold_and_interval_preserve_prefix_between_folds(self):
+        cases = (
+            ("below threshold", "100", "3", [99] * 7, [0] * 8, 0),
+            ("exact threshold", "100", "3", [99, 99] + [100] * 5, [0, 0, 0, 3, 3, 3, 6, 6], 2),
+            ("interval only", "0", "4", [0] * 7, [0, 0, 0, 3, 3, 3, 3, 7], 2),
+        )
+        for name, threshold, interval, prompt_tokens, expected, folds in cases:
+            with self.subTest(name=name):
+                responses = [
+                    self.response(
+                        usage={"prompt_tokens": tokens},
+                        tool_calls=[
+                            {"id": f"call-{step}-{idx}", "type": "function",
+                             "function": {"name": "list_files", "arguments": "{}"}}
+                            for idx in range(7 if step == 0 else 1)
+                        ],
+                    )
+                    for step, tokens in enumerate(prompt_tokens)
+                ]
+                responses.append(self.response(self.REPORT))
+                with (
+                    mock.patch.object(deepseek_worker, "_execute_tool", return_value="x" * 700),
+                    mock.patch.object(deepseek_worker, "_fold_old_tool_messages",
+                                      wraps=deepseek_worker._fold_old_tool_messages) as fold,
+                ):
+                    result = self.run_script(responses, env={
+                        "DEEPSEEK_FOLD_PROMPT_TOKENS": threshold, "DEEPSEEK_FOLD_INTERVAL": interval,
+                    })
+                self.assertTrue(result.ok)
+                observed = [
+                    sum(m["role"] == "tool" and m["content"].startswith(deepseek_worker.FOLDED_PREFIX)
+                        for m in request["messages"])
+                    for request in self.requests
+                ]
+                self.assertEqual(observed, expected)
+                self.assertEqual(fold.call_count, folds)
+                self.assertEqual(result.usage["fold_count"], folds)
+                self.assertEqual(result.usage["folded_messages"], expected[-1])
+
+    def test_fold_invalidates_only_reads_whose_results_were_folded(self):
+        for path in ("old.txt", "recent.txt"):
+            (self.root / path).write_text("x" * 1000 + "\n", encoding="utf-8")
+
+        def read(call_id, path):
+            return {"id": call_id, "type": "function",
+                    "function": {"name": "read_file", "arguments": json.dumps({"path": path})}}
+
+        fillers = [
+            {"id": f"list-{idx}", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
+            for idx in range(5)
+        ]
+        result = self.run_script([
+            self.response(tool_calls=[read("old", "old.txt"), *fillers, read("recent", "recent.txt")],
+                          usage={"prompt_tokens": 40000}),
+            self.response(tool_calls=[read("old-again", "old.txt"), read("recent-again", "recent.txt")]),
+            self.response(self.REPORT),
+        ], env={"DEEPSEEK_FOLD_INTERVAL": "2"})
+        outputs = {m["tool_call_id"]: m["content"] for m in self.requests[-1]["messages"] if m["role"] == "tool"}
+        self.assertTrue(outputs["old"].startswith(deepseek_worker.FOLDED_PREFIX))
+        self.assertTrue(outputs["old-again"].startswith("File: old.txt"))
+        self.assertTrue(outputs["recent-again"].startswith("[Already read recent.txt"))
+        self.assertEqual(result.usage["folded_messages"], 1)
+
+    def test_compliant_reports_skip_rewrite(self):
+        reports = (
+            self.REPORT,
+            self.REPORT.replace(":", "：").replace("\n", "\r\n") + "\r\n",
+            self.REPORT + "\n补充" * 18,
+        )
+        for report in reports:
+            with self.subTest(report=report):
+                result = self.run_script([self.response(report)])
+                self.assertEqual(result.output, report)
+                self.assertEqual(result.usage["format_retry"], 0)
+                self.assertIs(result.usage["format_valid"], True)
+                self.assertEqual(len(self.requests), 1)
+
+    def test_report_violations_trigger_one_same_thread_text_rewrite(self):
+        cases = (
+            (self.REPORT.replace("待裁决: 无", "前文中的待裁决: 无"), "缺少行首字段 待裁决:"),
+            ("汇报如下\n" + self.REPORT, "首行未直接以结论:开头"),
+            ("\n" + self.REPORT, "首行未直接以结论:开头"),
+            (self.REPORT + "\n补充" * 19, "超过25行"),
+            ("", "汇报为空"),
+        )
+        for original, violation in cases:
+            with self.subTest(violation=violation, original=original):
+                first_usage = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+                rewrite_usage = {
+                    "prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23,
+                    "prompt_cache_hit_tokens": 8, "completion_tokens_details": {"reasoning_tokens": 1},
+                }
+                result = self.run_script([
+                    self.response(original, usage=first_usage),
+                    self.response(self.REPORT, usage=rewrite_usage),
+                ])
+                self.assertTrue(result.ok)
+                self.assertEqual(result.output, self.REPORT)
+                self.assertEqual(result.usage["format_retry"], 1)
+                self.assertIs(result.usage["format_valid"], True)
+                self.assertEqual(result.usage["steps"], 1)
+                self.assertEqual(result.usage["prompt_tokens"], 30)
+                self.assertEqual(result.usage["completion_tokens"], 5)
+                self.assertEqual(result.usage["total_tokens"], 35)
+                self.assertEqual(result.usage["cached_input_tokens"], 8)
+                self.assertEqual(result.usage["prompt_cache_miss_tokens"], 22)
+                self.assertEqual(result.usage["reasoning_tokens"], 1)
+                first, rewrite = self.requests
+                self.assertEqual(first["tool_choice"], "auto")
+                self.assertEqual(rewrite["tool_choice"], "none")
+                self.assertEqual(rewrite["messages"][:-2], first["messages"])
+                self.assertEqual(rewrite["messages"][-2], {"role": "assistant", "content": original})
+                self.assertEqual(rewrite["messages"][-1]["role"], "user")
+                self.assertIn(violation, rewrite["messages"][-1]["content"])
+                _, saved = self.store.save_session_messages.call_args.args
+                self.assertEqual(saved[:-1], rewrite["messages"])
+                self.assertEqual(saved[-1], {"role": "assistant", "content": self.REPORT})
+
+    def test_failed_and_empty_rewrites_keep_original(self):
+        original = self.response("结论: 原回复")
+        for extra, prompt_tokens in (
+            ([], 0),
+            ([TimeoutError("rewrite timed out")], 0),
+            ([self.response("  \n", usage={"prompt_tokens": 5})], 5),
+        ):
+            with self.subTest(extra=extra):
+                result = self.run_script([original, *extra])
+                self.assertTrue(result.ok)
+                self.assertEqual(result.output, "结论: 原回复")
+                self.assertEqual(result.usage["format_retry"], 1)
+                self.assertIs(result.usage["format_valid"], False)
+                self.assertEqual(result.usage["prompt_tokens"], prompt_tokens)
+                self.assertEqual(len(self.requests), 2)
+                _, saved = self.store.save_session_messages.call_args.args
+                self.assertEqual(saved[-1], {"role": "assistant", "content": "结论: 原回复"})
+
+    def test_nonempty_invalid_rewrite_is_returned_without_second_retry(self):
+        result = self.run_script([self.response("原回复"), self.response("仍缺字段")])
+        self.assertEqual(result.output, "仍缺字段")
+        self.assertEqual(result.usage["format_retry"], 1)
+        self.assertIs(result.usage["format_valid"], False)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_disabled_gate_or_short_deadline_skips_rewrite(self):
+        for options in ({"env": {"DEEPSEEK_FORMAT_GATE": "0"}}, {"timeout_seconds": 5}):
+            with self.subTest(options=options):
+                result = self.run_script([self.response("原回复")], **options)
+                self.assertEqual(result.output, "原回复")
+                self.assertEqual(result.usage["format_retry"], 0)
+                self.assertIs(result.usage["format_valid"], False)
+                self.assertEqual(len(self.requests), 1)
+
+    def test_blind_judge_keeps_its_json_output_contract(self):
+        from dispatcher.benchmark import _build_blind_judge_prompt
+
+        prompt = _build_blind_judge_prompt(
+            "Review", "benchmark", ["quality"],
+            [{"blind_label": "Candidate A", "output": "sample A"},
+             {"blind_label": "Candidate B", "output": "sample B"}],
+        )
+        verdict = '{"winner":"Candidate A","evaluations":[]}'
+        result = self.run_script([self.response(verdict)], prompt=prompt)
+        self.assertEqual(result.output, verdict)
+        self.assertEqual(result.usage["format_retry"], 0)
+        self.assertEqual(len(self.requests), 1)
+        self.assertNotIn(deepseek_worker.WORKER_REPORT_FORMAT_RULE, self.requests[0]["messages"][0]["content"])
 
 
 class UnifiedReportFormatTests(unittest.TestCase):

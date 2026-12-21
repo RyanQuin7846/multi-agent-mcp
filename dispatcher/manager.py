@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import platform
 import shutil
 import sys
@@ -91,6 +92,25 @@ def clamp_limit(value: Any, default: int = DEFAULT_LIST_LIMIT) -> int:
     if num is None or num <= 0:
         num = default
     return max(1, min(num, MAX_LIST_LIMIT))
+
+
+DEFAULT_MAX_CONCURRENT_TASKS = 3
+
+
+def resolve_max_concurrent_tasks() -> int:
+    """``MULTI_AGENT_MAX_CONCURRENT_TASKS``: default 3; <=0 disables the cap; invalid -> default."""
+    raw = os.environ.get("MULTI_AGENT_MAX_CONCURRENT_TASKS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_CONCURRENT_TASKS
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_TASKS
+
+
+def fanout_enforced() -> bool:
+    """``MULTI_AGENT_ENFORCE_FANOUT=1`` hard-blocks over-limit dispatches (default ``0`` = soft warning)."""
+    return os.environ.get("MULTI_AGENT_ENFORCE_FANOUT", "0").strip() == "1"
 
 
 class TaskConflictError(RuntimeError, ValueError):
@@ -402,6 +422,25 @@ class DispatchManager:
         effective_max_steps = max(3, min(100, int(max_steps))) if max_steps is not None else None
         norm_model = model.strip() if isinstance(model, str) and model.strip() else None
 
+        # --- P1-1 fan-out cap: count running tasks before starting a new one ---
+        max_concurrent = resolve_max_concurrent_tasks()
+        fanout_warning: dict[str, Any] | None = None
+        if max_concurrent > 0:
+            running_count = self._count_running_tasks()
+            if running_count >= max_concurrent:
+                hint = (
+                    f"Fan-out limit reached: {running_count} running >= {max_concurrent} "
+                    "(MULTI_AGENT_MAX_CONCURRENT_TASKS). Wait for running tasks via check_task before dispatching more."
+                )
+                if fanout_enforced():
+                    return {
+                        "error": "fanout_limit_exceeded",
+                        "running_count": running_count,
+                        "max_concurrent": max_concurrent,
+                        "hint": hint + " Set MULTI_AGENT_ENFORCE_FANOUT=0 for soft warnings.",
+                    }
+                fanout_warning = {"running_count": running_count, "max_concurrent": max_concurrent, "hint": hint}
+
         effective_model, effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
             worker=w,
             requested_model=norm_model,
@@ -462,7 +501,7 @@ class DispatchManager:
             self.store.append_log(task_id, f"[quota] {quota_guard['message']}")
         elif quota_recovered:
             self.store.append_log(task_id, f"[quota] {quota_recovered}")
-        return self._launch_round(
+        result = self._launch_round(
             task_id=task_id,
             round_no=1,
             worker=w,
@@ -478,6 +517,17 @@ class DispatchManager:
             read_only_dirs=validated_refs,
             context_files=validated_files,
         )
+        if fanout_warning is not None and isinstance(result, dict):
+            result["fanout_warning"] = {
+                "running_count": fanout_warning["running_count"],
+                "max_concurrent": fanout_warning["max_concurrent"],
+            }
+            existing_hint = result.get("hint")
+            result["hint"] = f"{existing_hint} | {fanout_warning['hint']}" if existing_hint else fanout_warning["hint"]
+        return result
+
+    def _count_running_tasks(self) -> int:
+        return sum(1 for t in self.store.list_tasks(limit=10**9) if t.get("status") == "running")
 
     def revise_task(
         self,

@@ -26,6 +26,7 @@ description: >-
 2. **阶段路由（`scaffold` vs `converge`）与止损**：
    - **`scaffold`（从零搭架子 / 跨模块重构）**：可建隔离 `worktree`，按难度选用 `medium` 或升档模型并行推进；复杂任务先开 1 轮只读对齐会写进白板再写码。
    - **`converge`（已有架子的参数/曲线/局部手感微调）**：**禁止冷启动重型派单**。优先复用原线程 `revise_task`；若仅剩局部参数/角度/节奏收口，由 Team Lead 或轻量模型在既有分支直接微调。
+   - **SAS 优先、MAS 为有条件例外**：派单前先过三问——(a) 能否由同一 worker 在同线程用 `revise_task` 续做（保持 prefix cache，避免小改动冷启动新会话）；(b) 子任务是否写域互斥且聚合轻、可并发降尾延迟；(c) 是否需要异构模型/工具能力，或弱底座用独立新上下文克服早停。三问皆否则默认单上下文完成，不派多单。
    - **2 轮止损与延迟清理**：连续 2 轮工程测试全绿但用户仍不满意，立即止损并与用户对齐方向或接管收口；**用户确认体验/合并前，禁止 `worktree_cleanup(force=true)`**（此“2 轮止损”指面向用户的收敛上限；交叉审阅的“2 轮修订”见 `references/review_and_benchmark.md`）。
 3. **验收分级与禁造一次性管线**：
    - **静态检查（单测 / 静态截图）≠ 动态/主观体验验收**。涉及时间轴、动画流畅度或交互手感时，静态截图仅作位姿辅助，必须辅以动态回放或帧差/轨迹数据断言，否则必须显式标注“动态体验待用户确认”，禁止宣称完成。
@@ -43,7 +44,7 @@ description: >-
 
 5. **Windows 沙箱、省 Token 与命名规范**：
    - **沙箱**：Windows 下写代码/跑测试/读工作区外 Skill 目录，首次 `dispatch_task` 对 `claude`/`codex` 传 `sandbox_mode="full-access"`（`revise_task` 无法热切 Codex 沙箱，运行中任务再次 `revise_task` 会被拒绝）；纯审阅/红队/盲评一律 `sandbox_mode="read-only"`。`read_only_dirs` 须为绝对路径（DeepSeek 为 `@refN` 强只读；Claude/Codex 为提示词约定，防篡改参考库请派 DeepSeek 或 `read-only`）。
-   - **省 Token**：并行派发后用 `check_task(task_ids=[...], wait_seconds=120)` 批量长等待（`<60s` 微任务合批，`check_task` 默认只回前 1200 字）；禁止 Team Lead 读大日志或大改工程文件（单次 `read_file` ≤200 行，仅 `converge` 局部参数可直改）；优先 `worktree_diff(..., summary_only=true)` 或 `scripts/magent.py diff-summary`；派单 ≥8~10 次或上下文 ~100KB 时 `/compact`。
+   - **省 Token**：并行派发后用 `check_task(task_ids=[...], wait_seconds=120)` 批量长等待（`<60s` 微任务合批，`check_task` 默认只回前 1200 字）；禁止 Team Lead 读大日志或大改工程文件（单次 `read_file` ≤200 行，仅 `converge` 局部参数可直改）；优先 `worktree_diff(..., summary_only=true)` 或 `scripts/magent.py diff-summary`；派单 ≥8~10 次或上下文 ~100KB 时 `/compact`。派单公共前缀保持稳定顺序（公共规则在前、动态任务/轮次证据附后，不夹动态时间戳），以提升 prefix cache 命中率。
    - **标题**：`task_label` / `title`（含 `blind_benchmark`）必须为 **`MMDD｜类型｜主题`**（只选一个：`修复＞发布＞功能＞优化＞设计＞文档＞研究＞探索`；`MMDD` 取 `created_at`；`｜` 两侧无空格，主题不含 `｜`/`|` 与换行，4–14 汉字或中英混排 ≤24 字符；简写 `类型｜主题` 由服务端补 `MMDD`；`revise_task` 保持原标题）。
    - **完工汇报**：关闭派单/批次或需用户裁决时，按 [references/meeting_room_templates.md](references/meeting_room_templates.md) §4.4（收尾 6 标签 `结论/状态/交付/验证/遗留/待办` 空行分隔、批次每任务 1 行、裁决征询）输出，不套 Markdown 表格；日常问答首句即答案。Worker 汇报与白板流水口径见 §4 及 `AGENTS.md`。
 

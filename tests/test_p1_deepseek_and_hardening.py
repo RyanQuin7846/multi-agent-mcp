@@ -291,6 +291,9 @@ class TestFolding(unittest.TestCase):
             )
         return snaps, res
 
+    @mock.patch.dict("os.environ", {
+        "DEEPSEEK_FOLD_PROMPT_TOKENS": "0", "DEEPSEEK_FOLD_INTERVAL": "1", "DEEPSEEK_FORMAT_GATE": "0",
+    })
     def test_reread_denied_while_recent_but_allowed_after_fold(self) -> None:
         # immediate duplicate -> notice
         snaps, res = self._run_scripted([("read_file", {"path": "a.py"}), ("read_file", {"path": "a.py"})])

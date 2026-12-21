@@ -21,7 +21,7 @@ from .base import (
     validate_cli_arg,
     windows_no_window_kwargs,
 )
-from ..usage import TIMEOUT_MARKER
+from ..usage import TIMEOUT_MARKER, merge_usage
 
 
 SANDBOX_MAP = {
@@ -108,12 +108,28 @@ def _resume_args(binary: str, session_id: str, sandbox: str, on_log: LogCallback
     return ["exec", "resume", session_id, "-s", sandbox]
 
 
-def _parse_codex_jsonl(raw_stdout: str) -> tuple[str | None, str, dict[str, Any]]:
-    """Extract thread_id/session_id, last assistant message, and usage from codex --json JSONL."""
+def _token_usage_delta(current: dict[str, Any], previous: dict[str, Any]) -> dict[str, int]:
+    delta = {}
+    for key, value in current.items():
+        if type(value) is int and value >= 0:
+            old = previous.get(key, 0)
+            delta[key] = max(0, value - old) if type(old) is int else value
+    return delta
+
+
+def _parse_codex_jsonl(
+    raw_stdout: str, *, resumed: bool = False
+) -> tuple[str | None, str, dict[str, Any], bool]:
+    """Extract session, last assistant message, and usage for this invocation."""
     thread_id: str | None = None
     messages: list[str] = []
     usage: dict[str, Any] = {}
+    reported_usage: dict[str, Any] = {}
     running_usage: dict[str, Any] = {}
+    previous_total: dict[str, Any] | None = None if resumed else {}
+    turn_open = True  # Older wrappers omit turn.started.
+    turn_started = False
+    missing_final_usage = False
 
     for line in raw_stdout.splitlines():
         stripped = line.strip()
@@ -132,14 +148,42 @@ def _parse_codex_jsonl(raw_stdout: str) -> tuple[str | None, str, dict[str, Any]
                     thread_id = event[key]
                     break
 
-        if isinstance(event.get("usage"), dict):
-            usage = event["usage"]
-        else:
-            # Running token_count events (info.total_token_usage) give a partial tally if no turn.completed arrives.
-            body = event.get("payload") if isinstance(event.get("payload"), dict) else event
-            info = body.get("info") if isinstance(body.get("info"), dict) else {}
-            if body.get("type") == "token_count" and isinstance(info.get("total_token_usage"), dict):
-                running_usage = info["total_token_usage"]
+        body = event.get("payload") if isinstance(event.get("payload"), dict) else event
+        event_type = body.get("type")
+        event_usage = body.get("usage")
+        if event_type in ("turn.started", "turn_started", "task_started"):
+            turn_open = turn_started = True
+            reported_usage = {}
+            running_usage = {}
+        elif event_type == "turn.completed":
+            # Exec reports per-turn totals. They supersede any snapshots of that same turn.
+            if isinstance(event_usage, dict) and event_usage:
+                usage = merge_usage(usage, event_usage)
+                if previous_total is not None:
+                    # A wrapper may emit completion without a final token_count snapshot.
+                    previous_total = merge_usage(previous_total, _token_usage_delta(event_usage, running_usage))
+            else:
+                usage = merge_usage(usage, reported_usage or running_usage)
+                missing_final_usage = True
+            turn_open = turn_started = False
+            reported_usage = {}
+            running_usage = {}
+        elif event_type == "token_count":
+            info = body.get("info")
+            total = info.get("total_token_usage") if isinstance(info, dict) else None
+            if isinstance(total, dict) and total:
+                if previous_total is not None:
+                    delta = _token_usage_delta(total, previous_total)
+                else:
+                    # The first resume snapshot can include prior turns. With no
+                    # baseline, only a latest-request count observed in a started turn is attributable.
+                    last = info.get("last_token_usage")
+                    delta = _token_usage_delta(last, {}) if turn_started and isinstance(last, dict) else {}
+                previous_total = total
+                if turn_open and any(delta.values()):
+                    running_usage = merge_usage(running_usage, delta)
+        elif turn_open and isinstance(event_usage, dict) and event_usage:
+            reported_usage = event_usage
 
         # Capture assistant text across common Codex JSONL event shapes
         item = event.get("item")
@@ -155,7 +199,14 @@ def _parse_codex_jsonl(raw_stdout: str) -> tuple[str | None, str, dict[str, Any]
                 messages.append(text.strip())
 
     last_msg = messages[-1] if messages else ""
-    return thread_id, last_msg, usage or running_usage
+    usage = merge_usage(usage, reported_usage or running_usage)
+    input_tokens = usage.get("input_tokens")
+    output_tokens = usage.get("output_tokens")
+    if "total_tokens" in usage and type(input_tokens) is type(output_tokens) is int:
+        # Some events omit this field. Derive it from both inclusive counts when available.
+        usage["total_tokens"] = input_tokens + output_tokens
+    usage_partial = bool(usage) and (missing_final_usage or (bool(running_usage) and not reported_usage))
+    return thread_id, last_msg, usage, usage_partial
 
 
 def run_codex_task(
@@ -234,21 +285,23 @@ def run_codex_task(
             timeout_seconds=timeout_seconds,
         )
 
+        parsed_thread_id, parsed_msg, usage, usage_partial = _parse_codex_jsonl(
+            stdout_text, resumed=session_id is not None
+        )
+        # On interruption, keep any flushed usage as a lower bound. Empty usage
+        # remains missing, in line with the other workers.
+        usage_partial |= bool(usage) and (cancelled or TIMEOUT_MARKER in stderr_text)
         if cancelled:
-            _, _, partial_usage = _parse_codex_jsonl(stdout_text)
             return WorkerResult(
                 ok=False,
                 output="",
                 session_id=session_id,
                 error="Task cancelled by user/orchestrator.",
-                usage=partial_usage,
-                usage_partial=bool(partial_usage),
+                usage=usage,
+                usage_partial=usage_partial,
                 raw_exit_code=exit_code,
             )
 
-        parsed_thread_id, parsed_msg, usage = _parse_codex_jsonl(stdout_text)
-        # A timed-out run only has whatever turn.completed events were flushed before the kill: a lower bound.
-        usage_partial = bool(usage) and TIMEOUT_MARKER in stderr_text
         resolved_session = parsed_thread_id or session_id
 
         file_msg = ""

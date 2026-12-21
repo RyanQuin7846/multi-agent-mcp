@@ -328,8 +328,9 @@ if out_file:
             call_index["i"] += 1
             return responses[idx]
 
-        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test-key"}), mock.patch.object(
-            deepseek_worker, "_chat_completion", side_effect=fake_chat
+        with (
+            mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test-key", "DEEPSEEK_FORMAT_GATE": "0"}),
+            mock.patch.object(deepseek_worker, "_chat_completion", side_effect=fake_chat),
         ):
             mgr = DispatchManager(self.state_dir)
             r1 = mgr.dispatch_task(
@@ -494,8 +495,9 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
             ds_idx["i"] += 1
             return resp
 
-        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test-key"}), mock.patch.object(
-            deepseek_worker, "_chat_completion", side_effect=fake_ds_chat
+        with (
+            mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test-key", "DEEPSEEK_FORMAT_GATE": "0"}),
+            mock.patch.object(deepseek_worker, "_chat_completion", side_effect=fake_ds_chat),
         ):
             mgr = DispatchManager(self.state_dir)
             d1 = mgr.dispatch_task(

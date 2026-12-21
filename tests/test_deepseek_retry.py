@@ -38,7 +38,10 @@ class DeepSeekRetryTests(unittest.TestCase):
             'choices': [{'message': {'content': 'done'}}],
             'usage': {'prompt_tokens': 8, 'completion_tokens': 2, 'total_tokens': 10},
         }).encode())
-        with mock.patch.object(self.cancel, 'wait', return_value=False) as wait:
+        with (
+            mock.patch.dict('os.environ', {'DEEPSEEK_FORMAT_GATE': '0'}),
+            mock.patch.object(self.cancel, 'wait', return_value=False) as wait,
+        ):
             result, urlopen = self.run_worker([self.http_error(429, {'Retry-After': '2'}), reply])
         self.assertTrue(result.ok)
         self.assertEqual(result.output, 'done')

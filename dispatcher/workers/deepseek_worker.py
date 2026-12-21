@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,9 @@ KEEP_RECENT_TOOL_MESSAGES = 6
 READ_FILE_MAX_BYTES = 5 * 1024 * 1024
 FOLD_MIN_CHARS = 600
 FOLDED_PREFIX = "[folded "
+DEFAULT_FOLD_PROMPT_TOKENS = 40_000
+DEFAULT_FOLD_INTERVAL = 4
+FORMAT_RETRY_MIN_SECONDS = 5
 WORKER_REPORT_FORMAT_RULE = (
     "6. Unified report format (MANDATORY for completion, read-only review, and revision): "
     "your final reply MUST start directly with '结论:' (no preamble/greetings/sign-off, no extra sections, no headings or Markdown tables, <=25 lines total; "
@@ -63,6 +67,31 @@ WORKER_REPORT_FORMAT_RULE = (
     "遗留问题: 无 | （≤3 条：[阻塞|风险|提示] 影响 + 下一步（责任人））\n"
     "待裁决: 无 | （≤2 条：选项 A/B | 推荐:<X> | 理由≤20字 | 决策人）\n"
 )
+
+
+def _validate_worker_report(text: str) -> list[str]:
+    """Return format violations in the final report."""
+    stripped = text.strip()
+    if not stripped:
+        return ["汇报为空"]
+
+    lines = text.splitlines()
+    violations = []
+    if not lines[0].startswith(("结论:", "结论：")):
+        violations.append("首行未直接以结论:开头")
+    for field in ("结论", "状态", "做了什么", "改动文件", "验收证据", "遗留问题", "待裁决"):
+        if not any(line.startswith((f"{field}:", f"{field}：")) for line in lines):
+            violations.append(f"缺少行首字段 {field}:")
+    if len(stripped.splitlines()) > 25:
+        violations.append("超过25行")
+    return violations
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, ""))
+    except ValueError:
+        return default
 
 
 def _read_file_max_chars() -> int:
@@ -91,11 +120,13 @@ def _invalidate_reads(read_cache: dict | None, target: Path | None = None) -> No
         del read_cache[key]
 
 
-def _fold_old_tool_messages(messages: list[dict[str, Any]]) -> set[str]:
+def _fold_old_tool_messages(
+    messages: list[dict[str, Any]], *, folded_messages: list[dict[str, Any]] | None = None,
+) -> set[str]:
     """Fold bulky old ``tool`` results in place; keep the newest KEEP_RECENT_TOOL_MESSAGES intact.
 
     Never removes messages or touches ``tool_call_id`` / non-tool roles. Idempotent and deterministic.
-    Returns the tool_call_ids that were folded by this call.
+    Returns folded tool_call_ids and optionally collects the individual folded messages.
     """
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     if len(tool_idx) <= KEEP_RECENT_TOOL_MESSAGES:
@@ -133,6 +164,8 @@ def _fold_old_tool_messages(messages: list[dict[str, Any]]) -> set[str]:
         preview = preview.strip()[:100]
         msg["content"] = f"{FOLDED_PREFIX}{name} result: {preview}, originally {len(content)} chars]"
         folded.add(call_id)
+        if folded_messages is not None:
+            folded_messages.append(msg)
     return folded
 
 
@@ -600,7 +633,26 @@ def _execute_tool(
             target_str = target_str.replace("\r\n", "\n").replace("\n", newline)
             replacement = replacement.replace("\r\n", "\n").replace("\n", newline)
             if target_str not in text:
-                return f"Error: target snippet not found in {rel}."
+                error = f"Error: target snippet not found in {rel}."
+                first_line = next((line for line in target_str.splitlines() if line.strip()), "")
+                if not first_line:
+                    return error
+                best_score = -1.0
+                closest = ""
+                private_keys: dict[str, int] = {}
+                matcher = SequenceMatcher(None, "", first_line)
+                for line_no, line in enumerate(text.splitlines(), 1):
+                    safe_line = _redact_credentials(line, private_keys)
+                    if not line.strip() or not safe_line:
+                        continue
+                    matcher.set_seq1(line)
+                    score = matcher.ratio()
+                    if score > best_score:
+                        best_score = score
+                        closest = f' Closest match near line {line_no}: "{safe_line[:60]}"'
+                        if score == 1.0:
+                            break
+                return error + closest
             count = text.count(target_str)
             new_text = text.replace(target_str, replacement, 1)
             _atomic_replace(target, bom + new_text.encode(encoding))
@@ -645,6 +697,7 @@ def _chat_completion(
     *,
     deadline: float | None = None,
     cancel_event: threading.Event | None = None,
+    max_retries: int = _MAX_REQUEST_RETRIES,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -658,7 +711,7 @@ def _chat_completion(
         },
     )
     retried_timeout = False
-    for attempt in range(_MAX_REQUEST_RETRIES + 1):
+    for attempt in range(max_retries + 1):
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("Task cancelled by user/orchestrator.")
         request_timeout = timeout_seconds
@@ -668,7 +721,7 @@ def _chat_completion(
                 raise TimeoutError("DeepSeek task deadline reached.")
             request_timeout = min(request_timeout, remaining)
 
-        retryable = attempt < _MAX_REQUEST_RETRIES
+        retryable = attempt < max_retries
         delay = 0.5 * 2**attempt
         try:
             with urllib.request.urlopen(req, timeout=request_timeout) as resp:
@@ -736,6 +789,15 @@ def run_deepseek_task(
     effective_max_steps = (
         max(3, min(100, int(max_steps))) if max_steps is not None else _default_max_steps()
     )
+    fold_prompt_tokens = _env_int("DEEPSEEK_FOLD_PROMPT_TOKENS", DEFAULT_FOLD_PROMPT_TOKENS)
+    fold_interval = max(1, _env_int("DEEPSEEK_FOLD_INTERVAL", DEFAULT_FOLD_INTERVAL))
+    # The built-in blind judge has its own JSON contract in dispatcher/benchmark.py.
+    is_blind_judge = (
+        sandbox_mode == "read-only"
+        and prompt.startswith("你是一位严格、客观的匿名盲测评委（Blind Evaluator）。\n")
+        and "请只输出一个合法 JSON 对象" in prompt
+    )
+    format_gate = not is_blind_judge and os.environ.get("DEEPSEEK_FORMAT_GATE", "1").strip() != "0"
     resolved_ref_dirs: list[Path] = []
     for rd in read_only_dirs or []:
         rp = Path(rd).resolve()
@@ -763,6 +825,7 @@ def run_deepseek_task(
 
     messages = store.load_session_messages(resolved_session)
     if messages is None:
+        report_rule = "" if is_blind_judge else WORKER_REPORT_FORMAT_RULE
         system_prompt = (
             "You are DeepSeek, a fast, pragmatic software engineering and research worker agent dispatched by a Team Lead.\n"
             f"Workspace root: {working_dir}\n"
@@ -775,7 +838,7 @@ def run_deepseek_task(
             "3. Never build throwaway media/screenshot scripts in .pytest_tmp/; reuse repo scripts or scripts/magent.py.\n"
             "4. Static tests/frames != dynamic UX; if dynamic verification is missing, explicitly state 'pending user verification'.\n"
             "5. Stop and report when hitting Stop Condition or 2 green test rounds without convergence; on revise_task, keep '结论:' on line 1 and list per-ID status (ACCEPT/PARTIAL/REJECT) right after.\n"
-            f"{WORKER_REPORT_FORMAT_RULE}"
+            f"{report_rule}"
             "Use the provided workspace tools to inspect files and apply exact changes when allowed.\n"
             "Stay strictly within the scope of the assigned task."
         )
@@ -805,7 +868,39 @@ def run_deepseek_task(
         "cached_input_tokens": 0,
         "prompt_cache_miss_tokens": 0,
         "reasoning_tokens": 0,
+        "fold_count": 0,
+        "folded_messages": 0,
+        "format_retry": 0,
+        "format_valid": False,
+        "truncated": False,
     }
+    last_prompt_tokens = 0
+    last_fold_check_step = 0
+
+    def _account_usage(response: dict[str, Any]) -> int:
+        step_usage = response.get("usage") or {}
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            usage_totals[key] += int(step_usage.get(key) or 0)
+        details = step_usage.get("prompt_tokens_details")
+        if not isinstance(details, dict):
+            details = {}
+        cache_hit = int(
+            step_usage.get("prompt_cache_hit_tokens")
+            or step_usage.get("cached_tokens")
+            or details.get("cached_tokens")
+            or 0
+        )
+        usage_totals["cached_input_tokens"] += cache_hit
+        step_prompt = int(step_usage.get("prompt_tokens") or 0)
+        raw_miss = step_usage.get("prompt_cache_miss_tokens")
+        usage_totals["prompt_cache_miss_tokens"] += (
+            int(raw_miss) if isinstance(raw_miss, (int, float)) and not isinstance(raw_miss, bool)
+            else max(0, step_prompt - cache_hit)
+        )
+        comp_details = step_usage.get("completion_tokens_details")
+        if isinstance(comp_details, dict):
+            usage_totals["reasoning_tokens"] += int(comp_details.get("reasoning_tokens") or 0)
+        return step_prompt
 
     if on_log:
         ref_tag = f" refs={len(resolved_ref_dirs)}" if resolved_ref_dirs else ""
@@ -843,11 +938,19 @@ def run_deepseek_task(
             return _fail(reason)
 
         is_final_step = step == effective_max_steps
-        # Fold aged tool results; a folded read is no longer "earlier output", so allow re-reading it.
-        folded_ids = _fold_old_tool_messages(messages)
-        if folded_ids:
-            for key in [k for k, v in read_cache.items() if v.get("call_id") in folded_ids]:
-                del read_cache[key]
+        if (
+            (fold_prompt_tokens <= 0 or last_prompt_tokens >= fold_prompt_tokens)
+            and step - last_fold_check_step >= fold_interval
+        ):
+            last_fold_check_step = step
+            folded_messages = []
+            folded_ids = _fold_old_tool_messages(messages, folded_messages=folded_messages)
+            if folded_messages:
+                usage_totals["fold_count"] += 1
+                usage_totals["folded_messages"] += len(folded_messages)
+                # A folded read is no longer "earlier output", so allow re-reading it.
+                for key in [k for k, v in read_cache.items() if v.get("call_id") in folded_ids]:
+                    del read_cache[key]
         payload: dict[str, Any] = {
             "model": resolved_model,
             "messages": messages,
@@ -867,28 +970,7 @@ def run_deepseek_task(
         # Failed attempts, including potentially billable timeouts, have no reported usage to count.
         # Account the response we already paid for BEFORE honouring a timeout/cancel that arrived meanwhile.
         usage_totals["steps"] = step
-        step_usage = resp.get("usage") or {}
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            usage_totals[k] += int(step_usage.get(k) or 0)
-        details = step_usage.get("prompt_tokens_details") if isinstance(step_usage.get("prompt_tokens_details"), dict) else {}
-        cache_hit = int(
-            step_usage.get("prompt_cache_hit_tokens")
-            or step_usage.get("cached_tokens")
-            or details.get("cached_tokens")
-            or 0
-        )
-        usage_totals["cached_input_tokens"] += cache_hit
-        step_prompt = int(step_usage.get("prompt_tokens") or 0)
-        raw_miss = step_usage.get("prompt_cache_miss_tokens")
-        usage_totals["prompt_cache_miss_tokens"] += (
-            int(raw_miss) if isinstance(raw_miss, (int, float)) and not isinstance(raw_miss, bool)
-            else max(0, step_prompt - cache_hit)
-        )
-        comp_details = (
-            step_usage.get("completion_tokens_details")
-            if isinstance(step_usage.get("completion_tokens_details"), dict) else {}
-        )
-        usage_totals["reasoning_tokens"] += int(comp_details.get("reasoning_tokens") or 0)
+        last_prompt_tokens = _account_usage(resp)
         if reason := _stop_reason():
             return _fail(reason)
 
@@ -897,7 +979,7 @@ def run_deepseek_task(
             return _fail(f"Empty response choices from DeepSeek API: {resp}")
 
         assistant_msg = choices[0].get("message") or {}
-        tool_calls = [] if is_final_step else (assistant_msg.get("tool_calls") or [])
+        tool_calls = assistant_msg.get("tool_calls") or []
         content = assistant_msg.get("content") or ""
         if content.strip():
             last_nonempty_content = content
@@ -906,9 +988,47 @@ def run_deepseek_task(
         stored_assistant: dict[str, Any] = {"role": "assistant", "content": content}
         if reasoning_content is not None:
             stored_assistant["reasoning_content"] = reasoning_content
+        if is_final_step and tool_calls:
+            # Preserve any text, but leave no unanswered tool calls in the saved session.
+            if content.strip():
+                messages.append(stored_assistant)
+            break
         if not tool_calls:
             messages.append(stored_assistant)
+            violations = _validate_worker_report(content)
+            if (
+                format_gate and violations and usage_totals["format_retry"] == 0
+                and not cancel_event.is_set()
+                and (deadline is None or deadline - time.monotonic() > FORMAT_RETRY_MIN_SECONDS)
+            ):
+                usage_totals["format_retry"] = 1
+                nudge = {
+                    "role": "user",
+                    "content": (
+                        f"格式问题：{'、'.join(violations)}。"
+                        "请保持原事实不变，首字符从结论:开始，补齐7字段且总计不超过25行。"
+                        "只输出汇报，不调用工具。"
+                    ),
+                }
+                rewrite_payload = {**payload, "messages": [*messages, nudge], "tool_choice": "none"}
+                try:
+                    rewrite = _chat_completion(
+                        base_url, api_key, rewrite_payload, deadline=deadline,
+                        cancel_event=cancel_event, max_retries=0,
+                    )
+                except Exception:  # A format rewrite is best-effort.
+                    pass
+                else:
+                    _account_usage(rewrite)
+                    rewrite_choices = rewrite.get("choices") or []
+                    if rewrite_choices:
+                        revised_message = rewrite_choices[0].get("message") or {}
+                        revised_content = revised_message.get("content")
+                        if isinstance(revised_content, str) and revised_content.strip():
+                            content = revised_content
+                            messages.extend((nudge, {"role": "assistant", "content": content}))
             final_content = content or last_nonempty_content
+            usage_totals["format_valid"] = not _validate_worker_report(final_content)
             store.save_session_messages(resolved_session, messages)
             if on_log:
                 suffix = " (soft wrap-up)" if is_final_step else ""
@@ -973,6 +1093,7 @@ def run_deepseek_task(
             if reason := _stop_reason():
                 return _fail(reason)
 
+    usage_totals["truncated"] = True
     store.save_session_messages(resolved_session, messages)
     return WorkerResult(
         ok=True,

@@ -130,6 +130,163 @@ def merge_usage(base: Any, add: Any) -> dict[str, Any]:
     return out
 
 
+def _round_opt(value: float | None) -> float | None:
+    return None if value is None else round(value, 2)
+
+
+PERCENTILE_LOW_SAMPLE_THRESHOLD = 20
+_ARM_FIELDS = (
+    "completed", "pass_rate", "p50_elapsed_seconds", "p90_elapsed_seconds", "elapsed_sample_count",
+    "timeout_count", "cache_read_ratio", "api_cost_usd_total", "revise_rounds_total",
+)
+
+
+def percentile(values: list[float], pct: float) -> float | None:
+    """Linear-interpolation percentile (``pct`` in 0..100); empty list -> ``None``."""
+    nums = sorted(float(v) for v in values if _num(v) is not None)
+    if not nums:
+        return None
+    pos = (max(0.0, min(100.0, float(pct))) / 100.0) * (len(nums) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(nums) - 1)
+    return nums[lo] + (nums[hi] - nums[lo]) * (pos - lo)
+
+
+def is_timeout_task(task: dict[str, Any]) -> bool:
+    """True for ``timed_out=True`` or a failed/interrupted/error task whose error mentions a timeout."""
+    if task.get("timed_out") is True:
+        return True
+    if task.get("status") in ("failed", "interrupted", "error", "cancelled"):
+        err = str(task.get("error") or "").lower()
+        return "timeout" in err or "timed out" in err
+    return False
+
+
+def summarize_tasks_telemetry(tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate stored task records (see ``_summarize_base``) plus latency percentiles, timeouts and ``by_arm``."""
+    tasks = [t for t in (tasks or []) if isinstance(t, dict)]
+    out = _summarize_base(tasks)
+    arms: dict[str, list[dict[str, Any]]] = {}
+    for t in tasks:
+        arm = t.get("arm") if t.get("arm") not in (None, "") else t.get("workflow_arm")
+        if arm not in (None, ""):
+            arms.setdefault(str(arm), []).append(t)
+    out["by_arm"] = {
+        arm: {"count": len(items), **{k: v for k, v in _summarize_base(items).items() if k in _ARM_FIELDS}}
+        for arm, items in sorted(arms.items())
+    }
+    return out
+
+
+def _summarize_base(tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate stored task records into one batch telemetry view (pure function, inputs not mutated).
+
+    Subscription quota and API dollars are never mixed: ``api_cost_usd_total`` sums only tasks that carry a numeric
+    ``cost_usd``; tasks without one are counted in ``cost_unknown_count`` (never filled with 0).
+    """
+    tasks = [t for t in (tasks or []) if isinstance(t, dict)]
+    counts = {"completed": 0, "failed": 0, "running": 0, "cancelled": 0, "interrupted": 0}
+    revise_total = 0
+    revised_tasks = 0
+    timeouts = 0
+    elapsed_samples: list[float] = []
+    sum_elapsed = 0.0
+    in_total = 0
+    cached_total = 0
+    usage_missing = 0
+    partial = 0
+    cost_total = 0.0
+    cost_tasks = 0
+    cost_unknown = 0
+    created: list[float] = []
+    updated: list[float] = []
+    by_worker: dict[str, dict[str, Any]] = {}
+
+    for t in tasks:
+        status = t.get("status")
+        if status in counts:
+            counts[status] += 1
+        worker = str(t.get("worker") or "unknown")
+        bw = by_worker.setdefault(
+            worker,
+            {"tasks": 0, "completed": 0, "failed": 0, "input_tokens": 0, "cache_read_tokens": 0,
+             "output_tokens": 0, "elapsed_seconds": 0.0, "api_cost_usd": 0.0, "cost_usd_tasks": 0},
+        )
+        bw["tasks"] += 1
+        if status in ("completed", "failed"):
+            bw[status] += 1
+
+        rounds = _num(t.get("rounds"))
+        extra = max(0, int(rounds) - 1) if rounds is not None else 0
+        revise_total += extra
+        if extra > 0:
+            revised_tasks += 1
+
+        if is_timeout_task(t):
+            timeouts += 1
+        el = _num(t.get("elapsed_seconds"))
+        if el is not None:
+            elapsed_samples.append(el)
+            sum_elapsed += el
+            bw["elapsed_seconds"] += el
+        c, u = _num(t.get("created_at")), _num(t.get("updated_at"))
+        if c is not None:
+            created.append(c)
+        if u is not None:
+            updated.append(u)
+
+        usage = t.get("usage")
+        if usage_is_empty(usage):
+            usage_missing += 1
+        else:
+            n = normalize_usage(usage, worker)
+            in_total += n["input_total"]
+            cached_total += n["input_cached"]
+            bw["input_tokens"] += n["input_total"]
+            bw["cache_read_tokens"] += n["input_cached"]
+            bw["output_tokens"] += n["output"]
+            if n["cost_usd"] is not None:
+                cost_total += n["cost_usd"]
+                cost_tasks += 1
+                bw["api_cost_usd"] += n["cost_usd"]
+                bw["cost_usd_tasks"] += 1
+            else:
+                cost_unknown += 1
+        if usage_is_empty(usage):
+            cost_unknown += 1
+        if t.get("usage_partial"):
+            partial += 1
+
+    terminal = counts["completed"] + counts["failed"] + counts["cancelled"] + counts["interrupted"]
+    wall = round(max(updated) - min(created), 2) if created and updated and max(updated) >= min(created) else None
+    for bw in by_worker.values():
+        bw["elapsed_seconds"] = round(bw["elapsed_seconds"], 2)
+        bw["api_cost_usd"] = round(bw["api_cost_usd"], 6) if bw["cost_usd_tasks"] else None
+    return {
+        "total_tasks": len(tasks),
+        **counts,
+        "pass_rate": round(counts["completed"] / terminal, 4) if terminal else None,
+        "revise_rounds_total": revise_total,
+        "revised_tasks_count": revised_tasks,
+        "end_to_end_wall_seconds": wall,
+        "sum_worker_elapsed_seconds": round(sum_elapsed, 2),
+        "elapsed_sample_count": len(elapsed_samples),
+        "p50_elapsed_seconds": _round_opt(percentile(elapsed_samples, 50)),
+        "p90_elapsed_seconds": _round_opt(percentile(elapsed_samples, 90)),
+        "percentile_low_sample_warning": 0 < len(elapsed_samples) < PERCENTILE_LOW_SAMPLE_THRESHOLD,
+        "timeout_count": timeouts,
+        "input_tokens_total": in_total,
+        "cache_read_tokens_total": cached_total,
+        "cache_read_ratio": round(cached_total / in_total, 4) if in_total > 0 else None,
+        "usage_missing_count": usage_missing,
+        "partial_count": partial,
+        "api_cost_usd_total": round(cost_total, 6) if cost_tasks else None,
+        "cost_usd_tasks_count": cost_tasks,
+        "cost_unknown_count": cost_unknown,
+        "by_worker": by_worker,
+    }
+
+
 def strip_lists(usage: Any) -> dict[str, Any]:
     """Copy of ``usage`` without bulky list values (e.g. Claude ``iterations[]``), for per-round records."""
     if not isinstance(usage, dict):
