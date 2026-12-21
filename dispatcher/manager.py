@@ -43,6 +43,14 @@ GIT_STATUS_VIEW_LIMIT = 10
 GEMINI_WEEKLY_LOW_PERCENT = 25.0
 GEMINI_WEEKLY_HINT = "Gemini weekly <25%: run /compact now, avoid local heavy reads, batch small tasks."
 BYPASS_HINT = "auto_downgrade=false bypassed quota downgrade; use only when user-requested or weekly >30%."
+INTERRUPTED_RESUME_HINT = (
+    "Task was interrupted (MCP server restarted or owner exited). Inspect git status in working_dir/worktree first: "
+    "if partial outputs should be continued, resume this thread via revise_task(task_id=...); otherwise dispatch a fresh task."
+)
+INTERRUPTED_FRESH_HINT = (
+    "Task was interrupted before a resumable session_id was recorded. Inspect git status in working_dir/worktree for any "
+    "partial outputs, then dispatch a fresh task without duplicating completed work."
+)
 
 # Claude / Codex CLIs only *see* reference dirs through the prompt: nothing at the OS level stops them from writing
 # there (especially under full-access). DeepSeek's in-process tools enforce it. Say so explicitly, never imply more.
@@ -1161,6 +1169,10 @@ class DispatchManager:
             view["files_touched"] = task.get("files_touched")
         if task.get("git_status"):
             view["git_status"] = (task.get("git_status") or [])[:GIT_STATUS_VIEW_LIMIT]
+        if status == "interrupted":
+            extra_hints.append(
+                INTERRUPTED_RESUME_HINT if task.get("session_id") else INTERRUPTED_FRESH_HINT
+            )
         if extra_hints:
             view["hint"] = " ".join(extra_hints)
         if status != "completed":

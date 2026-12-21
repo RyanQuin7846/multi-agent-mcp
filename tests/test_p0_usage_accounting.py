@@ -473,6 +473,33 @@ class TestInterruptedRecovery(unittest.TestCase):
             self.assertEqual(legacy["status"], "interrupted")
             self.assertNotIn("elapsed_seconds", legacy)  # no started_at -> left untouched
 
+    def test_check_task_interrupted_returns_recovery_hint(self) -> None:
+        from dispatcher.manager import DispatchManager, INTERRUPTED_FRESH_HINT, INTERRUPTED_RESUME_HINT
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            now = time.time()
+            rec = {
+                "with_sid": {
+                    "task_id": "with_sid", "worker": "codex", "status": "interrupted",
+                    "rounds": 1, "created_at": now - 100, "updated_at": now - 50,
+                    "session_id": "sid_123", "logs": [],
+                },
+                "no_sid": {
+                    "task_id": "no_sid", "worker": "codex", "status": "interrupted",
+                    "rounds": 1, "created_at": now - 100, "updated_at": now - 50,
+                    "logs": [],
+                },
+            }
+            (state / "tasks.json").write_text(json.dumps(rec), encoding="utf-8")
+            mgr = DispatchManager(state_dir=state)
+            v1 = mgr.check_task("with_sid", wait_seconds=0)
+            v2 = mgr.check_task("no_sid", wait_seconds=0)
+            self.assertEqual(v1["status"], "interrupted")
+            self.assertIn(INTERRUPTED_RESUME_HINT, v1.get("hint", ""))
+            self.assertEqual(v2["status"], "interrupted")
+            self.assertIn(INTERRUPTED_FRESH_HINT, v2.get("hint", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
