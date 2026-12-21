@@ -25,6 +25,13 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from dispatcher.credentials import _redact_credentials
+
+
 AGENT_DIRNAME = ".agent"
 BOARD_FILENAME = "BOARD.md"
 REJECTED_FILENAME = "rejected.md"
@@ -400,7 +407,8 @@ def cmd_board_append(args: argparse.Namespace, json_out: bool) -> int:
         raise CliError("--owner must not contain '[' or ']'")
     if any(ch.isspace() for ch in owner):
         raise CliError("--owner must not contain whitespace")
-    text = _single_line(args.text, "--text", limit=MAX_BOARD_TEXT)
+    text = _redact_credentials(_single_line(args.text, "--text", limit=MAX_BOARD_TEXT))
+    text = _single_line(text, "--text", limit=MAX_BOARD_TEXT)
 
     board = _board_path(repo)
     existed = board.exists()

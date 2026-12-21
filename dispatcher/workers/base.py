@@ -435,7 +435,7 @@ def run_subprocess_cancellable(
             for line in stream:
                 bucket.append(line)
                 if on_log and line.strip():
-                    on_log(f"[{label}] {line.rstrip()[:300]}")
+                    on_log(f"[{label}] {line.rstrip()}")
         finally:
             try:
                 stream.close()

@@ -21,6 +21,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from dispatcher import __version__
 from dispatcher.benchmark import BenchmarkManager
+from dispatcher.credentials import _redact_credentials, redact_log_lines
 from dispatcher.manager import MAX_CONTEXT_FILES, DispatchManager, clamp_limit, clamp_max_output_chars
 from dispatcher.mcp_protocol import StdioMCPServer, ToolResult
 from dispatcher.quota import QuotaService, resolve_worker_default_model
@@ -217,7 +218,7 @@ def _make_output_preview(output: str | None, max_chars: int = 200) -> str:
 
 
 def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
-    raw_logs = t.get("logs") or []
+    raw_logs = redact_log_lines(t.get("logs") or [])
     worker = str(t.get("worker") or "")
     resolved_model = t.get("model") or resolve_worker_default_model(worker, t.get("reasoning_effort"))
     return {
@@ -236,8 +237,8 @@ def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
         "elapsed_seconds": t.get("elapsed_seconds"),
         "created_at": t.get("created_at"),
         "updated_at": t.get("updated_at"),
-        "prompt": t.get("prompt") or "",
-        "last_feedback": t.get("last_feedback") or "",
+        "prompt": _redact_credentials(t.get("prompt") or ""),
+        "last_feedback": _redact_credentials(t.get("last_feedback") or ""),
         "output": t.get("output") or "",
         "error": t.get("error"),
         "usage": t.get("usage") or {},
@@ -424,7 +425,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
         recent = manager.store.list_tasks(limit=25)
         tasks_view = []
         for t in recent:
-            raw_logs = t.get("logs") or []
+            raw_logs = redact_log_lines(t.get("logs") or [])
             out_preview = _make_output_preview(t.get("output"))
             formatted_tail = [_humanize_log_line(x) for x in raw_logs[-4:]]
             last_activity = ""

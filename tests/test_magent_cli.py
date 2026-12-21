@@ -234,6 +234,19 @@ class TestBoardAppend(MagentCliTestCase):
         self.assertEqual(payload["chars"], 200)
         self.assertIn(msg, self.board_path(repo).read_text(encoding="utf-8"))
 
+    def test_append_redacts_credentials_before_writing_and_echoing(self) -> None:
+        repo = self.make_repo()
+        secret = "sk-AbCd0123EfGh4567IjKl8901"
+        res, payload = run_json(
+            "board", "append", "--owner", "lead", "--text", f"Review {secret}", "--json", cwd=repo,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(payload["text"], "Review [REDACTED:api-key]")
+        self.assertNotIn(secret, res.stdout)
+        board = self.board_path(repo).read_text(encoding="utf-8")
+        self.assertIn(payload["line"], board)
+        self.assertNotIn(secret, board)
+
     def test_append_rejects_201_chars_without_touching_board(self) -> None:
         repo = self.make_repo()
         self.init_board(repo)

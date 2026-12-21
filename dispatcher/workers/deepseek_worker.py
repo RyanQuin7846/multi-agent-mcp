@@ -19,6 +19,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+from ..credentials import _redact_credentials
 from ..store import TaskStore
 from .base import (
     LogCallback,
@@ -761,11 +762,14 @@ def run_deepseek_task(
         )
         messages = [{"role": "system", "content": system_prompt}]
     else:
-        # Per DeepSeek reasoning API spec, strip reasoning_content from previous user turns before starting a new turn.
+        # Strip reasoning_content from prior turns and filter old user prompts before reusing the session.
         for msg in messages:
             if msg.get("role") == "assistant" and "reasoning_content" in msg:
                 msg.pop("reasoning_content", None)
+            elif msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                msg["content"] = _redact_credentials(msg["content"])
 
+    prompt = _redact_credentials(prompt)
     user_prompt = f"{prompt}\n{ref_dir_note}" if (ref_dir_note and session_id) else prompt
     messages.append({"role": "user", "content": user_prompt})
     tools = _build_tool_schemas(sandbox_mode)

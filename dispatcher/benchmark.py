@@ -16,6 +16,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
+from .credentials import _redact_credentials
 from .manager import (
     DispatchManager,
     VALID_REASONING_EFFORTS,
@@ -478,6 +479,7 @@ class BenchmarkManager:
     ) -> dict[str, Any]:
         if not prompt.strip():
             raise ValueError("prompt cannot be empty.")
+        prompt = _redact_credentials(prompt)
         cwd = Path(working_dir).resolve()
         if not cwd.exists() or not cwd.is_dir():
             raise ValueError(f"working_dir does not exist or is not a directory: {cwd}")
@@ -561,7 +563,7 @@ class BenchmarkManager:
         dispatched_at = time.time()
         raw_title = (title or f"{clean_cat}盲测（{len(norm_candidates)}候选）").strip()
         clean_title = format_task_label(
-            raw_title,
+            _redact_credentials(raw_title),
             prompt=prompt,
             created_at=dispatched_at,
             sandbox_mode="read-only",
@@ -998,9 +1000,10 @@ class BenchmarkManager:
                 True,
             )
 
+        prompt = rec.get("prompt")
         view = {
             **BenchmarkManager.format_summary(rec),
-            "prompt": rec.get("prompt"),
+            "prompt": _redact_credentials(prompt) if isinstance(prompt, str) else prompt,
             "working_dir": rec.get("working_dir"),
             "candidates": [
                 {
