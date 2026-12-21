@@ -247,6 +247,47 @@ class TestBoardAppend(MagentCliTestCase):
         self.assertIn(payload["line"], board)
         self.assertNotIn(secret, board)
 
+    def test_append_strips_redundant_timestamp_and_owner_prefix(self) -> None:
+        repo = self.make_repo()
+        res, payload = run_json(
+            "board", "append", "--owner", "TeamLead",
+            "--text", "[TeamLead][1220 05:07] [1220 05:08] actual note", "--json", cwd=repo,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(payload["text"], "actual note")
+        self.assertNotIn("[1220 05:07]", payload["line"])
+
+    def test_append_preserves_issue_id_prefix(self) -> None:
+        repo = self.make_repo()
+        res, payload = run_json(
+            "board", "append", "--owner", "TeamLead",
+            "--text", "[R-01] keep issue tag", "--json", cwd=repo,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(payload["text"], "[R-01] keep issue tag")
+
+    def test_board_archive_moves_older_logs_and_keeps_header(self) -> None:
+        repo = self.make_repo()
+        self.init_board(repo)
+        for i in range(5):
+            r, _ = run_json(
+                "board", "append", "--owner", "TeamLead", "--text", f"entry-{i}", "--json", cwd=repo,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+        res, payload = run_json("board", "archive", "--keep", "2", "--json", cwd=repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(payload["archived_count"], 3)
+        self.assertEqual(payload["kept_count"], 2)
+        board_text = self.board_path(repo).read_text(encoding="utf-8")
+        self.assertIn("# 协作白板 (BOARD)", board_text)
+        self.assertNotIn("entry-0", board_text)
+        self.assertIn("entry-3", board_text)
+        self.assertIn("entry-4", board_text)
+        arch_text = Path(payload["archive_path"]).read_text(encoding="utf-8")
+        self.assertIn("entry-0", arch_text)
+        self.assertIn("entry-2", arch_text)
+        self.assertNotIn("entry-3", arch_text)
+
     def test_append_rejects_201_chars_without_touching_board(self) -> None:
         repo = self.make_repo()
         self.init_board(repo)

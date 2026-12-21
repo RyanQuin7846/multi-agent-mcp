@@ -37,6 +37,7 @@ BOARD_FILENAME = "BOARD.md"
 REJECTED_FILENAME = "rejected.md"
 
 DEFAULT_BOARD_LIMIT = 60
+DEFAULT_BOARD_ARCHIVE_KEEP = 10
 DEFAULT_DIFF_LIMIT = 40
 MAX_BOARD_TEXT = 200
 GIT_TIMEOUT = 30
@@ -45,6 +46,8 @@ STATUS_PREVIEW_LINES = 10
 REJECT_KEYS = ("location", "reason", "reopen", "recorded")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _HEAD_RE = re.compile(r"^\[(?P<id>[^\]]+)\]\s*(?P<title>.*)$")
+_BOARD_STAMP_TAG_RE = re.compile(r"^\[\d{4}\s+\d{2}:\d{2}\]\s*")
+_BOARD_LOG_LINE_RE = re.compile(r"^\[[^\[\]\s]+\]\[\d{4}\s+\d{2}:\d{2}\]\s+")
 
 BOARD_TEMPLATE = """# 协作白板 (BOARD)
 
@@ -399,6 +402,24 @@ def cmd_board_show(args: argparse.Namespace, json_out: bool) -> int:
     return 0
 
 
+def _strip_redundant_board_prefix(text: str, owner: str) -> str:
+    """Strip redundant leading [owner] or [MMDD HH:MM] tags from board append text."""
+    owner_tags = {owner.lower(), "teamlead", "team-lead", "lead"}
+    cleaned = text
+    while True:
+        m_ts = _BOARD_STAMP_TAG_RE.match(cleaned)
+        if m_ts:
+            cleaned = cleaned[m_ts.end():]
+            continue
+        if cleaned.startswith("["):
+            end = cleaned.find("]")
+            if end > 1 and cleaned[1:end].strip().lower() in owner_tags:
+                cleaned = cleaned[end + 1:].lstrip()
+                continue
+        break
+    return cleaned.strip() or text
+
+
 def cmd_board_append(args: argparse.Namespace, json_out: bool) -> int:
     repo = _resolve_repo(args)
     _require_git_repo(repo, "append to a board")
@@ -407,7 +428,8 @@ def cmd_board_append(args: argparse.Namespace, json_out: bool) -> int:
         raise CliError("--owner must not contain '[' or ']'")
     if any(ch.isspace() for ch in owner):
         raise CliError("--owner must not contain whitespace")
-    text = _redact_credentials(_single_line(args.text, "--text", limit=MAX_BOARD_TEXT))
+    raw_text = _single_line(args.text, "--text", limit=MAX_BOARD_TEXT)
+    text = _redact_credentials(_strip_redundant_board_prefix(raw_text, owner))
     text = _single_line(text, "--text", limit=MAX_BOARD_TEXT)
 
     board = _board_path(repo)
@@ -433,6 +455,62 @@ def cmd_board_append(args: argparse.Namespace, json_out: bool) -> int:
         print(_dump(payload))
         return 0
     print(f"appended: {line}")
+    return 0
+
+
+def cmd_board_archive(args: argparse.Namespace, json_out: bool) -> int:
+    repo = _resolve_repo(args)
+    _require_git_repo(repo, "archive a board")
+    keep = args.keep
+    if keep < 0:
+        raise CliError("--keep must be >= 0")
+
+    board = _board_path(repo)
+    if not board.exists():
+        raise CliError(f"board not found: {board} (run `magent board init`)")
+
+    lines = _read_text(board).splitlines()
+    log_indices = [i for i, ln in enumerate(lines) if _BOARD_LOG_LINE_RE.match(ln)]
+    if len(log_indices) <= keep:
+        payload = {
+            "ok": True,
+            "path": str(board),
+            "archived_count": 0,
+            "kept_count": len(log_indices),
+            "archive_path": None,
+        }
+        if json_out:
+            print(_dump(payload))
+            return 0
+        print(f"nothing to archive ({len(log_indices)} log entries <= keep {keep})")
+        return 0
+
+    cut = len(log_indices) - keep
+    to_archive_idx = set(log_indices[:cut])
+    archived_lines = [lines[i] for i in log_indices[:cut]]
+    remaining_lines = [ln for i, ln in enumerate(lines) if i not in to_archive_idx]
+
+    archive_dir = repo / AGENT_DIRNAME / "archive"
+    date_tag = datetime.now().strftime("%Y%m%d")
+    archive_path = archive_dir / f"BOARD-{date_tag}.md"
+    existing_arch = _read_text(archive_path) if archive_path.exists() else f"# BOARD Archive ({date_tag})\n\n"
+    if existing_arch and not existing_arch.endswith("\n"):
+        existing_arch += "\n"
+    _write_text(archive_path, existing_arch + "\n".join(archived_lines) + "\n")
+    _write_text(board, "\n".join(remaining_lines) + ("\n" if remaining_lines else ""))
+
+    payload = {
+        "ok": True,
+        "path": str(board),
+        "archived_count": len(archived_lines),
+        "kept_count": keep,
+        "archive_path": str(archive_path),
+        "remaining_lines": len(remaining_lines),
+    }
+    if json_out:
+        print(_dump(payload))
+        return 0
+    print(f"archived {len(archived_lines)} entries -> {archive_path} (kept {keep})")
     return 0
 
 
@@ -642,8 +720,8 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     # board ----------------------------------------------------------------
     p_board = sub.add_parser(
         "board",
-        help="meeting board commands (init | show | append)",
-        description="Read and append the shared .agent/BOARD.md.",
+        help="meeting board commands (init | show | append | archive)",
+        description="Read, append, and archive the shared .agent/BOARD.md.",
     )
     _add_common(p_board, leaf=True)
     board_sub = p_board.add_subparsers(dest="board_action", metavar="ACTION")
@@ -669,6 +747,18 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     _add_common(p_board_append, leaf=True)
     p_board_append.add_argument("--owner", metavar="ROLE", required=True, help="role tag, e.g. codex")
     p_board_append.add_argument("--text", metavar="MSG", required=True, help="message, <= 200 chars")
+
+    p_board_archive = board_sub.add_parser(
+        "archive", help="move older `[ROLE][MMDD HH:MM]` lines into .agent/archive/BOARD-YYYYMMDD.md"
+    )
+    _add_common(p_board_archive, leaf=True)
+    p_board_archive.add_argument(
+        "--keep",
+        metavar="N",
+        type=int,
+        default=DEFAULT_BOARD_ARCHIVE_KEEP,
+        help=f"number of most recent log lines to keep in BOARD.md (default {DEFAULT_BOARD_ARCHIVE_KEEP})",
+    )
 
     # reject ---------------------------------------------------------------
     p_reject = sub.add_parser(
@@ -720,11 +810,12 @@ def _dispatch(args: argparse.Namespace, json_out: bool) -> int:
     if command == "board":
         action = args.board_action
         if not action:
-            raise CliError("board requires an action: init | show | append")
+            raise CliError("board requires an action: init | show | append | archive")
         return {
             "init": cmd_board_init,
             "show": cmd_board_show,
             "append": cmd_board_append,
+            "archive": cmd_board_archive,
         }[action](args, json_out)
     if command == "reject":
         action = args.reject_action

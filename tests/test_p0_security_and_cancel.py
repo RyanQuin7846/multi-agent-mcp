@@ -69,11 +69,14 @@ class GitBoundaryTests(unittest.TestCase):
         config.write_text("old", encoding="utf-8")
         alias = self.root / "alias"
         if os.name == "nt":
-            # Junctions do not require Windows developer mode.
-            subprocess.run(
-                ["cmd", "/d", "/c", "mklink", "/J", "alias", ".git"],
-                cwd=self.root, check=True, capture_output=True,
-            )
+            # Junctions do not require Windows developer mode, but restricted sandboxes may deny mklink.
+            try:
+                subprocess.run(
+                    ["cmd", "/d", "/c", "mklink", "/J", "alias", ".git"],
+                    cwd=self.root, check=True, capture_output=True,
+                )
+            except subprocess.CalledProcessError:
+                self.skipTest("mklink /J denied in restricted sandbox")
         else:
             alias.symlink_to(git_dir, target_is_directory=True)
         self.assert_denied("alias/config", config)
