@@ -387,6 +387,60 @@ def _claude_snapshot(five_hour_remaining: float | None, weekly_remaining: float 
 
 
 class TestQuota(unittest.TestCase):
+    def test_confirmed_exhaustion_blocks_first_and_revised_rounds_until_latest_reset(self):
+        svc = mock.Mock()
+        five_hour = "2030-01-01T06:00:00Z"
+        weekly = "2030-01-06T00:00:00Z"
+        svc.get_quotas_for_worker.return_value = {
+            "codex": {"status": "ok", "five_hour": {"remaining_percent": 0, "resets_at": five_hour},
+                      "weekly": {"remaining_percent": 0, "resets_at": weekly}},
+            "claude": {"status": "ok", "five_hour": {"remaining_percent": 80}},
+        }
+        mgr, root = _make_mgr(self)
+        mgr.quota_service = svc
+        work = root / "work"
+        before = mgr.store.create_task("old", {
+            "worker": "codex", "status": "completed", "working_dir": str(work), "session_id": "s1",
+        })
+        with (
+            mock.patch.object(quota_mod.time, "time", return_value=quota_mod._reset_epoch(five_hour)),
+            mock.patch.object(mgr, "_launch_round", return_value={}) as launch,
+        ):
+            for result in (
+                mgr.dispatch_task("codex", "test", str(work), auto_downgrade=False),
+                mgr.revise_task("old", "continue", auto_downgrade=False),
+            ):
+                self.assertEqual(result["error"], "quota_exhausted")
+                self.assertEqual(result["resets_at"], weekly)
+                self.assertEqual(result["worker"], "codex")
+                self.assertTrue(result["alternative_workers"][0].startswith("claude"))
+            self.assertEqual(mgr.store.list_tasks(), [before])
+            launch.assert_not_called()
+
+        with (
+            mock.patch.object(quota_mod.time, "time", return_value=quota_mod._reset_epoch(weekly)),
+            mock.patch.object(mgr, "_launch_round", return_value={}) as launch,
+        ):
+            self.assertNotIn("error", mgr.revise_task("old", "continue"))
+        launch.assert_called_once()
+        self.assertEqual(mgr.store.get_task("old")["rounds"], 2)
+
+    def test_unconfirmed_low_or_rate_limited_quota_does_not_block(self):
+        reset = "2099-01-01T00:00:00Z"
+        for info in (
+            {"status": "ok", "five_hour": {"remaining_percent": 1, "resets_at": reset}},
+            {"status": "ok", "five_hour": {"remaining_percent": 0, "resets_at": "unknown"}},
+            {"status": "ok", "five_hour": quota_mod._normalize_window({"usedPercent": 99.99, "resetsAt": reset})},
+            {"status": "error", "error": "429"},
+        ):
+            with self.subTest(info=info):
+                mgr, root = _make_mgr(self)
+                mgr.quota_service = mock.Mock()
+                mgr.quota_service.get_quotas_for_worker.return_value = {"codex": info}
+                with mock.patch.object(mgr, "_launch_round", return_value={}) as launch:
+                    self.assertNotIn("error", mgr.dispatch_task("codex", "test", str(root / "work")))
+                launch.assert_called_once()
+
     def test_unknown_when_no_data_or_failed(self) -> None:
         cases = [
             None,

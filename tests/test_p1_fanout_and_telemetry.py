@@ -8,7 +8,9 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -102,6 +104,35 @@ class FanoutTests(unittest.TestCase):
         self.assertTrue(fanout_enforced())
         os.environ["MULTI_AGENT_ENFORCE_FANOUT"] = "yes"
         self.assertFalse(fanout_enforced())
+
+    def test_dispatch_and_revision_across_managers_contend_for_one_slot(self):
+        os.environ.update(MULTI_AGENT_MAX_CONCURRENT_TASKS="1", MULTI_AGENT_ENFORCE_FANOUT="1")
+        self.mgr.store.create_task("old", {
+            "status": "completed", "worker": "codex", "working_dir": str(self.work), "session_id": "old-session",
+        })
+        sibling = DispatchManager(self.state_dir)
+        ready = threading.Barrier(2)
+
+        def quota(**_kwargs):
+            ready.wait(timeout=5)
+            return (None,) * 5
+
+        with (
+            mock.patch.object(DispatchManager, "_apply_quota_guard", side_effect=quota),
+            mock.patch.object(DispatchManager, "_launch_round", side_effect=lambda **kw: {"task_id": kw["task_id"]}) as launch,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            first = pool.submit(self.mgr.dispatch_task, "codex", "new", str(self.work))
+            second = pool.submit(sibling.revise_task, "old", "continue")
+            results = [first.result(timeout=10), second.result(timeout=10)]
+        self.assertEqual(launch.call_count, 1)
+        rejected = [result for result in results if result.get("error") == "fanout_limit_exceeded"]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["running_count"], 1)
+        records = self.mgr.store.list_tasks()
+        self.assertEqual(sum(task["status"] == "running" for task in records), 1)
+        running = next(task for task in records if task["status"] == "running")
+        self.assertEqual(running["fanout"]["decision"], "admitted")
 
 
 def _task(worker, status, created, updated, elapsed, usage=None, rounds=1, **extra):

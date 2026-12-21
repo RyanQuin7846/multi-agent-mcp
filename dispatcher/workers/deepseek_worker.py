@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import hashlib
 import json
 import os
 import shutil
@@ -116,8 +117,15 @@ def _invalidate_reads(read_cache: dict | None, target: Path | None = None) -> No
         read_cache.clear()
         return
     norm = _read_key_path(target)
-    for key in [k for k in read_cache if k[0] == norm]:
+    # A file edit can change recursive search and listing results at any depth.
+    for key in [k for k in read_cache if k[0] == norm or k[0] in ("list_files", "search_text")]:
         del read_cache[key]
+
+
+def _remember_scan(read_cache: dict | None, key: tuple, output: str, call_id: str | None) -> str:
+    if read_cache is not None:
+        read_cache[key] = {"chars": len(output), "call_id": str(call_id or "")}
+    return output
 
 
 def _fold_old_tool_messages(
@@ -470,15 +478,22 @@ def _execute_tool(
     read_only_dirs: list[Path] | None = None,
     cancel_event: threading.Event | None = None,
     deadline: float | None = None,
-    read_cache: dict[tuple[str, int, int], dict[str, Any]] | None = None,
+    read_cache: dict[tuple, dict[str, Any]] | None = None,
     call_id: str | None = None,
 ) -> str:
     ref_dirs = read_only_dirs or []
     try:
-        if name == "list_files":
+        if name in ("list_files", "search_text"):
             rel = str(args.get("path") or ".")
-            max_entries = int(args.get("max_entries") or 200)
+            option = int(args.get("max_entries") or 200) if name == "list_files" else str(args["query"]).lower()
             target, disp_root, disp_prefix = _safe_resolve_read(working_dir, rel, ref_dirs)
+            scan_key = (name, _read_key_path(target), _read_key_path(disp_root), disp_prefix, option)
+            if read_cache is not None and scan_key in read_cache:
+                chars = read_cache[scan_key]["chars"]
+                return f"[Already ran {name} on {rel} ({chars} chars); refer to the earlier result.]"
+
+        if name == "list_files":
+            max_entries = option
             if not target.exists():
                 return f"Path not found: {rel}"
             results: list[str] = []
@@ -490,8 +505,8 @@ def _execute_tool(
                     results.append(f"{disp_prefix}{rel_out}")
                     if len(results) >= max_entries:
                         results.append("... [truncated]")
-                        return "\n".join(results)
-            return "\n".join(results) if results else "(empty directory)"
+                        return _remember_scan(read_cache, scan_key, "\n".join(results), call_id)
+            return _remember_scan(read_cache, scan_key, "\n".join(results) or "(empty directory)", call_id)
 
         if name == "read_file":
             rel = str(args["path"])
@@ -501,13 +516,17 @@ def _execute_tool(
             if not target.is_file():
                 return f"File not found: {rel}"
             cache_key = (_read_key_path(target), start, end)
-            if read_cache is not None and cache_key in read_cache:
-                prev = read_cache[cache_key]
+            info = target.stat()
+            version = (info.st_mtime_ns, info.st_size, info.st_dev, info.st_ino)
+            prev = read_cache.get(cache_key) if read_cache is not None else None
+            if prev is not None and prev["version"] == version:
                 return (
                     f"[Already read {rel} lines {start}-{end} ({prev['chars']} chars) earlier in this session; "
                     "refer to prior output or read a different range / use search_text.]"
                 )
-            size = target.stat().st_size
+            if prev is not None:
+                del read_cache[cache_key]
+            size = info.st_size
             if size > READ_FILE_MAX_BYTES:
                 return (
                     f"File too large to read directly ({size} bytes > {READ_FILE_MAX_BYTES} limit): {rel}. "
@@ -580,13 +599,11 @@ def _execute_tool(
                 result = (_hdr(shown_last) + "\n" + "\n".join(kept) + _hint(shown_last, partial))[:cap]
             # Never cache a cut-off single line: a repeat would otherwise be a useless dedup notice.
             if read_cache is not None and not partial:
-                read_cache[cache_key] = {"chars": len(result), "call_id": str(call_id or "")}
+                read_cache[cache_key] = {"chars": len(result), "call_id": str(call_id or ""), "version": version}
             return result
 
         if name == "search_text":
-            query = str(args["query"]).lower()
-            rel = str(args.get("path") or ".")
-            target, disp_root, disp_prefix = _safe_resolve_read(working_dir, rel, ref_dirs)
+            query = option
             hits: list[str] = []
             for dirpath, dirnames, filenames in os.walk(target):
                 dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
@@ -604,8 +621,8 @@ def _execute_tool(
                             hits.append(f"{disp_prefix}{rel_str}:{idx}: {line.strip()[:200]}")
                             if len(hits) >= 80:
                                 hits.append("... [search truncated]")
-                                return "\n".join(hits)
-            return "\n".join(hits) if hits else "No matches found."
+                                return _remember_scan(read_cache, scan_key, "\n".join(hits), call_id)
+            return _remember_scan(read_cache, scan_key, "\n".join(hits) or "No matches found.", call_id)
 
         if name == "write_file":
             if sandbox_mode == "read-only":
@@ -672,6 +689,25 @@ def _execute_tool(
         return f"Unknown tool: {name}"
     except Exception as exc:  # noqa: BLE001
         return f"Tool error ({name}): {exc}"
+
+
+def _repeat_outcome(name: str, output: str) -> tuple[bytes, bool] | None:
+    """Fingerprint the raw tool result before adding notices to the transcript."""
+    failure = output.startswith(("Error: ", "Unknown tool: "))
+    failure |= name == "list_files" and output.startswith("Path not found: ")
+    failure |= name == "edit_file" and output.startswith("File not found: ")
+    failure |= output.startswith(f"Tool error ({name}): Access denied")
+    if name == "list_files" and not failure:
+        # Directory observations may intentionally poll for a new entry.
+        return None
+    if name == "run_command" and not failure:
+        # A successful command can be an intentional poll with identical output.
+        # Cancellation and timeouts have their own control path.
+        first_line = output.partition("\n")[0]
+        if not first_line.startswith("Exit code: ") or first_line == "Exit code: 0":
+            return None
+        failure = True
+    return hashlib.sha256(output.encode("utf-8", errors="surrogatepass")).digest(), failure
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
@@ -857,7 +893,8 @@ def run_deepseek_task(
     tools = _build_tool_schemas(sandbox_mode)
     touched: set[str] = set()
     # (normalized_path, start, end) -> {"chars", "call_id"} for reads still visible in context (per run).
-    read_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
+    read_cache: dict[tuple, dict[str, Any]] = {}
+    repeated_calls: dict[tuple[str, bytes], tuple[tuple[bytes, bool], int]] = {}
     # cached_input_tokens is always present (0 = measured zero hits; absent = legacy record without telemetry).
     # prompt_tokens already INCLUDES cached_input_tokens; reasoning_tokens are INCLUDED in completion_tokens.
     usage_totals = {
@@ -873,6 +910,9 @@ def run_deepseek_task(
         "format_retry": 0,
         "format_valid": False,
         "truncated": False,
+        "repeat_nudges": 0,
+        "repeat_blocked": 0,
+        "tool_loop_stopped": False,
     }
     last_prompt_tokens = 0
     last_fold_check_step = 0
@@ -937,7 +977,8 @@ def run_deepseek_task(
         if reason := _stop_reason():
             return _fail(reason)
 
-        is_final_step = step == effective_max_steps
+        stopping_tools = usage_totals["tool_loop_stopped"]
+        is_final_step = step == effective_max_steps or stopping_tools
         if (
             (fold_prompt_tokens <= 0 or last_prompt_tokens >= fold_prompt_tokens)
             and step - last_fold_check_step >= fold_interval
@@ -964,7 +1005,12 @@ def run_deepseek_task(
             payload["tool_choice"] = "none" if is_final_step else "auto"
 
         try:
-            resp = _chat_completion(base_url, api_key, payload, deadline=deadline, cancel_event=cancel_event)
+            if stopping_tools:
+                resp = _chat_completion(
+                    base_url, api_key, payload, deadline=deadline, cancel_event=cancel_event, max_retries=0,
+                )
+            else:
+                resp = _chat_completion(base_url, api_key, payload, deadline=deadline, cancel_event=cancel_event)
         except Exception as exc:  # noqa: BLE001
             return _fail(_stop_reason() or str(exc))
         # Failed attempts, including potentially billable timeouts, have no reported usage to count.
@@ -997,7 +1043,7 @@ def run_deepseek_task(
             messages.append(stored_assistant)
             violations = _validate_worker_report(content)
             if (
-                format_gate and violations and usage_totals["format_retry"] == 0
+                not stopping_tools and format_gate and violations and usage_totals["format_retry"] == 0
                 and not cancel_event.is_set()
                 and (deadline is None or deadline - time.monotonic() > FORMAT_RETRY_MIN_SECONDS)
             ):
@@ -1028,6 +1074,10 @@ def run_deepseek_task(
                             content = revised_content
                             messages.extend((nudge, {"role": "assistant", "content": content}))
             final_content = content or last_nonempty_content
+            if stopping_tools and not final_content.strip():
+                final_content = last_nonempty_content
+            if stopping_tools and not final_content:
+                final_content = f"Stopped repeated tool calls. Files touched: {sorted(touched)}"
             usage_totals["format_valid"] = not _validate_worker_report(final_content)
             store.save_session_messages(resolved_session, messages)
             if on_log:
@@ -1056,6 +1106,23 @@ def run_deepseek_task(
 
             if reason := _stop_reason():
                 return _fail(reason)
+            repeat_key = None
+            previous = None
+            if fn_name != "read_file":
+                canonical_args = json.dumps(parsed_args, sort_keys=True, separators=(",", ":"))
+                repeat_key = (fn_name, hashlib.sha256(canonical_args.encode("utf-8")).digest())
+                previous = repeated_calls.get(repeat_key)
+            if previous is not None and previous[1] >= (2 if previous[0][1] else 4):
+                usage_totals["repeat_blocked"] += 1
+                usage_totals["tool_loop_stopped"] = True
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "[NO-PROGRESS] Repeated tool calls were stopped. "
+                        "Summarize completed work, results, and remaining blockers without tools."
+                    ),
+                })
+                break
             tool_out = _execute_tool(
                 fn_name,
                 parsed_args,
@@ -1068,6 +1135,22 @@ def run_deepseek_task(
                 read_cache=read_cache,
                 call_id=str(call.get("id") or f"call_{step}"),
             )
+            if repeat_key is not None:
+                outcome = _repeat_outcome(fn_name, tool_out)
+                if outcome is None:
+                    repeated_calls.pop(repeat_key, None)
+                else:
+                    unchanged = previous is not None and previous[0] == outcome
+                    count = previous[1] + 1 if unchanged else 1
+                    if fn_name in ("write_file", "edit_file") and not outcome[1] and not unchanged:
+                        repeated_calls.clear()
+                    repeated_calls[repeat_key] = (outcome, count)
+                    if count == (2 if outcome[1] else 3):
+                        usage_totals["repeat_nudges"] += 1
+                        tool_out += (
+                            "\n\n[NO-PROGRESS] This tool call returned the same result repeatedly. "
+                            "Change the arguments or approach, or summarize the work so far."
+                        )
             # Keep the saved session resumable if a batch stops between calls.
             if idx_call == 0:
                 stored_assistant["tool_calls"] = []
@@ -1095,9 +1178,13 @@ def run_deepseek_task(
 
     usage_totals["truncated"] = True
     store.save_session_messages(resolved_session, messages)
+    stop_summary = (
+        "Stopped repeated tool calls."
+        if usage_totals["tool_loop_stopped"] else f"Reached max_steps ({effective_max_steps})."
+    )
     return WorkerResult(
         ok=True,
-        output=final_content or last_nonempty_content or f"Reached max_steps ({effective_max_steps}). Files touched: {sorted(touched)}",
+        output=final_content or last_nonempty_content or f"{stop_summary} Files touched: {sorted(touched)}",
         session_id=resolved_session,
         usage=usage_totals,
         raw_exit_code=0,

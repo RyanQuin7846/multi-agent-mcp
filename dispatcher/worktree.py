@@ -3,12 +3,140 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import stat
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .workers.base import build_sanitized_subprocess_env, validate_cli_arg, windows_no_window_kwargs
+
+
+_AUDIT_EXCLUDED = frozenset({".git", ".state", ".agent", "__pycache__", ".pytest_tmp"})
+_AUDIT_MAX_ENTRIES = 4_000
+_AUDIT_MAX_BYTES = 32 * 1024 * 1024
+_AUDIT_MAX_VIOLATIONS = 20
+
+
+@dataclass(frozen=True)
+class ReadOnlySnapshot:
+    files: dict[Path, tuple[str, str]]
+    git_status: dict[Path, str]
+    note: str = ""
+
+
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _readonly_git_status(root: Path) -> dict[Path, str]:
+    repo = _run_git(["rev-parse", "--show-toplevel"], root, timeout=5)
+    if repo.returncode:
+        if "not a git repository" in repo.stderr:
+            return {}
+        raise ValueError("Git root could not be verified")
+    repo_root = Path(repo.stdout.strip()).resolve()
+    command = [
+        "--no-optional-locks", "status", "--porcelain=v1", "-z",
+        "--untracked-files=all", "--no-renames", "--ignore-submodules=all", "--", ".",
+    ]
+    for name in sorted(_AUDIT_EXCLUDED):
+        command.extend([f":(exclude,glob)**/{name}", f":(exclude,glob)**/{name}/**"])
+    result = _run_git(command, root, timeout=5)
+    if result.returncode:
+        raise ValueError("Git status could not be verified")
+    if len(result.stdout) > _AUDIT_MAX_ENTRIES * 256:
+        raise ValueError("Git status exceeded the audit limit")
+    records = {}
+    for entry in result.stdout.split("\0"):
+        if not entry:
+            continue
+        status, path = entry[:2], repo_root / entry[3:]
+        if path.is_relative_to(root) and not any(
+            part.casefold() in _AUDIT_EXCLUDED for part in path.relative_to(root).parts
+        ):
+            records[path] = status
+            if len(records) > _AUDIT_MAX_ENTRIES:
+                raise ValueError("Git status exceeded the audit limit")
+    return records
+
+
+def snapshot_read_only(root: Path) -> ReadOnlySnapshot:
+    """Fingerprint bounded workspace contents, including dirty and ignored files."""
+    files: dict[Path, tuple[str, str]] = {}
+    pending = [root]
+    entries_left = _AUDIT_MAX_ENTRIES
+    bytes_left = _AUDIT_MAX_BYTES
+    try:
+        if root.resolve(strict=True) != root:
+            raise ValueError("Audit root resolves through a link")
+        while pending:
+            directory = pending.pop()
+            if _is_link(directory.lstat()):
+                raise ValueError("Directory changed into a link during the audit")
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    entries_left -= 1
+                    if entries_left < 0:
+                        raise ValueError("Directory entry limit exceeded")
+                    if entry.name.casefold() in _AUDIT_EXCLUDED:
+                        continue
+                    path = Path(entry.path)
+                    info = path.lstat()
+                    if _is_link(info):
+                        files[path] = ("link", os.readlink(path))
+                    elif stat.S_ISDIR(info.st_mode):
+                        files[path] = ("directory", "")
+                        pending.append(path)
+                    elif stat.S_ISREG(info.st_mode):
+                        if info.st_size > bytes_left:
+                            raise ValueError("File content limit exceeded")
+                        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                        with os.fdopen(os.open(path, flags), "rb") as source:
+                            if not os.path.samestat(info, os.fstat(source.fileno())):
+                                raise ValueError("File changed during the audit")
+                            digest = hashlib.sha256()
+                            remaining = info.st_size
+                            while remaining:
+                                block = source.read(min(remaining, 64 * 1024))
+                                if not block:
+                                    raise ValueError("File changed during the audit")
+                                digest.update(block)
+                                remaining -= len(block)
+                            current = os.fstat(source.fileno())
+                            if (info.st_size, info.st_mtime_ns) != (current.st_size, current.st_mtime_ns):
+                                raise ValueError("File changed during the audit")
+                        bytes_left -= info.st_size
+                        files[path] = ("file", f"{info.st_mode}:{digest.hexdigest()}")
+                    else:
+                        raise ValueError("Unsupported filesystem entry in audit scope")
+        return ReadOnlySnapshot(files, _readonly_git_status(root))
+    except ValueError as exc:
+        return ReadOnlySnapshot({}, {}, str(exc))
+    except (OSError, subprocess.SubprocessError):
+        return ReadOnlySnapshot({}, {}, "Filesystem or Git snapshot could not be read")
+
+
+def diff_read_only(before: dict[Path, ReadOnlySnapshot]) -> dict[str, Any]:
+    violations: set[Path] = set()
+    notes: set[str] = set()
+    for root, initial in before.items():
+        final = snapshot_read_only(root)
+        if initial.note or final.note:
+            notes.update(note for note in (initial.note, final.note) if note)
+            continue
+        for old, new in ((initial.files, final.files), (initial.git_status, final.git_status)):
+            violations.update(path for path in old.keys() | new.keys() if old.get(path) != new.get(path))
+    paths = sorted(str(path) for path in violations)
+    status = "unverified" if notes else ("changed" if paths else "clean")
+    if len(paths) > _AUDIT_MAX_VIOLATIONS:
+        notes.add(f"Showing the first {_AUDIT_MAX_VIOLATIONS} of {len(paths)} changed paths")
+    return {"status": status, "violations": paths[:_AUDIT_MAX_VIOLATIONS], "note": "; ".join(sorted(notes))}
 
 
 def _run_git(args: list[str], cwd: Path, *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:

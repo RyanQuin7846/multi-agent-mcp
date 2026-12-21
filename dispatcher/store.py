@@ -213,12 +213,17 @@ def merge_records(mem: dict[str, dict[str, Any]], disk: dict[str, dict[str, Any]
     Records this instance modified since its last successful write (``dirty``) keep the in-memory version
     (we are the latest writer under the file lock); every other record takes the on-disk version, which is
     authoritative for changes made by sibling instances. Records only present in memory are kept.
+    A newer round supersedes buffered logs or heartbeats from an older round.
     Timestamps are deliberately not compared: ``time.time()`` can tick at ~15ms on Windows, so two
     revisions of one record may share the same ``updated_at``.
     """
     for rid, disk_rec in disk.items():
-        if rid not in dirty:
+        disk_round = disk_rec.get("rounds", 1)
+        local_round = mem.get(rid, {}).get("rounds", 1)
+        newer_round = isinstance(disk_round, int) and isinstance(local_round, int) and disk_round > local_round
+        if rid not in dirty or newer_round:
             mem[rid] = disk_rec
+            dirty.discard(rid)
 
 
 def lease_expired(record: dict[str, Any], lease_seconds: float, now: float | None = None) -> bool:
@@ -280,7 +285,9 @@ class TaskStore:
     # -- persistence -------------------------------------------------------
 
     def _load(self) -> None:
-        with self._lock, interprocess_lock(self.lock_file):
+        with self._lock, interprocess_lock(self.lock_file) as acquired:
+            if not acquired:
+                raise TimeoutError("Could not lock the task store during recovery")
             corrupt = False
             read_failed = False
             try:
@@ -335,10 +342,7 @@ class TaskStore:
         sig = file_signature(self.tasks_file)
         if sig is None or sig == self._disk_sig:
             return
-        try:
-            disk, _corrupt = read_json_map(self.tasks_file)
-        except OSError:
-            return
+        disk, _corrupt = read_json_map(self.tasks_file)
         merge_records(self._tasks, disk, self._dirty)
         self._disk_sig = file_signature(self.tasks_file)
 
@@ -355,16 +359,24 @@ class TaskStore:
 
     def _save_locked(self) -> None:
         """Cross-process read-merge-write: never drops tasks another instance persisted meanwhile."""
-        with interprocess_lock(self.lock_file):
+        with interprocess_lock(self.lock_file) as acquired:
+            if not acquired:
+                raise TimeoutError("Could not lock the task store for a state transition")
             self._merge_from_disk_locked()
             self._write_locked()
 
-    def _refresh_locked(self) -> None:
+    def _refresh_locked(self, *, require_current: bool = False) -> None:
         """Cheap read-side sync so readers (e.g. Agent Monitor) see sibling instances' tasks."""
         if file_signature(self.tasks_file) == self._disk_sig:
             return
-        with interprocess_lock(self.lock_file, timeout=2.0):
-            self._merge_from_disk_locked()
+        with interprocess_lock(self.lock_file, timeout=2.0) as acquired:
+            try:
+                if not acquired:
+                    raise TimeoutError("Could not refresh the task store for admission")
+                self._merge_from_disk_locked()
+            except OSError:
+                if require_current:
+                    raise
 
     def _stamp_heartbeat(self, task: dict[str, Any], now: float) -> None:
         task["updated_at"] = now
@@ -372,6 +384,23 @@ class TaskStore:
             task["heartbeat_at"] = now
 
     # -- public API (backward compatible) ------------------------------------
+
+    def _commit_task_locked(self, task_id: str, record: dict[str, Any]) -> None:
+        previous = self._tasks.get(task_id)
+        was_dirty = task_id in self._dirty
+        self._tasks[task_id] = record
+        self._dirty.add(task_id)
+        try:
+            self._save_locked()
+        except Exception:
+            if previous is None:
+                self._tasks.pop(task_id, None)
+            else:
+                self._tasks[task_id] = previous
+            if not was_dirty:
+                self._dirty.discard(task_id)
+            self._disk_sig = None
+            raise
 
     def create_task(self, task_id: str, record: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -387,9 +416,7 @@ class TaskStore:
                 "heartbeat_at": now,
                 **record,
             }
-            self._tasks[task_id] = full
-            self._dirty.add(task_id)
-            self._save_locked()
+            self._commit_task_locked(task_id, full)
             return dict(full)
 
     def update_task(self, task_id: str, **updates: Any) -> dict[str, Any]:
@@ -398,23 +425,24 @@ class TaskStore:
                 self._refresh_locked()
             if task_id not in self._tasks:
                 raise KeyError(f"Task not found: {task_id}")
-            task = self._tasks[task_id]
+            task = dict(self._tasks[task_id])
             task.update(updates)
             if updates.get("status") == "running":
                 # (Re)starting work in this process (e.g. revise_task) => this instance now holds the lease.
                 task["owner_pid"] = os.getpid()
                 task["owner_instance_id"] = self.instance_id
             self._stamp_heartbeat(task, time.time())
-            self._dirty.add(task_id)
-            self._save_locked()
-            return dict(task)
+            self._commit_task_locked(task_id, task)
+            return dict(self._tasks[task_id])
 
-    def append_log(self, task_id: str, line: str, max_lines: int = 80) -> None:
+    def append_log(
+        self, task_id: str, line: str, max_lines: int = 80, *, expected_round: int | None = None,
+    ) -> None:
         """Append a log line in memory and persist it throttled. Never raises into the worker output pipe."""
         try:
             with self._lock:
                 task = self._tasks.get(task_id)
-                if not task:
+                if not task or (expected_round is not None and task.get("rounds", 1) != expected_round):
                     return
                 logs = task.setdefault("logs", [])
                 logs.append(str(line))
@@ -464,15 +492,15 @@ class TaskStore:
             self._dirty.add(task_id)
             self._save_locked()
 
-    def get_task(self, task_id: str) -> dict[str, Any] | None:
+    def get_task(self, task_id: str, *, require_current: bool = False) -> dict[str, Any] | None:
         with self._lock:
-            self._refresh_locked()
+            self._refresh_locked(require_current=require_current)
             task = self._tasks.get(task_id)
             return dict(task) if task else None
 
-    def list_tasks(self, limit: int = 20) -> list[dict[str, Any]]:
+    def list_tasks(self, limit: int = 20, *, require_current: bool = False) -> list[dict[str, Any]]:
         with self._lock:
-            self._refresh_locked()
+            self._refresh_locked(require_current=require_current)
             items = sorted(
                 self._tasks.values(),
                 key=lambda item: item.get("updated_at", 0),

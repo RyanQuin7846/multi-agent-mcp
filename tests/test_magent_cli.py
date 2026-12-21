@@ -170,6 +170,48 @@ class TestFrozenContract(MagentCliTestCase):
         self.assertIn("error:", err.getvalue())
 
 
+class TestWhy(MagentCliTestCase):
+    def run_why(self, task, *, json_out=True):
+        path = self.base / "tasks.json"
+        path.write_text(json.dumps({"tasks": {"codex_x": task}}), encoding="utf-8")
+        args = ("why", "codex_x", "--state-dir", str(self.base))
+        result = run_cli(*args, "--json") if json_out else run_cli(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"tasks": {"codex_x": task}})
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ["tasks.json"])
+        return result.stdout
+
+    def test_why_exposes_decisions_and_usage_without_body_or_error_payload(self):
+        output = self.run_why({
+            "worker": "codex", "model": "gpt-model", "reasoning_effort": "medium",
+            "rounds": 2, "stage": "converge", "status": "failed", "error": "provider said\nBODY_SENTINEL",
+            "prompt": "BODY_SENTINEL", "output": "BODY_SENTINEL", "logs": ["BODY_SENTINEL"],
+            "quota_guard": {"level": "warning", "auto_downgraded": True, "message": "BODY_SENTINEL"},
+            "fanout": {"decision": "soft_warning", "running_count": 3, "max_concurrent": 3},
+            "read_only_audit": {"status": "changed", "violations": ["file.txt"], "note": "BODY_SENTINEL"},
+            "usage": {"input_tokens": 25, "cached_input_tokens": 20, "output_tokens": 5, "repeat_blocked": 1},
+        })
+        self.assertNotIn("BODY_SENTINEL", output)
+        self.assertNotIn("provider said", output)
+        data = json.loads(output)
+        self.assertEqual((data["worker"], data["model"], data["reasoning_effort"]), ("codex", "gpt-model", "medium"))
+        self.assertEqual((data["rounds"], data["stage"], data["reason"]), (2, "converge", "worker_error"))
+        self.assertTrue(data["quota"]["auto_downgraded"])
+        self.assertEqual(data["fanout"]["decision"], "soft_warning")
+        self.assertEqual(data["read_only_audit"]["violations"], ["file.txt"])
+        self.assertEqual(data["usage"]["input_cached"], 20)
+        self.assertEqual(data["usage"]["repeat_blocked"], 1)
+
+    def test_why_supports_legacy_cancel_record_and_text_mode(self):
+        task = {"worker": "codex", "status": "cancelled", "error": "API_TOKEN=fixture-value"}
+        output = self.run_why(task, json_out=False)
+        self.assertIn("cancelled_by_user_or_orchestrator", output)
+        self.assertNotIn("fixture-value", output)
+        result, data = run_json("why", "missing", "--state-dir", str(self.base), "--json")
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(data["ok"])
+
+
 class TestBoardInit(MagentCliTestCase):
     def test_init_creates_board_with_template(self) -> None:
         repo = self.make_repo()

@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 from dispatcher import benchmark as benchmark_mod  # noqa: E402
 from dispatcher import store as store_mod  # noqa: E402
 from dispatcher.benchmark import BenchmarkManager, BenchmarkStore  # noqa: E402
+from dispatcher.manager import DispatchManager  # noqa: E402
 from dispatcher.store import TaskStore  # noqa: E402
 
 
@@ -207,6 +208,74 @@ class TestTaskStoreLease(unittest.TestCase):
         self.assertEqual(rec["owner_pid"], os.getpid())
         self.assertEqual(rec["owner_instance_id"], store_mod.INSTANCE_ID)
         self.assertEqual(TaskStore(self.state_dir).get_task("rev")["status"], "running")
+
+
+class TestRoundFaultInjection(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name) / "state"
+        self.work = Path(temp.name) / "work"
+        self.work.mkdir()
+
+    def test_late_completion_cannot_overwrite_new_round_from_sibling(self):
+        old = DispatchManager(self.state)
+        old.store.create_task("task", {
+            "status": "running", "worker": "codex", "working_dir": str(self.work), "session_id": "same-session",
+        })
+        old._active_rounds["task"] = 1
+        self.assertTrue(old._finish_round_if_current("task", 1, threading.Event(), status="completed"))
+        new = DispatchManager(self.state)
+        with mock.patch.object(new, "_launch_round", return_value={}):
+            new.revise_task("task", "next")
+        done = threading.Event()
+        self.assertFalse(old._finish_round_if_current("task", 1, done, status="failed", error="late result"))
+        self.assertTrue(done.is_set())
+        current = new.store.get_task("task")
+        self.assertEqual((current["rounds"], current["status"], current["error"]), (2, "running", None))
+
+    def test_alive_lease_survives_restart_with_old_heartbeat(self):
+        with mock.patch.object(store_mod.time, "time", return_value=1_000):
+            store = TaskStore(self.state, lease_seconds=1)
+            store.create_task("alive", {"status": "running", "owner_pid": 12345})
+        with (
+            mock.patch.object(store_mod.time, "time", return_value=2_000),
+            mock.patch.object(store_mod, "is_pid_alive", return_value=True),
+        ):
+            self.assertEqual(TaskStore(self.state, lease_seconds=1).get_task("alive")["status"], "running")
+
+    def test_restart_marks_dead_round_interrupted_and_preserves_accounting(self):
+        with mock.patch.object(store_mod.time, "time", return_value=1_000):
+            store = TaskStore(self.state)
+            store.create_task("dead", {
+                "status": "running", "owner_pid": 12345, "started_at": 998, "rounds": 2, "elapsed_seconds": 3,
+            })
+        with (
+            mock.patch.object(store_mod.time, "time", return_value=2_000),
+            mock.patch.object(store_mod, "is_pid_alive", return_value=False),
+        ):
+            interrupted = TaskStore(self.state).get_task("dead")
+        self.assertEqual((interrupted["status"], interrupted["elapsed_seconds"]), ("interrupted", 5))
+        self.assertTrue(interrupted["usage_missing"])
+        self.assertEqual(interrupted["elapsed_by_round"], [{"round": 2, "elapsed_seconds": 2, "interrupted": True}])
+        self.assertEqual(TaskStore(self.state).get_task("dead"), interrupted)
+
+    def test_interrupted_write_before_replace_preserves_old_snapshot(self):
+        store = TaskStore(self.state)
+        before = store.create_task("task", {"status": "completed", "output": "committed"})
+
+        def interrupt(tmp, target):
+            snapshot = json.loads(Path(tmp).read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["task"]["output"], "uncommitted")
+            self.assertEqual(target, store.tasks_file)
+            raise OSError("injected interruption before atomic replace")
+
+        with mock.patch.object(store_mod.os, "replace", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "injected interruption"):
+                store.update_task("task", output="uncommitted")
+        self.assertEqual(TaskStore(self.state).get_task("task"), before)
+        self.assertEqual(store.get_task("task"), before)
+        self.assertEqual(list(self.state.glob("*.tmp")), [])
 
 
 class TestCorruptStateBackup(unittest.TestCase):

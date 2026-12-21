@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -44,7 +45,14 @@ class TestMultiAgentMCP(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._env_patch.stop()
-        self.tmp.cleanup()
+        for attempt in range(6):
+            try:
+                self.tmp.cleanup()
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.1)
 
     def _make_python_cmd_wrapper(self, name: str, py_code: str) -> Path:
         py_file = self.base / f"{name}.py"

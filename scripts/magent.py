@@ -765,6 +765,72 @@ def cmd_stats(args: argparse.Namespace, json_out: bool) -> int:
     return 0
 
 
+def cmd_why(args: argparse.Namespace, json_out: bool) -> int:
+    from dispatcher.usage import is_timeout_task, normalize_usage
+
+    if not _ID_RE.fullmatch(args.task_id):
+        raise CliError("invalid task id")
+    default_state = _resolve_repo(args) / ".state" if args.repo else ROOT_DIR / ".state"
+    state_dir = Path(args.state_dir or os.environ.get("MULTI_AGENT_STATE_DIR") or default_state).expanduser()
+    task = _load_stored_tasks(state_dir).get(args.task_id)
+    if task is None:
+        raise CliError("task not found")
+
+    def fields(record: object, keys: tuple[str, ...]) -> dict:
+        if not isinstance(record, dict):
+            return {}
+        selected = {}
+        for key in keys:
+            value = record.get(key)
+            if isinstance(value, (int, float)):
+                selected[key] = value
+            elif isinstance(value, str) and re.fullmatch(r"[\w./:@+-]{1,128}", value):
+                selected[key] = _redact_credentials(value)
+        return selected
+
+    result = {"ok": True, "task_id": _redact_credentials(args.task_id)}
+    result.update(fields(task, ("status", "worker", "model", "reasoning_effort", "rounds", "stage")))
+    result["quota"] = fields(task.get("quota_guard"), (
+        "level", "window", "resets_at", "remaining_percent", "balance", "currency",
+        "requested_model", "effective_model", "requested_effort", "effective_effort",
+        "auto_downgraded", "bypass",
+    ))
+    if task.get("quota_recovered"):
+        result["quota"]["recovered"] = True
+    result["fanout"] = fields(task.get("fanout"), ("decision", "running_count", "max_concurrent", "enforced"))
+    audit = task.get("read_only_audit")
+    if isinstance(audit, dict):
+        paths = audit.get("violations")
+        result["read_only_audit"] = fields(audit, ("status",))
+        result["read_only_audit"]["violations"] = [
+            _redact_credentials(path).replace("\r", "").replace("\n", " ")[:256]
+            for path in (paths[:20] if isinstance(paths, list) else [])
+            if isinstance(path, str)
+        ]
+    raw_usage = task.get("usage")
+    usage = normalize_usage(raw_usage, result.get("worker") if isinstance(result.get("worker"), str) else None)
+    result["usage"] = {key: usage[key] for key in ("input_total", "input_cached", "output", "steps", "cost_usd")}
+    result["usage"].update(fields(raw_usage, ("repeat_nudges", "repeat_blocked", "tool_loop_stopped")))
+    result["usage"].update(partial=bool(task.get("usage_partial")), missing=bool(task.get("usage_missing")))
+    # Old records can contain arbitrary provider stderr in error. Emit a
+    # cause from known failure categories without replaying that text.
+    if task.get("status") == "cancelled":
+        result["reason"] = "cancelled_by_user_or_orchestrator"
+    elif task.get("status") == "interrupted":
+        result["reason"] = "interrupted_round"
+    elif is_timeout_task(task):
+        result["reason"] = "timeout"
+    elif task.get("error") or task.get("status") == "failed":
+        result["reason"] = "worker_error"
+    if json_out:
+        print(_dump(result))
+    else:
+        for key, value in result.items():
+            if key != "ok":
+                print(f"{key}: {_dump(value) if isinstance(value, dict) else value}")
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # argparse wiring
 # --------------------------------------------------------------------------- #
@@ -904,6 +970,11 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
         "--state-dir", metavar="PATH", default=None, help="task state dir (default: MULTI_AGENT_STATE_DIR or <repo>/.state)"
     )
 
+    p_why = sub.add_parser("why", help="explain the latest recorded task round")
+    _add_common(p_why, leaf=True)
+    p_why.add_argument("task_id")
+    p_why.add_argument("--state-dir", metavar="PATH", help="task state dir (default: MULTI_AGENT_STATE_DIR or .state)")
+
     return parser
 
 
@@ -933,6 +1004,8 @@ def _dispatch(args: argparse.Namespace, json_out: bool) -> int:
         return cmd_diff_summary(args, json_out)
     if command == "stats":
         return cmd_stats(args, json_out)
+    if command == "why":
+        return cmd_why(args, json_out)
     raise CliError(f"unknown command: {command}")
 
 

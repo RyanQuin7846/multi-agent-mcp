@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import tempfile
@@ -184,6 +185,50 @@ class TestReadDedup(unittest.TestCase):
         self.assertIn("a = 1", _exec(self.td, "read_file", {"path": "f.py"}, cache, "c3"))
 
 
+class TestReadCacheExpansion(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.file = self.root / "data.txt"
+        self.file.write_text("search needle", encoding="utf-8")
+        self.cache = {}
+
+    def test_search_normalizes_path_and_query_and_invalidates_on_edit(self):
+        self.assertIn("data.txt:1:", _exec(self.root, "search_text", {"query": "NEEDLE"}, self.cache))
+        with mock.patch.object(dw.os, "walk", side_effect=AssertionError("repeat must not scan")):
+            result = _exec(self.root, "search_text", {"path": "./", "query": "needle"}, self.cache)
+        self.assertIn("[Already ran search_text", result)
+        self.assertIn("Edited", _exec(self.root, "edit_file", {
+            "path": "data.txt", "target": "search needle", "replacement": "changed",
+        }, self.cache))
+        self.assertEqual(_exec(self.root, "search_text", {"query": "needle"}, self.cache), "No matches found.")
+
+    def test_listing_normalizes_defaults_and_invalidates_on_write(self):
+        self.assertEqual(_exec(self.root, "list_files", {}, self.cache), "data.txt")
+        with mock.patch.object(dw.os, "walk", side_effect=AssertionError("repeat must not scan")):
+            result = _exec(self.root, "list_files", {"max_entries": 200, "path": "."}, self.cache)
+        self.assertIn("[Already ran list_files", result)
+        _exec(self.root, "write_file", {"path": "new.txt", "content": "new"}, self.cache)
+        self.assertEqual(_exec(self.root, "list_files", {}, self.cache), "data.txt\nnew.txt")
+
+    def test_file_version_tracks_external_changes_and_replacement(self):
+        args = {"path": "data.txt"}
+        self.assertIn("search needle", _exec(self.root, "read_file", args, self.cache))
+        self.assertIn("[Already read", _exec(self.root, "read_file", args, self.cache))
+        original = self.file.stat()
+        self.file.write_text("search update", encoding="utf-8")
+        os.utime(self.file, ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000))
+        self.assertIn("search update", _exec(self.root, "read_file", args, self.cache))
+        version = self.file.stat()
+        replacement = self.root / "replacement"
+        replacement.write_text("search latest", encoding="utf-8")
+        os.utime(replacement, ns=(version.st_atime_ns, version.st_mtime_ns))
+        replacement.replace(self.file)
+        self.assertIn("search latest", _exec(self.root, "read_file", args, self.cache))
+        self.assertIn("[Already read", _exec(self.root, "read_file", args, self.cache))
+
+
 class TestFolding(unittest.TestCase):
     @staticmethod
     def _convo(n_tools: int, size: int = 2000) -> list[dict[str, Any]]:
@@ -308,6 +353,112 @@ class TestFolding(unittest.TestCase):
         tools = [m for m in snaps[-1] if m["role"] == "tool"]
         self.assertTrue(tools[0]["content"].startswith("[folded read_file result: a.py"))
         self.assertTrue(tools[-1]["content"].startswith("File: a.py"))
+
+    @mock.patch.dict("os.environ", {
+        "DEEPSEEK_FOLD_PROMPT_TOKENS": "0", "DEEPSEEK_FOLD_INTERVAL": "1", "DEEPSEEK_FORMAT_GATE": "0",
+    })
+    def test_search_reexecutes_after_original_result_is_folded(self):
+        search = ("search_text", {"query": "="})
+        script = [search, search] + [("list_files", {})] * 5 + [search]
+        snapshots, result = self._run_scripted(script)
+        self.assertTrue(result.ok)
+        tools = [message["content"] for message in snapshots[-1] if message["role"] == "tool"]
+        self.assertTrue(tools[0].startswith("[folded search_text result:"))
+        self.assertTrue(tools[1].startswith("[Already ran search_text"))
+        self.assertTrue(tools[-1].startswith("a.py:1: v0 = 0"))
+
+
+class TestRepeatCircuitBreaker(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.store = TaskStore(self.root / ".state")
+
+    def reply(self, content, *calls):
+        return {
+            "choices": [{"message": {
+                "content": content,
+                "tool_calls": [
+                    {"id": str(i), "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+                    for i, (name, args) in enumerate(calls)
+                ],
+            }}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        }
+
+    def run_script(self, replies, execute):
+        requests = []
+
+        def respond(_url, _key, payload, **options):
+            requests.append((json.loads(json.dumps(payload)), options))
+            return next(replies)
+
+        with (
+            mock.patch.dict("os.environ", {"DEEPSEEK_API_KEY": "test-only", "DEEPSEEK_FORMAT_GATE": "1"}),
+            mock.patch.object(dw, "_chat_completion", side_effect=respond),
+            mock.patch.object(dw, "_execute_tool", side_effect=execute) as tool,
+        ):
+            result = dw.run_deepseek_task(
+                "test", self.root, self.store, threading.Event(), max_steps=10, sandbox_mode="full-access",
+            )
+        return result, requests, tool
+
+    def test_same_failure_blocks_third_call_and_preserves_work_and_usage(self):
+        write = ("write_file", {"path": "output", "content": "done"})
+        edit = ("edit_file", {"path": "output", "target": "missing", "replacement": "new"})
+        reordered_edit = (edit[0], dict(reversed(list(edit[1].items()))))
+        result, requests, tool = self.run_script(iter([
+            self.reply("Partial result", write, edit),
+            self.reply("", reordered_edit),
+            self.reply("", edit, ("write_file", {"path": "unexpected", "content": "other"})),
+            self.reply("", write),  # Even a tool request returned during wrap-up is ignored.
+        ]), dw._execute_tool)
+        self.assertEqual([call.args[0] for call in tool.call_args_list], ["write_file", "edit_file", "edit_file"])
+        self.assertIn("[NO-PROGRESS]", requests[2][0]["messages"][-1]["content"])
+        self.assertEqual([payload["tool_choice"] for payload, _ in requests], ["auto", "auto", "auto", "none"])
+        self.assertEqual(requests[-1][1]["max_retries"], 0)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.output, "Partial result")
+        self.assertEqual(result.files_touched, ["output"])
+        self.assertFalse((self.root / "unexpected").exists())
+        self.assertEqual(result.usage["total_tokens"], 48)
+        self.assertEqual(result.usage["repeat_nudges"], 1)
+        self.assertEqual(result.usage["repeat_blocked"], 1)
+        self.assertTrue(result.usage["tool_loop_stopped"])
+        self.assertEqual(result.usage["format_retry"], 0)
+        messages = self.store.load_session_messages(result.session_id)
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertIn("[NO-PROGRESS]", messages[-1]["content"])
+
+    def test_stable_output_blocks_fifth_call_with_one_text_wrapup(self):
+        search = ("search_text", {"pattern": "needle"})
+        result, requests, tool = self.run_script(
+            iter([self.reply("", search)] * 5 + [self.reply("Stopped with partial results")]),
+            lambda *_args, **_kwargs: "stable result",
+        )
+        self.assertEqual(tool.call_count, 4)
+        self.assertEqual(result.output, "Stopped with partial results")
+        self.assertEqual(result.usage["repeat_nudges"], 1)
+        self.assertEqual(result.usage["repeat_blocked"], 1)
+        self.assertEqual([payload["tool_choice"] for payload, _ in requests].count("none"), 1)
+
+    def test_different_arguments_and_successful_polling_keep_running(self):
+        edits = [
+            self.reply("", ("edit_file", {"path": "data", "target": str(i), "replacement": "new"}))
+            for i in range(3)
+        ]
+        polls = [self.reply("", ("run_command", {"command": "poll"}))] * 5
+
+        def execute(name, *_args, **_kwargs):
+            return "Exit code: 0\nwaiting" if name == "run_command" else "Error: target snippet not found in data."
+
+        result, requests, tool = self.run_script(iter(edits + polls + [self.reply("done"), self.reply("done")]), execute)
+        self.assertEqual(tool.call_count, 8)
+        self.assertFalse(result.usage["tool_loop_stopped"])
+        self.assertEqual(result.usage["repeat_blocked"], 0)
+        self.assertEqual(result.usage["repeat_nudges"], 0)
+        self.assertEqual(result.output, "done")
 
 
 class TestClamps(unittest.TestCase):

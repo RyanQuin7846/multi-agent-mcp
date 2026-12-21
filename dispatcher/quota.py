@@ -326,6 +326,17 @@ def evaluate_worker_quota(
         result["remaining_percent"] = round(min_rem, 1)
         result["window"] = min_win
         result["resets_at"] = min_reset
+        now = time.time()
+        blocking_windows = []
+        for remaining, window, reset in candidates:
+            raw_window = fh if window == "5h" else wk
+            reset_ts = _reset_epoch(reset)
+            confirmed = raw_window.get("exhausted", True) is True and raw_window.get("remaining_percent") is not False
+            if confirmed and remaining == 0 and reset_ts is not None and reset_ts > now:
+                blocking_windows.append((reset_ts, window, reset))
+        if blocking_windows:
+            _, window, reset = max(blocking_windows)
+            result.update(exhausted=True, resets_at=reset, window=window)
         sev = _severity(min_rem, min_win)
         warn_t, crit_t = (warn_pct_7d, crit_pct_7d) if min_win == "7d" else (warn_pct, crit_pct)
         if sev == 2:
@@ -430,7 +441,8 @@ def _normalize_window(obj: Any) -> dict[str, Any] | None:
     if used is None:
         return None
     try:
-        used_num = round(float(used), 1)
+        raw_used = float(used)
+        used_num = round(raw_used, 1)
     except (TypeError, ValueError):
         return None
     resets_raw = (
@@ -444,6 +456,7 @@ def _normalize_window(obj: Any) -> dict[str, Any] | None:
     return {
         "used_percent": max(0.0, min(100.0, used_num)),
         "remaining_percent": round(max(0.0, 100.0 - used_num), 1),
+        "exhausted": raw_used >= 100,
         "resets_at": _parse_reset_timestamp(resets_raw),
         "window_mins": duration,
     }
@@ -964,12 +977,18 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
         return {"status": "error", "source": "agy usage --json", "error": str(exc)}
 
 
-def _is_reset_passed(resets_at: str | None, now_ts: float | None = None) -> bool:
-    if not resets_at or not isinstance(resets_at, str):
-        return False
+def _reset_epoch(resets_at: Any) -> float | None:
+    if not isinstance(resets_at, str) or not resets_at:
+        return None
     try:
-        reset_ts = datetime.fromisoformat(resets_at.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+        return datetime.fromisoformat(resets_at.replace("Z", "+00:00")).timestamp()
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _is_reset_passed(resets_at: str | None, now_ts: float | None = None) -> bool:
+    reset_ts = _reset_epoch(resets_at)
+    if reset_ts is None:
         return False
     current = now_ts if now_ts is not None else time.time()
     return current >= reset_ts
