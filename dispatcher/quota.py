@@ -43,18 +43,15 @@ _DOWNGRADE_FROM_ANY = {"max": "medium", "xhigh": "medium", "high": "medium", "me
 # DeepSeek V4.1 supports low / high / max (no native medium tier)
 _DEEPSEEK_DOWNGRADE_STEP = {"max": "high", "xhigh": "high", "high": "low", "medium": "low"}
 
-# Next-tier-down model downgrade map when quota is low (<20% warning or <=10% critical)
+# Next-tier-down model downgrade map (stops at S1 floor: sonnet / gpt-6.2-sol / deepseek-flash)
 _MODEL_DOWNGRADE_STEP: dict[str, dict[str, str]] = {
     "claude": {
         "fable": "opus",
         "opus": "sonnet",
-        "sonnet": "haiku",
     },
     "codex": {
         "gpt-6.3-astra": "gpt-6.2-sol",
         "gpt-6.2-astra": "gpt-6.2-sol",
-        "gpt-6.2-sol": "gpt-6.1-terra",
-        "gpt-6.1-terra": "gpt-6-luna",
     },
     "deepseek": {
         "deepseek-v4-pro": "deepseek-flash",
@@ -124,25 +121,74 @@ def _next_lower_model(worker: str, current_model: str | None) -> str | None:
     ladder = _MODEL_DOWNGRADE_STEP.get(w) or {}
     if cur_l in ladder:
         return ladder[cur_l]
-    # Prefix / substring match for full model IDs like claude-opus-5-5, claude-sonnet-5-5
+    # Prefix / substring match for full model IDs like claude-opus-5-5; stops at S1 floor
     if w == "claude":
         if "fable" in cur_l:
             return "opus"
         if "opus" in cur_l:
             return "sonnet"
-        if "sonnet" in cur_l:
-            return "haiku"
     elif w == "codex":
         if "astra" in cur_l:
             return "gpt-6.2-sol"
-        if "sol" in cur_l:
-            return "gpt-6.1-terra"
-        if "terra" in cur_l:
-            return "gpt-6-luna"
     elif w == "deepseek":
         if "pro" in cur_l or "reasoner" in cur_l:
             return "deepseek-flash"
     return None
+
+
+def _resolve_tier_downgrade(
+    worker: str,
+    baseline_model: str | None,
+    baseline_effort: str,
+    level: str,
+) -> tuple[str | None, str | None]:
+    """Compute (next_model, next_effort) along the S3 -> S2 -> S1 ladder (S1 stays put).
+
+    - warning (<20%): step down 1 tier (S3 -> S2, S2 -> S1, S1 -> no-op)
+    - critical (<=10%): drop directly to S1 (S3/S2 -> S1, S1 -> no-op)
+    """
+    w = worker.strip().lower()
+    cur_m = (baseline_model or "").strip()
+    cur_l = cur_m.lower()
+    eff = (baseline_effort or "medium").strip().lower()
+    is_high = eff in ("high", "xhigh", "max")
+    lower_m = _next_lower_model(w, baseline_model)
+
+    if w == "claude":
+        # S3: opus:high -> S2/S1: sonnet:medium; S1 (sonnet:medium/low, haiku) stays put.
+        next_m = lower_m
+        if level == "critical" and "fable" in cur_l and next_m == "opus":
+            next_m = "sonnet"
+        next_e = "medium" if is_high else None
+        return next_m, next_e
+
+    if w == "codex":
+        # S3: astra:high -> S2: astra:medium -> S1: gpt-6.2-sol:low; S1 stays put.
+        is_astra = "astra" in cur_l
+        if is_astra and is_high:
+            if level == "warning":
+                return None, "medium"  # S3 -> S2
+            return lower_m or "gpt-6.2-sol", "low"  # critical: S3 -> S1
+        if is_astra:
+            # S2 (astra:medium) or astra:low -> S1 (gpt-6.2-sol:low)
+            return lower_m or "gpt-6.2-sol", ("low" if eff != "low" else None)
+        # Non-astra (e.g. gpt-6.2-sol or unspecified model)
+        if not cur_l and is_high and level == "warning":
+            return None, "medium"
+        next_e = "low" if eff != "low" else None
+        return lower_m, next_e
+
+    if w == "deepseek":
+        # S3: flash:max -> S2: flash:high -> S1: flash:low; S1 stays put.
+        if level == "critical":
+            next_e = "low" if eff != "low" else None
+        else:
+            next_e = _DEEPSEEK_DOWNGRADE_STEP.get(eff)
+        return lower_m, next_e
+
+    # Fallback for any custom worker
+    next_e = ("low" if eff != "low" else None) if level == "critical" else _DOWNGRADE_FROM_HIGH.get(eff)
+    return lower_m, next_e
 
 
 def _env_float(name: str, default: float) -> float:
@@ -365,17 +411,8 @@ def evaluate_worker_quota(
     result["alternative_workers"] = alternatives
 
     baseline_effort = req_effort or _default_worker_effort(w)
-    downgraded_effort: str | None = None
-    if level == "critical":
-        # Critical headroom: drop straight to the cheapest reasoning tier for every worker.
-        downgraded_effort = "low" if baseline_effort != "low" else None
-    elif w == "deepseek":
-        downgraded_effort = _DEEPSEEK_DOWNGRADE_STEP.get(baseline_effort)
-    elif level == "warning":
-        downgraded_effort = _DOWNGRADE_FROM_HIGH.get(baseline_effort)
-
-    next_model = _next_lower_model(w, baseline_model)
-    result["suggested_effort"] = downgraded_effort or ("low" if baseline_effort != "low" else None)
+    next_model, downgraded_effort = _resolve_tier_downgrade(w, baseline_model, baseline_effort, level)
+    result["suggested_effort"] = downgraded_effort
     result["suggested_model"] = next_model
 
     actions: list[str] = []

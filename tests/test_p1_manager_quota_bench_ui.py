@@ -462,14 +462,28 @@ class TestQuota(unittest.TestCase):
         res = quota_mod.evaluate_worker_quota(_claude_snapshot(80), worker="claude")
         self.assertEqual(res["level"], "ok")
 
-    def test_critical_drops_effort_to_low(self) -> None:
-        for worker in ("claude", "codex"):
-            snap = {worker: _claude_snapshot(3)["claude"]}
-            for eff in ("max", "high", "medium"):
-                with self.subTest(worker=worker, effort=eff):
-                    res = quota_mod.evaluate_worker_quota(snap, worker=worker, requested_effort=eff)
-                    self.assertEqual(res["level"], "critical")
-                    self.assertEqual(res["effective_effort"], "low")
+    def test_critical_drops_to_s1_floor(self) -> None:
+        # Codex drops straight to S1 (gpt-6.2-sol:low)
+        codex_snap = {"codex": _claude_snapshot(3)["claude"]}
+        for eff in ("max", "high", "medium"):
+            with self.subTest(worker="codex", effort=eff):
+                res = quota_mod.evaluate_worker_quota(codex_snap, worker="codex", requested_model="gpt-6.3-astra", requested_effort=eff)
+                self.assertEqual(res["level"], "critical")
+                self.assertEqual(res["effective_model"], "gpt-6.2-sol")
+                self.assertEqual(res["effective_effort"], "low")
+        # Claude S1 floor is sonnet:medium (does not drop to low/haiku)
+        claude_snap = {"claude": _claude_snapshot(3)["claude"]}
+        for eff in ("max", "high"):
+            with self.subTest(worker="claude", effort=eff):
+                res = quota_mod.evaluate_worker_quota(claude_snap, worker="claude", requested_model="opus", requested_effort=eff)
+                self.assertEqual(res["level"], "critical")
+                self.assertEqual(res["effective_model"], "sonnet")
+                self.assertEqual(res["effective_effort"], "medium")
+        res_s1 = quota_mod.evaluate_worker_quota(claude_snap, worker="claude", requested_model="sonnet", requested_effort="medium")
+        self.assertEqual(res_s1["level"], "critical")
+        self.assertFalse(res_s1["auto_downgraded"])
+        self.assertEqual(res_s1["effective_model"], "sonnet")
+        self.assertEqual(res_s1["effective_effort"], "medium")
 
     def test_critical_deepseek_drops_to_low(self) -> None:
         snap = {"deepseek": {"status": "ok", "is_available": True,
@@ -480,8 +494,8 @@ class TestQuota(unittest.TestCase):
 
     def test_fallback_model_cannot_upgrade(self) -> None:
         with mock.patch.dict("os.environ", {"CLAUDE_FALLBACK_MODEL": "claude-opus-5-5"}):
-            # Current sonnet -> override opus would be an upgrade: ignored, ladder gives haiku
-            self.assertEqual(quota_mod._next_lower_model("claude", "claude-sonnet-5-5"), "haiku")
+            # Current sonnet -> override opus would be an upgrade: ignored; sonnet is S1 floor so returns None
+            self.assertIsNone(quota_mod._next_lower_model("claude", "claude-sonnet-5-5"))
         with mock.patch.dict("os.environ", {"CLAUDE_FALLBACK_MODEL": "claude-haiku-5-5"}):
             self.assertEqual(quota_mod._next_lower_model("claude", "claude-sonnet-5-5"), "claude-haiku-5-5")
         with mock.patch.dict("os.environ", {"CODEX_FALLBACK_MODEL": "gpt-6.2-sol"}):

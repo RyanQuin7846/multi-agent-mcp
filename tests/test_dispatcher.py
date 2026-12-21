@@ -809,18 +809,34 @@ srv.run_stdio()
         self.assertFalse(g_keep["auto_downgraded"])
         self.assertEqual(g_keep["effective_effort"], "high")
 
-        # 3. Critical (<=10%): medium -> low automatically
+        # 3. Critical (<=10%): Claude S3 (opus:high) drops to S1 (sonnet:medium); S1 (sonnet:medium) stays put
         crit_quotas = {
             **fake_quotas,
             "claude": {
                 **fake_quotas["claude"],
                 "five_hour": {"used_percent": 92.0, "remaining_percent": 8.0, "resets_at": "2026-12-11T12:00:00Z"},
             },
+            "codex": {
+                **fake_quotas["codex"],
+                "five_hour": {"used_percent": 92.0, "remaining_percent": 8.0, "resets_at": "2026-12-11T12:00:00Z"},
+            },
         }
-        g_crit = quota_mod.evaluate_worker_quota(crit_quotas, "claude", requested_effort="medium", auto_downgrade=True)
-        self.assertEqual(g_crit["level"], "critical")
-        self.assertTrue(g_crit["auto_downgraded"])
-        self.assertEqual(g_crit["effective_effort"], "low")
+        g_crit_s3 = quota_mod.evaluate_worker_quota(crit_quotas, "claude", requested_model="opus", requested_effort="high", auto_downgrade=True)
+        self.assertEqual(g_crit_s3["level"], "critical")
+        self.assertTrue(g_crit_s3["auto_downgraded"])
+        self.assertEqual(g_crit_s3["effective_model"], "sonnet")
+        self.assertEqual(g_crit_s3["effective_effort"], "medium")
+        g_crit_s1 = quota_mod.evaluate_worker_quota(crit_quotas, "claude", requested_model="sonnet", requested_effort="medium", auto_downgrade=True)
+        self.assertEqual(g_crit_s1["level"], "critical")
+        self.assertFalse(g_crit_s1["auto_downgraded"])
+        self.assertEqual(g_crit_s1["effective_model"], "sonnet")
+        self.assertEqual(g_crit_s1["effective_effort"], "medium")
+        # Codex S3 (astra:high) under critical drops straight to S1 (gpt-6.2-sol:low)
+        g_codex_crit = quota_mod.evaluate_worker_quota(crit_quotas, "codex", requested_model="gpt-6.3-astra", requested_effort="high", auto_downgrade=True)
+        self.assertEqual(g_codex_crit["level"], "critical")
+        self.assertTrue(g_codex_crit["auto_downgraded"])
+        self.assertEqual(g_codex_crit["effective_model"], "gpt-6.2-sol")
+        self.assertEqual(g_codex_crit["effective_effort"], "low")
 
         # 4. End-to-end with DispatchManager + QuotaService: verifies actual CLI --effort is downgraded
         claude_mock = """
@@ -1107,22 +1123,30 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"model={model},effort={eff
                 "balances": [{"currency": "CNY", "total_balance": "5.00"}],
             },
         }
-        # Verify Codex & DeepSeek model downgrade ladders + CODEX_HIGH_MODEL auto-switching
-        with mock.patch.dict(os.environ, {"CODEX_MODEL": "gpt-6.2-sol", "CODEX_HIGH_MODEL": "gpt-6.3-astra"}):
-            self.assertEqual(quota_mod.resolve_worker_default_model("codex", "medium"), "gpt-6.2-sol")
+        # Verify S3 -> S2 -> S1 (S1 stays put) downgrade ladders + CODEX_HIGH_MODEL auto-switching
+        with mock.patch.dict(os.environ, {"CODEX_MODEL": "gpt-6.3-astra", "CODEX_HIGH_MODEL": "gpt-6.3-astra"}):
+            self.assertEqual(quota_mod.resolve_worker_default_model("codex", "medium"), "gpt-6.3-astra")
             self.assertEqual(quota_mod.resolve_worker_default_model("codex", "high"), "gpt-6.3-astra")
+            # Codex warning: S3 (astra:high) -> S2 (astra:medium), S2 (astra:medium) -> S1 (gpt-6.2-sol:low), S1 stays put
             g_codex_hi = quota_mod.evaluate_worker_quota(low_quotas, "codex", requested_effort="high")
-            self.assertEqual(g_codex_hi["effective_model"], "gpt-6.2-sol")
+            self.assertEqual(g_codex_hi["effective_model"], "gpt-6.3-astra")
             self.assertEqual(g_codex_hi["effective_effort"], "medium")
-        g_codex = quota_mod.evaluate_worker_quota(low_quotas, "codex", requested_effort="high", requested_model="gpt-6.2-sol")
-        self.assertEqual(g_codex["effective_model"], "gpt-6.1-terra")
-        self.assertEqual(g_codex["effective_effort"], "medium")
+            g_codex_med = quota_mod.evaluate_worker_quota(low_quotas, "codex", requested_effort="medium")
+            self.assertEqual(g_codex_med["effective_model"], "gpt-6.2-sol")
+            self.assertEqual(g_codex_med["effective_effort"], "low")
+        g_codex_s1 = quota_mod.evaluate_worker_quota(low_quotas, "codex", requested_effort="low", requested_model="gpt-6.2-sol")
+        self.assertFalse(g_codex_s1["auto_downgraded"])
+        self.assertEqual(g_codex_s1["effective_model"], "gpt-6.2-sol")
+        self.assertEqual(g_codex_s1["effective_effort"], "low")
         g_ds = quota_mod.evaluate_worker_quota(low_quotas, "deepseek", requested_effort="high", requested_model="deepseek-v4-pro")
         self.assertEqual(g_ds["effective_model"], "deepseek-flash")
         self.assertEqual(g_ds["effective_effort"], "low")
         g_ds_max = quota_mod.evaluate_worker_quota(low_quotas, "deepseek", requested_effort="max", requested_model="deepseek-flash")
         self.assertEqual(g_ds_max["effective_model"], "deepseek-flash")
         self.assertEqual(g_ds_max["effective_effort"], "high")
+        g_ds_s1 = quota_mod.evaluate_worker_quota(low_quotas, "deepseek", requested_effort="low", requested_model="deepseek-flash")
+        self.assertFalse(g_ds_s1["auto_downgraded"])
+        self.assertEqual(g_ds_s1["effective_effort"], "low")
 
         refreshed_claude = {
             "status": "ok",
