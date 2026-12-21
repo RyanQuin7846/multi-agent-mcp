@@ -31,7 +31,9 @@ Write-Host "Repository directory: $RootDir"
 
 function Find-RealPython {
   param([string]$Preferred)
-  if ($Preferred -and (Test-Path $Preferred)) { return $Preferred }
+  if ($Preferred -and (Test-Path -LiteralPath $Preferred -PathType Leaf)) {
+    return (Resolve-Path -LiteralPath $Preferred).ProviderPath
+  }
 
   $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
   if ($uvCmd) {

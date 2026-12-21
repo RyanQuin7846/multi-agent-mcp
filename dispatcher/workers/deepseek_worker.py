@@ -861,6 +861,10 @@ def run_deepseek_task(
 
     messages = store.load_session_messages(resolved_session)
     if messages is None:
+        if session_id:
+            raise RuntimeError(
+                f"DeepSeek session '{resolved_session}' history missing or corrupted; refusing silent cold-start."
+            )
         report_rule = "" if is_blind_judge else WORKER_REPORT_FORMAT_RULE
         system_prompt = (
             "You are DeepSeek, a fast, pragmatic software engineering and research worker agent dispatched by a Team Lead.\n"

@@ -47,12 +47,17 @@ def tail(text: str, n: int = 15) -> str:
 # ---------------------------------------------------------------- gate 1
 def gate1(tmp: Path) -> list[str]:
     if importlib.util.find_spec("pytest"):
-        cmd = [sys.executable, "-m", "pytest", "-q", f"--basetemp={tmp / 'pytest_tmp'}"]
+        cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "--color=no", f"--basetemp={tmp / 'pytest_tmp'}"]
     else:
         cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
     r = run(cmd, cwd=ROOT)
     if r.returncode != 0:
         return [f"test run failed ({' '.join(cmd[1:4])}) rc={r.returncode}:\n{tail(r.stdout + r.stderr, 25)}"]
+    output = r.stdout + "\n" + r.stderr
+    unittest_skips = re.search(r"^OK \([^\n]*\bskipped=[1-9]\d*\b", output, re.M)
+    pytest_skips = re.search(r"^SKIPPED \[|(?:^|, |== )[1-9]\d* skipped\b", output, re.M)
+    if unittest_skips or pytest_skips:
+        return [f"test run included skipped tests:\n{tail(output, 25)}"]
     return []
 
 
@@ -125,7 +130,15 @@ def gate2(_tmp: Path) -> list[str]:
         d = ROOT / "skill" / s
         if qv:
             r = run([sys.executable, str(qv), str(d)])
-            ok, msg = r.returncode == 0 and "VALID" in r.stdout, (r.stdout + r.stderr).strip()
+            combined = (r.stdout + r.stderr).strip()
+            if r.returncode != 0 and "No module named 'yaml'" in combined:
+                try:
+                    msg, ok = "VALID (built-in fallback: PyYAML missing): " + builtin_validate(d), True
+                except (ValueError, OSError) as e:
+                    msg, ok = f"INVALID (built-in): {e}", False
+            else:
+                ok = r.returncode == 0 and ("VALID" in r.stdout or "Skill is valid!" in r.stdout)
+                msg = combined
         else:
             try:
                 msg, ok = "VALID (built-in): " + builtin_validate(d), True
@@ -144,7 +157,7 @@ def gate2(_tmp: Path) -> list[str]:
 def gate3(tmp: Path) -> list[str]:
     root = tmp / "install_root"
     r = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             str(ROOT / "install.ps1"), "-TestRoot", str(root)], cwd=tmp)
+             str(ROOT / "install.ps1"), "-TestRoot", str(root), "-PythonPath", sys.executable], cwd=tmp)
     if r.returncode != 0:
         return [f"install.ps1 -TestRoot rc={r.returncode}:\n{tail(r.stdout + r.stderr)}"]
     expect = [
@@ -212,8 +225,9 @@ def main() -> int:
     args = ap.parse_args()
     try:
         selected = sorted({int(x) for x in args.gates.split(",") if x.strip()})
-        assert all(g in GATES for g in selected)
-    except (ValueError, AssertionError):
+    except ValueError:
+        selected = []
+    if not selected or any(g not in GATES for g in selected):
         print("invalid --gates", file=sys.stderr)
         return 2
     tmp = Path(tempfile.mkdtemp(prefix="verify_release_")).resolve()

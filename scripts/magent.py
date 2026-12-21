@@ -48,12 +48,15 @@ REJECT_KEYS = ("location", "reason", "reopen", "recorded")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _HEAD_RE = re.compile(r"^\[(?P<id>[^\]]+)\]\s*(?P<title>.*)$")
 _BOARD_STAMP_TAG_RE = re.compile(r"^\[\d{4}\s+\d{2}:\d{2}\]\s*")
-_BOARD_LOG_LINE_RE = re.compile(r"^\[[^\[\]\s]+\]\[\d{4}\s+\d{2}:\d{2}\]\s+")
+_BOARD_LOG_LINE_RE = re.compile(r"^(?:-\s+)?\[[^\[\]\s]+\]\[\d{4}\s+\d{2}:\d{2}\]\s+")
 
 BOARD_TEMPLATE = """# 协作白板 (BOARD)
 
 ## 用户原话（逐字引用，只读禁改）
 > <在此粘贴用户原话，禁止改写>
+
+## Team Lead 假设（待验证，Worker 须先证伪/证实）
+- [H1] 待填
 
 ## 目标契约（可选占位，来自 `/define-goal`；明确任务可省略）
 - 成果（交付物）：待填
@@ -62,8 +65,10 @@ BOARD_TEMPLATE = """# 协作白板 (BOARD)
 - 止损触发（停止条件与交接动作）：待填
 
 ## 冻结契约与所有权
+- **阶段**：`scaffold`（搭架子） / `converge`（收敛微调）
 - 冻结契约项（冻结后除主写方外只读）：待填
 - 所有权（文件 / 目录 → 唯一写者）：待填
+- **客观验收命令**：待填
 
 ## 当前状态与下一步
 - 当前状态：待填
@@ -524,10 +529,10 @@ def cmd_reject_add(args: argparse.Namespace, json_out: bool) -> int:
     entry_id = _single_line(args.id, "--id")
     if not _ID_RE.match(entry_id):
         raise CliError("--id must match [A-Za-z0-9][A-Za-z0-9._-]*")
-    title = _single_line(args.title, "--title")
-    location = _single_line(args.location, "--location")
-    reason = _single_line(args.reason, "--reason")
-    reopen = _single_line(args.reopen, "--reopen") if args.reopen else ""
+    title = _redact_credentials(_single_line(args.title, "--title"))
+    location = _redact_credentials(_single_line(args.location, "--location"))
+    reason = _redact_credentials(_single_line(args.reason, "--reason"))
+    reopen = _redact_credentials(_single_line(args.reopen, "--reopen")) if args.reopen else ""
 
     path = _rejected_path(repo)
     existing = _read_text(path) if path.exists() else REJECT_TEMPLATE
@@ -698,12 +703,16 @@ def _fmt_secs(value: float | None) -> str:
     return "n/a" if value is None else f"{value}s"
 
 
+def _resolve_state_dir(args: argparse.Namespace) -> Path:
+    default_state = _resolve_repo(args) / ".state" if args.repo else ROOT_DIR / ".state"
+    return Path(args.state_dir or os.environ.get("MULTI_AGENT_STATE_DIR") or default_state).expanduser()
+
+
 def cmd_stats(args: argparse.Namespace, json_out: bool) -> int:
     from dispatcher.usage import summarize_tasks_telemetry
 
     last = _positive_int(args.last, "--last")
-    raw_state = args.state_dir or os.environ.get("MULTI_AGENT_STATE_DIR") or str(ROOT_DIR / ".state")
-    state_dir = Path(raw_state).expanduser()
+    state_dir = _resolve_state_dir(args)
     task_map = _load_stored_tasks(state_dir)
     if args.task_ids:
         wanted = [t.strip() for t in args.task_ids.split(",") if t.strip()]
@@ -770,8 +779,7 @@ def cmd_why(args: argparse.Namespace, json_out: bool) -> int:
 
     if not _ID_RE.fullmatch(args.task_id):
         raise CliError("invalid task id")
-    default_state = _resolve_repo(args) / ".state" if args.repo else ROOT_DIR / ".state"
-    state_dir = Path(args.state_dir or os.environ.get("MULTI_AGENT_STATE_DIR") or default_state).expanduser()
+    state_dir = _resolve_state_dir(args)
     task = _load_stored_tasks(state_dir).get(args.task_id)
     if task is None:
         raise CliError("task not found")

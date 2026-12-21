@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -171,6 +172,21 @@ class TestFrozenContract(MagentCliTestCase):
 
 
 class TestWhy(MagentCliTestCase):
+    def test_stats_and_why_share_repo_state(self):
+        repo = self.make_repo()
+        state = repo / ".state"
+        state.mkdir()
+        (state / "tasks.json").write_text(
+            json.dumps({"tasks": {"codex_x": {"status": "completed"}}}), encoding="utf-8"
+        )
+        with patch.dict(os.environ, MULTI_AGENT_STATE_DIR=""):
+            result, data = run_json("stats", "--repo", str(repo), "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(data["state_dir"]), state)
+            self.assertEqual(data["completed"], 1)
+            result, _ = run_json("--repo", str(repo), "why", "codex_x", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def run_why(self, task, *, json_out=True):
         path = self.base / "tasks.json"
         path.write_text(json.dumps({"tasks": {"codex_x": task}}), encoding="utf-8")
@@ -223,6 +239,12 @@ class TestBoardInit(MagentCliTestCase):
         self.assertEqual(Path(payload["path"]).resolve(), board.resolve())
         text = board.read_text(encoding="utf-8")
         self.assertIn("用户原话", text)
+        self.assertIn("## Team Lead 假设", text)
+        self.assertIn("- [H1]", text)
+        self.assertIn("**阶段**", text)
+        self.assertIn("scaffold", text)
+        self.assertIn("converge", text)
+        self.assertIn("**客观验收命令**", text)
         self.assertIn("目标契约", text)
         self.assertIn("冻结契约与所有权", text)
         self.assertIn("## 当前状态与下一步", text)
@@ -318,7 +340,7 @@ class TestBoardAppend(MagentCliTestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
         res, payload = run_json("board", "archive", "--keep", "2", "--json", cwd=repo)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(payload["archived_count"], 3)
+        self.assertEqual(payload["archived_count"], 4)
         self.assertEqual(payload["kept_count"], 2)
         board_text = self.board_path(repo).read_text(encoding="utf-8")
         self.assertIn("# 协作白板 (BOARD)", board_text)
@@ -326,6 +348,9 @@ class TestBoardAppend(MagentCliTestCase):
         self.assertIn("entry-3", board_text)
         self.assertIn("entry-4", board_text)
         arch_text = Path(payload["archive_path"]).read_text(encoding="utf-8")
+        self.assertIn("- [TeamLead][0000 00:00]", arch_text)
+        self.assertNotIn("[0000 00:00]", board_text)
+        self.assertIn("- [H1]", board_text)
         self.assertIn("entry-0", arch_text)
         self.assertIn("entry-2", arch_text)
         self.assertNotIn("entry-3", arch_text)
