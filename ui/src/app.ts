@@ -659,10 +659,58 @@ function formatUsageSummary(usage: Record<string, unknown> | undefined): string[
   return chips;
 }
 
+// @quota-time-begin
+function computeWindowTimeProgress(
+  win: QuotaWindow | null | undefined, defaultWindowMins: number, nowMs: number,
+) {
+  if (!win?.resets_at) return null;
+  const resetMs = Date.parse(win.resets_at);
+  const mins = win.window_mins && win.window_mins > 0 ? win.window_mins : defaultWindowMins;
+  const windowMs = mins * 60_000;
+  if (!Number.isFinite(resetMs) || !Number.isFinite(windowMs) || windowMs <= 0) return null;
+  // Match the fill: both time and quota are measured as the amount remaining.
+  const remainingMs = Math.max(0, Math.min(windowMs, resetMs - nowMs));
+  const elapsedMs = windowMs - remainingMs;
+  return {
+    windowMs, elapsedMs,
+    remainingTimePct: remainingMs / windowMs * 100,
+    elapsedTimePct: elapsedMs / windowMs * 100,
+  };
+}
+
+type WindowProgress = NonNullable<ReturnType<typeof computeWindowTimeProgress>>;
+
+function formatWindowElapsedLabel({ windowMs, elapsedMs }: WindowProgress): string {
+  const dayMs = 86_400_000;
+  if (windowMs >= dayMs) {
+    const totalDays = Math.ceil(windowMs / dayMs);
+    const day = Math.min(totalDays, Math.floor(elapsedMs / dayMs) + 1);
+    return `第 ${day} 天 / 共 ${totalDays} 天`;
+  }
+  function duration(ms: number): string {
+    const minutes = Math.floor(ms / 60_000);
+    if (!minutes) return '<1分钟';
+    if (minutes < 60) return `${minutes}分钟`;
+    return `${Math.floor(minutes / 60)}小时` + (minutes % 60 ? `${minutes % 60}分` : '');
+  }
+  return `已过 ${duration(elapsedMs)} / ${duration(windowMs)}`;
+}
+
+function windowTimeHint(progress: WindowProgress): string {
+  return `时间参考线：剩余时间 ${progress.remainingTimePct.toFixed(0)}%（${formatWindowElapsedLabel(progress)}）`;
+}
+// @quota-time-end
+
+function renderTimeMarker(theme: 'gemini' | 'codex' | 'claude', progress: WindowProgress | null): string {
+  if (!progress) return '';
+  return `<span class="bar-time-marker accent-${theme}" style="left:${progress.remainingTimePct.toFixed(2)}%" title="${escapeHtml(windowTimeHint(progress))}"></span>`;
+}
+
 function renderWindowRow(
   label: string,
   win: QuotaWindow | null | undefined,
   theme: 'gemini' | 'codex' | 'claude',
+  defaultWindowMins: number,
 ): string {
   if (!win) {
     return `
@@ -675,6 +723,7 @@ function renderWindowRow(
       </div>
     `;
   }
+  const progress = computeWindowTimeProgress(win, defaultWindowMins, Date.now());
   const used = Math.max(0, Math.min(100, Number(win.used_percent ?? 0)));
   const rem = Math.max(0, Math.min(100, Number(win.remaining_percent ?? (100 - used))));
   const fillClass = rem <= 10 ? 'tone-danger' : rem < 20 ? 'tone-warn' : `bar-${theme}`;
@@ -693,10 +742,16 @@ function renderWindowRow(
           <span class="quota-sub">（已用 ${used.toFixed(0)}%）</span>
         </span>
       </div>
-      <div class="bar-track bar-track-${theme}">
-        <div class="bar-fill ${fillClass}" style="width:${rem}%"></div>
+      <div class="bar-wrap">
+        <div class="bar-track bar-track-${theme}">
+          <div class="bar-fill ${fillClass}" style="width:${rem}%"></div>
+        </div>
+        ${renderTimeMarker(theme, progress)}
       </div>
-      <div class="quota-reset">${escapeHtml(formatResetCountdown(win.resets_at))}</div>
+      <div class="quota-reset">
+        <span>${escapeHtml(formatResetCountdown(win.resets_at))}</span>
+        ${progress ? `<span>${escapeHtml(formatWindowElapsedLabel(progress))}</span>` : ''}
+      </div>
     </div>
   `;
 }
@@ -718,8 +773,8 @@ function renderGeminiCard(gemini: GeminiQuota | undefined): string {
       subPills.push(`站内3P 7d 剩 ${gemini.third_party_weekly.remaining_percent.toFixed(0)}%`);
     }
     body = `
-      ${renderWindowRow('5 小时窗口', gemini?.five_hour, 'gemini')}
-      ${renderWindowRow('7 天周额度', gemini?.weekly, 'gemini')}
+      ${renderWindowRow('5 小时窗口', gemini?.five_hour, 'gemini', 300)}
+      ${renderWindowRow('7 天周额度', gemini?.weekly, 'gemini', 10080)}
       ${subPills.length ? `<div class="sub-pills">${subPills.map((p) => `<span class="pill pill-gemini">${escapeHtml(p)}</span>`).join('')}</div>` : ''}
     `;
   } else {
@@ -751,8 +806,8 @@ function renderCodexCard(codex: CodexQuota | undefined, defaults: Record<string,
   let body = '';
   if (ok) {
     body = `
-      ${renderWindowRow('5 小时窗口', codex?.five_hour, 'codex')}
-      ${renderWindowRow('7 天周额度', codex?.weekly, 'codex')}
+      ${renderWindowRow('5 小时窗口', codex?.five_hour, 'codex', 300)}
+      ${renderWindowRow('7 天周额度', codex?.weekly, 'codex', 10080)}
     `;
   } else {
     body = `<div class="card-err">${escapeHtml(codex?.error || '正在读取 codex app-server 额度...')}</div>`;
@@ -792,8 +847,8 @@ function renderClaudeCard(claude: ClaudeQuota | undefined, defaults: Record<stri
       subPills.push(`Opus 7d 剩 ${(100 - claude.weekly_opus.used_percent).toFixed(0)}%`);
     }
     body = `
-      ${renderWindowRow('5 小时会话', claude?.five_hour, 'claude')}
-      ${renderWindowRow('7 天周额度', claude?.weekly, 'claude')}
+      ${renderWindowRow('5 小时会话', claude?.five_hour, 'claude', 300)}
+      ${renderWindowRow('7 天周额度', claude?.weekly, 'claude', 10080)}
       ${subPills.length ? `<div class="sub-pills">${subPills.map((p) => `<span class="pill pill-claude">${escapeHtml(p)}</span>`).join('')}</div>` : ''}
       ${claude?.stale_note ? `<div class="card-note">${escapeHtml(claude.stale_note)}</div>` : ''}
     `;
@@ -1226,33 +1281,42 @@ function renderCompactRow(
   weekly: QuotaWindow | null | undefined,
   fallbackText?: string,
 ): string {
-  const ok = status === 'ok' && fiveHour;
-  const rem = ok ? Math.max(0, Math.min(100, Number(fiveHour.remaining_percent ?? 0))) : 0;
-  const fillClass = ok ? (rem <= 10 ? 'tone-danger' : rem < 20 ? 'tone-warn' : `bar-${theme}`) : 'tone-muted';
-  const wkTip = weekly ? `7天剩 ${weekly.remaining_percent.toFixed(0)}% (${formatResetCountdown(weekly.resets_at)})` : '';
-  const warnFlag = ok
-    ? rem <= 10
-      ? '<span class="quota-flag quota-flag-danger">紧张</span>'
-      : rem < 20
-        ? '<span class="quota-flag quota-flag-warn">偏低</span>'
-        : ''
-    : '';
-  const rightMeta = ok
-    ? `<strong class="accent-${theme}">${rem.toFixed(0)}%</strong><span class="mini-reset">${escapeHtml(formatShortCountdown(fiveHour.resets_at))}</span>`
-    : `<span class="mini-muted">${escapeHtml(fallbackText || status || '...')}</span>`;
-
-  return `
-    <div class="mini-row mini-row-${theme}" title="${escapeHtml(wkTip || `${name} 5h 剩余`)}">
-      <img class="mini-avatar avatar-${theme}" src="${AVATARS[theme]}" alt="${escapeHtml(name)}" />
-      <div class="mini-mid">
+  const now = Date.now();
+  function renderWindow(label: '5h' | '7d', win: QuotaWindow | null | undefined) {
+    const rem = win ? Math.max(0, Math.min(100, Number(win.remaining_percent ?? 0))) : 0;
+    const progress = computeWindowTimeProgress(win, label === '5h' ? 300 : 10080, now);
+    const tone = !win ? 'muted' : rem <= 10 ? 'danger' : rem < 20 ? 'warn' : '';
+    const fillClass = tone ? `tone-${tone}` : `bar-${theme}`;
+    const warnFlag = tone === 'danger' || tone === 'warn'
+      ? `<span class="quota-flag quota-flag-${tone}">${tone === 'danger' ? '紧张' : '偏低'}</span>`
+      : '';
+    const rightMeta = win
+      ? `<strong class="accent-${theme}">${rem.toFixed(0)}%</strong><span class="mini-reset">${escapeHtml(formatShortCountdown(win.resets_at))}</span>`
+      : `<span class="mini-muted">${escapeHtml(fallbackText || status || '...')}</span>`;
+    const tip = win ? `${name} ${label} 剩余 ${rem.toFixed(0)}%${progress ? ' · ' + windowTimeHint(progress) : ''}` : '';
+    const html = `
+      <div class="mini-window">
         <div class="mini-head">
-          <span class="mini-name">${escapeHtml(name)}${warnFlag}</span>
+          <span class="mini-name">${label === '5h' ? escapeHtml(name) + ' ' : ''}<span class="mini-period">${label}</span>${warnFlag}</span>
           <span class="mini-val">${rightMeta}</span>
         </div>
-        <div class="bar-track mini-track">
-          <div class="bar-fill ${fillClass}" style="width:${ok ? rem : 0}%"></div>
+        <div class="bar-wrap">
+          <div class="bar-track mini-track">
+            <div class="bar-fill ${fillClass}" style="width:${rem}%"></div>
+          </div>
+          ${renderTimeMarker(theme, progress)}
         </div>
-      </div>
+      </div>`;
+    return { html, tip };
+  }
+
+  const short = renderWindow('5h', status === 'ok' ? fiveHour : null);
+  const week = status === 'ok' && weekly ? renderWindow('7d', weekly) : null;
+  const rowTip = [short.tip, week?.tip].filter(Boolean).join('\n');
+  return `
+    <div class="mini-row mini-row-${theme}" title="${escapeHtml(rowTip || name)}">
+      <img class="mini-avatar avatar-${theme}" src="${AVATARS[theme]}" alt="${escapeHtml(name)}" />
+      <div class="mini-mid">${short.html}${week?.html ?? ''}</div>
     </div>
   `;
 }
@@ -1278,9 +1342,6 @@ function renderCompactDeepSeekRow(ds: DeepSeekQuota | undefined): string {
         <div class="mini-head">
           <span class="mini-name">DeepSeek</span>
           <span class="mini-val">${valHtml}</span>
-        </div>
-        <div class="bar-track mini-track">
-          <div class="bar-fill ${ok && ds?.is_available ? 'bar-deepseek' : 'tone-danger'}" style="width:${ok && ds?.is_available ? 100 : 0}%"></div>
         </div>
       </div>
     </div>

@@ -59,6 +59,109 @@ def _extract_md_block(text: str) -> str:
     return m.group(1)
 
 
+class TestQuotaTime(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        ts = APP_TS.read_text(encoding="utf-8")
+        block = ts.split("// @quota-time-begin")[1].split("// @quota-time-end")[0]
+        for name in ("formatShortCountdown", "escapeHtml", "renderTimeMarker",
+                     "renderCompactRow", "renderCompactDeepSeekRow"):
+            start = ts.index(f"function {name}(")
+            block += ts[start:ts.index("\n}", start) + 2] + "\n"
+        script = block + """
+const now = Date.parse('2026-01-01T00:00:00Z');
+Date.now = () => now;
+const AVATARS = {gemini: '', codex: '', claude: '', deepseek: ''};
+const short = {remaining_percent: 16, resets_at: '2026-01-01T02:42:00Z'};
+const week = {remaining_percent: 8, resets_at: '2026-01-03T03:00:00Z'};
+function sample(left, fallback = 300, window_mins = null) {
+  const resets_at = new Date(now + left * 60000).toISOString();
+  const p = computeWindowTimeProgress({ resets_at, window_mins }, fallback, now);
+  return [p.remainingTimePct, p.elapsedTimePct, formatWindowElapsedLabel(p), windowTimeHint(p)];
+}
+console.log(JSON.stringify({
+  rows: Object.keys(AVATARS).slice(0, 3).map(t => renderCompactRow(t, t, 'ok', short, week)),
+  noWeek: renderCompactRow('codex', 'Codex', 'ok', short, null),
+  unavailable: renderCompactRow('claude', 'Claude', 'error', short, week),
+  balance: renderCompactDeepSeekRow({status: 'ok', balances: [{currency: 'CNY', total_balance: '12.34'}]}),
+  short: sample(162), early: sample(255), start: sample(300),
+  week: sample(4320, 10080), expired: sample(-1, 10080), future: sample(400),
+  custom: sample(30, 300, 120), fallback: sample(150, 300, 0),
+  invalid: [null, {}, {resets_at: 'invalid'}].map(w => computeWindowTimeProgress(w, 300, now))
+}));
+"""
+        proc = subprocess.run(
+            ["node", "--experimental-strip-types", "--input-type=module-typescript"],
+            input=script, capture_output=True, encoding="utf-8", timeout=60,
+        )
+        if proc.returncode:
+            raise AssertionError(proc.stderr)
+        cls.samples = json.loads(proc.stdout)
+
+    def test_remaining_and_elapsed(self) -> None:
+        self.assertEqual(self.samples["short"][:2], [54, 46])
+        self.assertAlmostEqual(self.samples["week"][0], 300 / 7)
+        self.assertAlmostEqual(self.samples["week"][1], 400 / 7)
+        self.assertEqual(self.samples["custom"][:3], [25, 75, "已过 1小时30分 / 2小时"])
+        self.assertEqual(self.samples["fallback"][:2], [50, 50])
+
+    def test_bounds_and_missing_reset(self) -> None:
+        self.assertEqual(self.samples["expired"][:3], [0, 100, "第 7 天 / 共 7 天"])
+        self.assertEqual(self.samples["future"][:2], [100, 0])
+        self.assertEqual(self.samples["invalid"], [None] * 3)
+
+    def test_elapsed_labels(self) -> None:
+        self.assertEqual(self.samples["short"][3], "时间参考线：剩余时间 54%（已过 2小时18分 / 5小时）")
+        self.assertEqual(self.samples["early"][2], "已过 45分钟 / 5小时")
+        self.assertEqual(self.samples["start"][2], "已过 <1分钟 / 5小时")
+        self.assertEqual(self.samples["week"][2], "第 5 天 / 共 7 天")
+
+    def test_compact_windows(self) -> None:
+        for theme, row in zip(("gemini", "codex", "claude"), self.samples["rows"], strict=True):
+            with self.subTest(theme=theme):
+                self.assertEqual(row.count('class="bar-track mini-track"'), 2)
+                self.assertEqual(row.count(f'class="bar-time-marker accent-{theme}"'), 2)
+                title = row.split('title="', 1)[1].split('"', 1)[0]
+                self.assertEqual(title.count("时间参考线"), 2)
+                short, week = row.split('class="mini-window"')[1:]
+                self.assertIn('class="mini-period">5h</span>', short)
+                self.assertIn('16%</strong><span class="mini-reset">2h42m', short)
+                self.assertIn('偏低', short)
+                self.assertIn('left:54.00%', short)
+                self.assertIn('class="mini-period">7d</span>', week)
+                self.assertIn('8%</strong><span class="mini-reset">2d3h', week)
+                self.assertIn('紧张', week)
+                self.assertIn('left:30.36%', week)
+        for key in ("noWeek", "unavailable"):
+            self.assertNotIn("7d", self.samples[key])
+            self.assertEqual(self.samples[key].count("mini-track"), 1)
+
+    def test_compact_deepseek_balance_only(self) -> None:
+        row = self.samples["balance"]
+        self.assertIn("DeepSeek", row)
+        self.assertIn("¥12.34", row)
+        for token in ("mini-track", "bar-track", "bar-fill", "bar-time-marker"):
+            self.assertNotIn(token, row)
+
+    def test_dist_markers(self) -> None:
+        html = MONITOR_HTML.read_text(encoding="utf-8")
+        dark, light = html.split(':root[data-theme="light"] {', 1)
+        for theme in ("gemini", "codex", "claude"):
+            self.assertIn(f"--{theme}-accent:", dark)
+            self.assertIn(f"--{theme}-accent:", light.split("}", 1)[0])
+            self.assertIn(f".accent-{theme} {{ color: var(--{theme}-accent);", html)
+        self.assertIn(".mini-track + .bar-time-marker", html)
+        self.assertIn('class="bar-time-marker accent-', html)
+        self.assertIn(".remainingTimePct.toFixed(2)", html)
+        full, compact = html.split('class="bar-wrap"')[1:]
+        self.assertIn('class="bar-track bar-track-', full)
+        self.assertIn('class="quota-reset"', full)
+        self.assertIn('class="bar-track mini-track"', compact)
+        self.assertIn('class="mini-period"', html)
+        self.assertIn('"7d"', compact)
+        self.assertEqual(html.count('class="bar-track mini-track"'), 1)
+
+
 class TestUiFences(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

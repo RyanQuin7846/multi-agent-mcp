@@ -38,6 +38,7 @@ const html = `<!doctype html>
 <style>
   :root {
     color-scheme: light dark;
+    --marker-outline: #171a22;
     /* Gemini: Royal Purple */
     --gemini-accent: #c084fc;
     --gemini-accent-soft: rgba(168, 85, 247, 0.14);
@@ -77,6 +78,7 @@ const html = `<!doctype html>
   }
 
   :root[data-theme="light"] {
+    --marker-outline: #fff;
     --codex-accent: #18181b;
     --codex-accent-soft: rgba(24, 24, 27, 0.08);
     --codex-border: rgba(24, 24, 27, 0.22);
@@ -325,6 +327,25 @@ const html = `<!doctype html>
     font-size: 11px;
     color: var(--color-text-tertiary, #7f8799);
   }
+  .quota-reset {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .quota-reset span + span { text-align: right; }
+  .bar-wrap { position: relative; }
+  .bar-time-marker {
+    position: absolute;
+    inset-block: -3px;
+    width: 2px;
+    transform: translateX(-50%);
+    border-radius: 2px;
+    background: currentColor;
+    box-shadow: 0 0 0 1.5px var(--color-background-secondary, var(--marker-outline)),
+                0 0 6px currentColor;
+  }
+  .mini-track + .bar-time-marker { inset-block: -2px; }
   .bar-track {
     height: 8px;
     width: 100%;
@@ -637,9 +658,18 @@ const html = `<!doctype html>
   .mini-mid {
     flex: 1;
     min-width: 0;
+    display: grid;
+    gap: 6px;
+  }
+  .mini-window {
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+  .mini-period {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--color-text-secondary, #9aa1b2);
   }
   .mini-head {
     display: flex;
