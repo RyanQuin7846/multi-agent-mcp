@@ -26,6 +26,7 @@ description: >-
 2. **阶段路由（`scaffold` vs `converge`）与止损**：
    - **`scaffold`（从零搭架子 / 跨模块重构）**：可建隔离 `worktree`，按难度选用 `medium` 或升档模型并行推进；复杂任务先开 1 轮只读对齐会写进白板再写码。
    - **`converge`（已有架子的参数/曲线/局部手感微调）**：**禁止冷启动重型派单**。优先复用原线程 `revise_task`；若仅剩局部参数/角度/节奏收口，由 Team Lead 或轻量模型在既有分支直接微调。
+   - **默认派单优先（不硬上自己干活）**：只要 `multi-agent-dispatcher` 可用且任务属于实质性交付（写/改代码、修 Bug、写测试、架构设计、长文档评审、学术写作、批量排查），**默认不由 Gemini 亲自硬上**，优先按下方工位表派单给对应 worker；仅当用户明确点名 Gemini、日常问答/≤2 步轻量只读检查、极小配置/单行微调（含 `converge` 局部参数收口）、浏览器/画图等 Antigravity 专属工具任务或纯协调签收时由 Gemini 直接完成。
    - **SAS 优先、MAS 为有条件例外**：派单前先过三问——(a) 能否由同一 worker 在同线程用 `revise_task` 续做（保持 prefix cache，避免小改动冷启动新会话）；(b) 子任务是否写域互斥且聚合轻、可并发降尾延迟；(c) 是否需要异构模型/工具能力，或弱底座用独立新上下文克服早停。三问皆否则默认单上下文完成，不派多单。
    - **2 轮止损与延迟清理**：连续 2 轮工程测试全绿但用户仍不满意，立即止损并与用户对齐方向或接管收口；**用户确认体验/合并前，禁止 `worktree_cleanup(force=true)`**（此“2 轮止损”指面向用户的收敛上限；交叉审阅的“2 轮修订”见 `references/review_and_benchmark.md`）。
 3. **验收分级与禁造一次性管线**：
@@ -40,8 +41,8 @@ description: >-
 | 执行器 | 轻量/明确（S1 兜底） | 日常默认（S2 主力） | 高难推理/架构（S3） | 默认参考工位（以盲测榜单为准） |
 | :--- | :--- | :--- | :--- | :--- |
 | `codex` | `gpt-6.2-sol` + `low` | `gpt-6.3-astra` + `medium` | `gpt-6.3-astra` + `high` | 高精代码修改、后端/计算与绘图脚本、疑难 Bug、边界测试、轻量精准审计（限篇幅） |
-| `claude` | `sonnet` + `medium` | `sonnet` + `medium` | `opus` + `high` | 架构/方案设计、长文档评审、学术写作主笔与精修、核心重构、终审（跳过 `opus:medium`） |
-| `deepseek` | `deepseek-flash` + `low` | `deepseek-flash` + `high` | `deepseek-flash` + `max` | 批量脚本/初筛/基础单测（`high`）；长文档红队初审与盲测评委（`max` + `read-only`；避开 `v4-pro`） |
+| `claude` | `sonnet` + `medium` | `sonnet` + `medium` | `opus` + `high` | 架构/方案设计、长文档评审、学术写作主笔与精修、核心重构、终审、**盲测评委首选**（`sonnet:medium`，跳过 `opus:medium`） |
+| `deepseek` | `deepseek-flash` + `low` | `deepseek-flash` + `high` | `deepseek-flash` + `max` | 批量脚本/初筛/基础单测与常规排查（`low`/`high`）；长文档红队初审与省额度备选评委（`max` + `read-only`；避开 `v4-pro`） |
 
 5. **Windows 沙箱、省 Token 与命名规范**：
    - **沙箱**：Windows 下写代码/跑测试/读工作区外 Skill 目录，首次 `dispatch_task` 对 `claude`/`codex` 传 `sandbox_mode="full-access"`（`revise_task` 无法热切 Codex 沙箱，运行中任务再次 `revise_task` 会被拒绝）；纯审阅/红队/盲评一律 `sandbox_mode="read-only"`。`read_only_dirs` 须为绝对路径（DeepSeek 为 `@refN` 强只读；Claude/Codex 为提示词约定，防篡改参考库请派 DeepSeek 或 `read-only`）。

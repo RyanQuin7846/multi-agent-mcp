@@ -76,36 +76,77 @@ def _candidate_profile_key(cand: dict[str, Any]) -> str:
     return ":".join(parts)
 
 
+def _repair_judge_quotes(text: str) -> str:
+    """Escape paired quotes in judge prose only. Leave structural errors to json.loads."""
+    edits: list[int] = []
+    # Consume escaped characters as units so existing escapes stay intact.
+    segment = re.compile(r'(?:[^"\\]|\\.)*"')
+    phrase_pattern = re.compile(r'[^"\\:,{}\[\]\r\n]+"')
+    field = re.compile(r'"(?:summary|strengths|weaknesses)"\s*:\s*(\[)?\s*')
+    boundary = re.compile(r'\s*[,}\]]')
+    next_item = re.compile(r'\s*,\s*')
+    pos = 0
+    while match := field.search(text, pos):
+        pos = match.end()
+        while text.startswith('"', pos):
+            part = segment.match(text, pos + 1)
+            if not part:
+                return text
+            while not boundary.match(text, part.end()):
+                # Only accept a complete quoted phrase, never a key or a
+                # fragment spanning structural punctuation or a newline.
+                phrase = phrase_pattern.match(text, part.end())
+                if not phrase or not phrase[0][:-1].strip():
+                    return text
+                edits.extend((part.end() - 1, phrase.end() - 1))
+                part = segment.match(text, phrase.end())
+                if not part or re.search(r'[:,{}\[\]\r\n]', part[0]):
+                    return text
+            pos = part.end()
+            comma = next_item.match(text, pos)
+            if not match[1] or not comma:
+                break
+            pos = comma.end()
+    chunks = []
+    start = 0
+    for index in edits:
+        chunks.append(text[start:index])
+        start = index
+    chunks.append(text[start:])
+    return "\\".join(chunks)
+
+
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
     text = (raw or "").strip()
     if not text:
         return None
     # Prefer fenced ```json ... ``` block if present
     fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-    for block in reversed(fenced):
-        try:
-            parsed = json.loads(block)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            continue
-    # Direct parse
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    # Outermost braces slice
+    candidates = [*reversed(fenced), text]
+    # Keep the prose wrapper fallback, but don't unwrap arrays.
     start = text.find("{")
     end = text.rfind("}")
-    if start != -1 and end > start:
+    if 0 <= start < end and not text[:start].rstrip().endswith("["):
+        block = text[start : end + 1]
+        if block != text and not text[end + 1 :].lstrip().startswith("]"):
+            candidates.append(block)
+    for block in candidates:
         try:
-            parsed = json.loads(text[start : end + 1])
+            parsed = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+        return parsed if isinstance(parsed, dict) else None
+    for block in candidates:
+        if not block.startswith("{") or not block.endswith("}"):
+            continue
+        repaired = _repair_judge_quotes(block)
+        if repaired != block:
+            try:
+                parsed = json.loads(repaired)
+            except json.JSONDecodeError:
+                continue
             if isinstance(parsed, dict):
                 return parsed
-        except json.JSONDecodeError:
-            pass
     return None
 
 
@@ -224,15 +265,26 @@ def validate_judge_verdict(
     evals = verdict.get("evaluations")
     if not isinstance(evals, list) or not evals:
         raise ValueError("`evaluations` must be a non-empty list.")
-    known = set(blind_labels)
+    aliases: dict[str, list[str]] = {}
+    for standard in blind_labels:
+        key = " ".join(standard.lower().split())
+        aliases.setdefault(key, []).append(standard)
+        if re.fullmatch(r"candidate [a-z]", key):
+            aliases.setdefault(key[-1], []).append(standard)
+
+    def normalize_label(value: Any, location: str) -> str:
+        key = " ".join(value.lower().split()) if isinstance(value, str) else ""
+        matches = aliases.get(key, [])
+        if not key or len(matches) != 1:
+            raise ValueError(f"{location} has unknown or ambiguous candidate label {value!r}.")
+        return matches[0]
+
     seen: set[str] = set()
     cleaned: list[dict[str, Any]] = []
     for idx, ev in enumerate(evals):
         if not isinstance(ev, dict):
             raise ValueError(f"evaluations[{idx}] is not an object.")
-        label = str(ev.get("candidate") or "").strip()
-        if label not in known:
-            raise ValueError(f"evaluations[{idx}] has unknown candidate label {label!r}.")
+        label = normalize_label(ev.get("candidate"), f"evaluations[{idx}]")
         if label in seen:
             raise ValueError(f"duplicate evaluation for {label}.")
         seen.add(label)
@@ -269,8 +321,7 @@ def validate_judge_verdict(
     winner = str(verdict.get("winner") or "").strip()
     if not winner:
         raise ValueError("`winner` is missing.")
-    if winner not in known:
-        raise ValueError(f"`winner` {winner!r} is not a known candidate label.")
+    winner = normalize_label(winner, "winner")
     winner_score = next(e["overall_score"] for e in cleaned if e["candidate"] == winner)
     if winner_score < top:
         raise ValueError(f"`winner` {winner} scored {winner_score} but the top overall_score is {top}.")

@@ -570,6 +570,63 @@ def _verdict(**over) -> dict:
 
 
 class TestBenchmarkValidation(unittest.TestCase):
+    def test_normalized_labels(self) -> None:
+        for a, b, declared, top in [
+            ("A", "B", "A", 0),
+            ("candidate a", " b ", "B", 1),
+            (" a ", "Candidate  B", " candidate a ", 0),
+        ]:
+            with self.subTest(winner=declared):
+                v = _verdict(winner=declared)
+                v["evaluations"][0]["candidate"] = a
+                v["evaluations"][1]["candidate"] = b
+                v["evaluations"][top]["overall_score"] = 9
+                cleaned, winner = validate_judge_verdict(v, LABELS, RUBRIC)
+                self.assertEqual([ev["candidate"] for ev in cleaned], LABELS)
+                self.assertEqual(winner, LABELS[top])
+
+    def test_invalid_aliases(self) -> None:
+        for a, b, winner, labels, error in [
+            ("A", "Candidate A", "A", LABELS, "duplicate"),
+            ("A", "Z", "A", LABELS, "unknown"),
+            ("A", "B", "Z", LABELS, "unknown"),
+            ("A", "B", "b", LABELS, "top overall_score"),
+            ("A", "Candidate A", "A", ["A", "Candidate A"], "ambiguous"),
+        ]:
+            with self.subTest(a=a, b=b, winner=winner):
+                v = _verdict(winner=winner)
+                v["evaluations"][0]["candidate"] = a
+                v["evaluations"][1]["candidate"] = b
+                with self.assertRaisesRegex(ValueError, error):
+                    validate_judge_verdict(v, labels, RUBRIC)
+
+    def test_recover_judge_prose(self) -> None:
+        expected = {
+            "summary": '方案A的"容错"更好',
+            "evaluations": [{
+                "strengths": ["简洁", 'Uses "retry" and "backoff"'],
+                "weaknesses": ['缺少"日志"'],
+            }],
+        }
+        valid = json.dumps(expected, ensure_ascii=False)
+        broken = valid.replace(r'\"', '"')
+        for raw in (valid, broken, "说明 {draft}\n```json\n" + broken + "\n```"):
+            with self.subTest(raw=raw):
+                self.assertEqual(bm._extract_json_object(raw), expected)
+        # Standard parsing of an earlier block takes priority over repair.
+        mixed = '```json\n{"ok": true}\n```\n```json\n' + broken + '\n```'
+        self.assertEqual(bm._extract_json_object(mixed), {"ok": True})
+
+    def test_reject_broken_or_non_object_json(self) -> None:
+        for raw in (
+            "not JSON", "null", '[{"ok": true}]', '[{"summary":"a "b" c"}]',
+            '{"summary":"a "b" c",}', '{"summary":"a "b" c"',
+            '{"summary":"a" "winner":"A"}', '{"winner":"A "B" C"}',
+            '{"summary":"unpaired "quote"}',
+        ):
+            with self.subTest(raw=raw):
+                self.assertIsNone(bm._extract_json_object(raw))
+
     def test_valid_verdict_passes(self) -> None:
         evals, winner = validate_judge_verdict(_verdict(), LABELS, RUBRIC)
         self.assertEqual(winner, "Candidate A")
