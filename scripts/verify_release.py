@@ -12,6 +12,7 @@ Exit 0 only if every selected gate passes.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -23,7 +24,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SKILLS = ("multi-agent-orchestrator", "meeting-room-worker")
+SKILLS = ("multi-agent-orchestrator", "multi-agent-offline", "meeting-room-worker")
 HOME = Path.home()
 QV_CANDIDATES = (
     HOME / ".gemini/config/skills/skill-creator/scripts/quick_validate.py",
@@ -95,6 +96,28 @@ def builtin_validate(path: Path) -> str:
     return name
 
 
+def _norm_sha256(path: Path) -> str:
+    raw = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _check_live_skill_sync(skill_name: str, src_dir: Path) -> list[str]:
+    live_dir = HOME / ".gemini/config/skills" / skill_name
+    if not live_dir.is_dir():
+        return []
+    drift: list[str] = []
+    for src in sorted(src_dir.rglob("*")):
+        if not src.is_file() or "__pycache__" in src.parts:
+            continue
+        rel = src.relative_to(src_dir)
+        dst = live_dir / rel
+        if not dst.is_file():
+            drift.append(f"{skill_name}/{rel.as_posix()} missing in live skills ({live_dir})")
+        elif _norm_sha256(src) != _norm_sha256(dst):
+            drift.append(f"{skill_name}/{rel.as_posix()} drifted vs live skills ({live_dir}); re-sync from repo skill/")
+    return drift
+
+
 def gate2(_tmp: Path) -> list[str]:
     qv = next((p for p in QV_CANDIDATES if p.is_file()), None)
     errs = []
@@ -111,6 +134,9 @@ def gate2(_tmp: Path) -> list[str]:
         print(f"    {s}: {msg}")
         if not ok:
             errs.append(f"{s} failed validation: {msg}")
+        drift = _check_live_skill_sync(s, d)
+        if drift:
+            errs.extend(drift)
     return errs
 
 

@@ -45,7 +45,7 @@ description: >-
    - **沙箱**：Windows 下写代码/跑测试/读工作区外 Skill 目录，首次 `dispatch_task` 对 `claude`/`codex` 传 `sandbox_mode="full-access"`（`revise_task` 无法热切 Codex 沙箱，运行中任务再次 `revise_task` 会被拒绝）；纯审阅/红队/盲评一律 `sandbox_mode="read-only"`。`read_only_dirs` 须为绝对路径（DeepSeek 为 `@refN` 强只读；Claude/Codex 为提示词约定，防篡改参考库请派 DeepSeek 或 `read-only`）。
    - **省 Token**：并行派发后用 `check_task(task_ids=[...], wait_seconds=120)` 批量长等待（`<60s` 微任务合批，`check_task` 默认只回前 1200 字）；禁止 Team Lead 读大日志或大改工程文件（单次 `read_file` ≤200 行，仅 `converge` 局部参数可直改）；优先 `worktree_diff(..., summary_only=true)` 或 `scripts/magent.py diff-summary`；派单 ≥8~10 次或上下文 ~100KB 时 `/compact`。
    - **标题**：`task_label` / `title`（含 `blind_benchmark`）必须为 **`MMDD｜类型｜主题`**（只选一个：`修复＞发布＞功能＞优化＞设计＞文档＞研究＞探索`；`MMDD` 取 `created_at`；`｜` 两侧无空格，主题不含 `｜`/`|` 与换行，4–14 汉字或中英混排 ≤24 字符；简写 `类型｜主题` 由服务端补 `MMDD`；`revise_task` 保持原标题）。
-   - **完工汇报**：每个批次输出一张累计 Markdown 表：`任务 | Agent | 实际模型/强度 | 状态·耗时 | 核心产出`（标注降级/`bypass`）。
+   - **完工汇报**：关闭派单/批次或需用户裁决时，按 [references/meeting_room_templates.md](references/meeting_room_templates.md) §4.4（收尾 6 标签 `结论/状态/交付/验证/遗留/待办` 空行分隔、批次每任务 1 行、裁决征询）输出，不套 Markdown 表格；日常问答首句即答案。Worker 汇报与白板流水口径见 §4 及 `AGENTS.md`。
 
 ---
 
@@ -54,7 +54,7 @@ description: >-
 1. **契约与白板冻结**：在主仓库提交基线与 `.agent/BOARD.md`（或 `CONTRACT.md`），明确接口、目录所有权与客观验收命令（`stage="scaffold"` 时可先开 1 轮只读对齐）。
 2. **Worktree 隔离派单**：`worktree_create` 后并行 `dispatch_task(..., wait_seconds=0, context_files=[...])`；提示词包含目标/阶段、必读白板与否决账本、修改边界、验收标准（DeepSeek 且有 `AGENTS.md` 时首读之）。
 3. **异步汇总与双轨复检**：`check_task(task_ids=[...], wait_seconds=120)` 批量等待；用 `worktree_diff(..., summary_only=true)` 查越界，Windows `pytest` 传 `--basetemp=.pytest_tmp`；高风险模块派异构 `read-only` 交叉复检（格式与举证规则见 `references/review_and_benchmark.md §一`）。
-4. **同线程返工**：不达标必须用 `revise_task(task_id=..., feedback=...)` 原线程修订（最多 2 轮，首行须逐 ID 处置汇总），新否决方案写入 `.agent/rejected.md`。
+4. **同线程返工与中断恢复**：不达标必须用 `revise_task(task_id=..., feedback=...)` 原线程修订（最多 2 轮，首行须逐 ID 处置汇总），新否决方案写入 `.agent/rejected.md`。若因 MCP 重启导致任务变为 `interrupted`，先查该 worktree 的 `git status` 与落盘产物：有 `session_id` 且可续做时用 `revise_task` 续接，否则再重派（禁止盲目自动重跑）；长任务/实验脚本须可复跑且结果落盘。
 5. **集成与延迟清理**：向用户汇总并**确认体验/合并后**再调用 `worktree_cleanup`。
 
 ---
