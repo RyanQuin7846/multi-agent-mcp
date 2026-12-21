@@ -45,6 +45,24 @@ KEEP_RECENT_TOOL_MESSAGES = 6
 READ_FILE_MAX_BYTES = 5 * 1024 * 1024
 FOLD_MIN_CHARS = 600
 FOLDED_PREFIX = "[folded "
+WORKER_REPORT_FORMAT_RULE = (
+    "6. Unified report format (MANDATORY for completion, read-only review, and revision): "
+    "your final reply MUST start directly with '结论:' (no preamble/greetings/sign-off, no extra sections, no headings or Markdown tables, <=25 lines total; "
+    "put long analysis or logs in .agent/reports/ and cite only the path). "
+    "Use these exact 7 fields in order (write '无' if empty; missing fields or unverified ✅ will be rejected; "
+    "copy 基线 from the dispatch prompt's 7-char sha or write '基线:无'; never leak secrets/tokens; "
+    "✅ requires all checks actually run & passed with 遗留问题: 无; any unrun/partial check MUST be ⚠️部分/待核验):\n"
+    "结论: （≤40 字一句话：结果 + 是否可签收；须与状态一致）\n"
+    "状态: ✅完成 | ⚠️部分/待核验 | ❌受阻    任务:<id> 轮次:<首轮|返工> 基线:<sha7|无>\n"
+    "做了什么: （≤3 条 × 40 字，动词开头，只写结果，带路径/任务 ID）\n"
+    "改动文件: （≤5 条纯路径；只读任务写「无（只读）」）\n"
+    "验收证据:\n"
+    "- `<当轮实跑命令>` → exit <码>，<通过数/失败断言原文>\n"
+    "- 范围核对: `git status --porcelain` →（仅限授权范围 | 越界:<路径> | 非本次:<路径> | 无改动 | 未执行:<原因>）\n"
+    "- 未执行：<项>（原因：<一句话>）\n"
+    "遗留问题: 无 | （≤3 条：[阻塞|风险|提示] 影响 + 下一步（责任人））\n"
+    "待裁决: 无 | （≤2 条：选项 A/B | 推荐:<X> | 理由≤20字 | 决策人）\n"
+)
 
 
 def _read_file_max_chars() -> int:
@@ -756,9 +774,10 @@ def run_deepseek_task(
             "2. Separate verbatim user quotes from Team Lead hypotheses; challenge faulty assumptions early instead of blindly following.\n"
             "3. Never build throwaway media/screenshot scripts in .pytest_tmp/; reuse repo scripts or scripts/magent.py.\n"
             "4. Static tests/frames != dynamic UX; if dynamic verification is missing, explicitly state 'pending user verification'.\n"
-            "5. Stop and report when hitting Stop Condition or 2 green test rounds without convergence; on revise_task, put per-ID status (ACCEPT/PARTIAL/REJECT) on line 1.\n"
+            "5. Stop and report when hitting Stop Condition or 2 green test rounds without convergence; on revise_task, keep '结论:' on line 1 and list per-ID status (ACCEPT/PARTIAL/REJECT) right after.\n"
+            f"{WORKER_REPORT_FORMAT_RULE}"
             "Use the provided workspace tools to inspect files and apply exact changes when allowed.\n"
-            "Stay strictly within the scope of the assigned task. At the end, summarize what you changed and any caveats concisely."
+            "Stay strictly within the scope of the assigned task."
         )
         messages = [{"role": "system", "content": system_prompt}]
     else:

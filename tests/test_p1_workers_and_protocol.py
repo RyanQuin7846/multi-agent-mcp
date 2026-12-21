@@ -453,5 +453,50 @@ class WorktreeTests(TempCase):
                     worktree.inspect_worktree_diff(str(repo))
 
 
+class UnifiedReportFormatTests(unittest.TestCase):
+    REQUIRED_FIELDS = ("结论:", "状态:", "做了什么:", "改动文件:", "验收证据:", "遗留问题:", "待裁决:")
+
+    def test_deepseek_system_prompt_and_worker_skill_enforce_report_format(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+        worker_skill = (repo_root / "skill" / "meeting-room-worker" / "SKILL.md").read_text(encoding="utf-8")
+        claude_md = (repo_root / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("AGENTS.md", claude_md)
+        canonical_template = agents_md.split("```text\n", 1)[1].split("\n```", 1)[0]
+        self.assertIn(canonical_template, worker_skill)
+        self.assertIn(canonical_template, deepseek_worker.WORKER_REPORT_FORMAT_RULE)
+        for field in self.REQUIRED_FIELDS:
+            self.assertIn(field, deepseek_worker.WORKER_REPORT_FORMAT_RULE)
+            self.assertIn(field, worker_skill)
+
+        captured_messages: list[dict] = []
+
+        def fake_completion(_base_url, _api_key, payload, **_kwargs):
+            captured_messages.extend(payload["messages"])
+            return {
+                "choices": [{"message": {"role": "assistant", "content": "结论: ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mock.MagicMock()
+            store.load_session_messages.return_value = None
+            with (
+                mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test-1234567890"}),
+                mock.patch.object(deepseek_worker, "_chat_completion", side_effect=fake_completion),
+            ):
+                res = deepseek_worker.run_deepseek_task(
+                    prompt="test prompt",
+                    working_dir=Path(tmp),
+                    store=store,
+                    cancel_event=threading.Event(),
+                    sandbox_mode="read-only",
+                )
+        self.assertTrue(res.ok)
+        self.assertTrue(captured_messages and captured_messages[0]["role"] == "system")
+        for field in self.REQUIRED_FIELDS:
+            self.assertIn(field, captured_messages[0]["content"])
+
+
 if __name__ == "__main__":
     unittest.main()
