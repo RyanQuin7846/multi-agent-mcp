@@ -100,7 +100,18 @@ class GitBoundaryTests(unittest.TestCase):
 class ReadOnlyAuditTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+
+        def _cleanup_temp():
+            for attempt in range(6):
+                try:
+                    temp.cleanup()
+                    return
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.1)
+
+        self.addCleanup(_cleanup_temp)
         self.base = Path(temp.name).resolve()
         self.root = self.base / "workspace"
         self.root.mkdir()

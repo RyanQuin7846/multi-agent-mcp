@@ -250,6 +250,66 @@ class WorkerTests(TempCase):
                         self.assertEqual(result.usage, expected)
                         self.assertIs(result.usage_partial, bool(expected))
 
+    def test_codex_resume_probe_cached_by_binary_stat_and_skips_failures(self):
+        fake_bin = self.root / "codex_fake.exe"
+        fake_bin.write_bytes(b"v1")
+        with mock.patch.object(codex_worker, "find_executable", return_value=str(fake_bin)), \
+                mock.patch.object(subprocess, "run", side_effect=[
+                    subprocess.TimeoutExpired(str(fake_bin), 3),
+                    subprocess.CompletedProcess([], 0, "  --dangerously-bypass-approvals-and-sandbox"),
+                    subprocess.CompletedProcess([], 0, "  -s, --sandbox <MODE>"),
+                ]) as probe:
+            # Transient failure is not cached.
+            r1 = codex_worker.run_codex_task("x", self.root, self.cancel, "sid-1")
+            self.assertTrue(r1.ok)
+            # First verified probe populates cache; second call hits cache without re-probing.
+            r2 = codex_worker.run_codex_task("x", self.root, self.cancel, "sid-1", sandbox_mode="read-only")
+            r3 = codex_worker.run_codex_task("x", self.root, self.cancel, "sid-1", sandbox_mode="read-only")
+            self.assertTrue(r2.ok and r3.ok)
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(self.codex.call_args.kwargs["cmd"][1:6], ["exec", "-s", "read-only", "resume", "sid-1"])
+            # Updating binary size/mtime invalidates cache and re-probes.
+            fake_bin.write_bytes(b"v2-upgraded")
+            r4 = codex_worker.run_codex_task("x", self.root, self.cancel, "sid-1", sandbox_mode="read-only")
+            self.assertTrue(r4.ok)
+            self.assertEqual(probe.call_count, 3)
+            self.assertEqual(self.codex.call_args.kwargs["cmd"][1:6], ["exec", "resume", "sid-1", "-s", "read-only"])
+
+    def test_codex_cancel_preserves_parsed_session_id(self):
+        res = self.run_codex_stream(
+            [{"type": "thread.started", "thread_id": "t-new-123"}],
+            session_id=None,
+            cancelled=True,
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.session_id, "t-new-123")
+
+    def test_codex_token_count_missing_field_does_not_zero_baseline_and_beats_stale_usage(self):
+        # Missing cached_input_tokens in middle snapshot must not erase 60 -> 80 delta (should be +20, not +80).
+        res = self.run_codex_stream([
+            {"type": "turn.started"},
+            self.codex_counts({"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 10}),
+            {"type": "usage", "usage": {"input_tokens": 10, "output_tokens": 1}},
+            self.codex_counts({"input_tokens": 110, "output_tokens": 12}),
+            self.codex_counts({"input_tokens": 130, "cached_input_tokens": 80, "output_tokens": 15}),
+        ], cancelled=True)
+        self.assertFalse(res.ok)
+        self.assertTrue(res.usage_partial)
+        self.assertEqual(res.usage, {"input_tokens": 130, "cached_input_tokens": 80, "output_tokens": 15})
+
+    def test_codex_headless_isolation_flags_and_opt_out(self):
+        self.assertTrue(codex_worker.run_codex_task("x", self.root, self.cancel).ok)
+        cmd_default = self.codex.call_args.kwargs["cmd"]
+        self.assertIn("notify=[]", cmd_default)
+        self.assertIn("mcp_servers={}", cmd_default)
+        self.assertIn("plugins={}", cmd_default)
+        with mock.patch.dict(os.environ, {"CODEX_HEADLESS_ISOLATE": "0"}):
+            self.assertTrue(codex_worker.run_codex_task("x", self.root, self.cancel).ok)
+            cmd_opt_out = self.codex.call_args.kwargs["cmd"]
+            self.assertNotIn("notify=[]", cmd_opt_out)
+            self.assertNotIn("mcp_servers={}", cmd_opt_out)
+            self.assertNotIn("plugins={}", cmd_opt_out)
+
 
 class ProcessTests(TempCase):
     def test_strip_secrets_keep_and_override(self):

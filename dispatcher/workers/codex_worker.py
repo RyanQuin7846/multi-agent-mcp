@@ -39,6 +39,27 @@ EFFORT_MAP = {
     "max": "xhigh",
 }
 
+_RESUME_ARGS_CACHE: dict[tuple[str, int, int], str] = {}
+_RESUME_ARGS_CACHE_LOCK = threading.Lock()
+
+
+def _binary_cache_key(binary: str) -> tuple[str, int, int] | None:
+    try:
+        st = os.stat(binary)
+    except OSError:
+        return None
+    return (os.path.normcase(os.path.abspath(binary)), st.st_mtime_ns, st.st_size)
+
+
+def _format_resume_args(mode: str, session_id: str, sandbox: str) -> list[str]:
+    if mode in ("-s", "--sandbox"):
+        return ["exec", "resume", session_id, mode, sandbox]
+    return ["exec", "-s", sandbox, "resume", session_id]
+
+
+def _headless_isolation_enabled() -> bool:
+    return os.environ.get("CODEX_HEADLESS_ISOLATE", "1").strip().lower() not in ("0", "false", "no", "off")
+
 
 def check_codex_health() -> dict[str, Any]:
     binary = find_executable("codex", "CODEX_BIN")
@@ -81,6 +102,13 @@ def check_codex_health() -> dict[str, Any]:
 
 def _resume_args(binary: str, session_id: str, sandbox: str, on_log: LogCallback | None) -> list[str]:
     """Place the sandbox flag on the subcommand that owns it in this CLI."""
+    cache_key = _binary_cache_key(binary)
+    if cache_key is not None:
+        with _RESUME_ARGS_CACHE_LOCK:
+            cached_mode = _RESUME_ARGS_CACHE.get(cache_key)
+        if cached_mode is not None:
+            return _format_resume_args(cached_mode, session_id, sandbox)
+
     try:
         help_result = subprocess.run(
             _build_windows_safe_cmd([binary, "exec", "resume", "--help"]),
@@ -94,13 +122,15 @@ def _resume_args(binary: str, session_id: str, sandbox: str, on_log: LogCallback
 
     if help_text:
         match = re.search(r"(?m)^\s*(-s|--sandbox)(?=[,\s=]|$)", help_text)
-        if match:
-            return ["exec", "resume", session_id, match.group(1), sandbox]
         # Current Codex accepts -s on exec before resume, not after it.
-        return ["exec", "-s", sandbox, "resume", session_id]
+        mode = match.group(1) if match else "exec_before_resume"
+        if cache_key is not None:
+            with _RESUME_ARGS_CACHE_LOCK:
+                _RESUME_ARGS_CACHE[cache_key] = mode
+        return _format_resume_args(mode, session_id, sandbox)
 
     # Wrappers without help must still accept an explicit sandbox flag.
-    # Never retry a rejected flag by silently dropping it.
+    # Never retry a rejected flag by silently dropping it, and never cache transient probe failures.
     if sandbox != "workspace-write":
         raise ValueError(f"Cannot verify Codex resume sandbox support for {sandbox}.")
     if on_log:
@@ -115,6 +145,18 @@ def _token_usage_delta(current: dict[str, Any], previous: dict[str, Any]) -> dic
             old = previous.get(key, 0)
             delta[key] = max(0, value - old) if type(old) is int else value
     return delta
+
+
+def _update_cumulative_baseline(previous: dict[str, Any] | None, current: dict[str, Any]) -> dict[str, int]:
+    """Merge cumulative counters without zeroing keys omitted from a partial snapshot."""
+    merged = {
+        key: value for key, value in (previous or {}).items()
+        if type(value) is int and value >= 0
+    }
+    for key, value in current.items():
+        if type(value) is int and value >= 0:
+            merged[key] = max(merged.get(key, 0), value)
+    return merged
 
 
 def _parse_codex_jsonl(
@@ -179,9 +221,10 @@ def _parse_codex_jsonl(
                     # baseline, only a latest-request count observed in a started turn is attributable.
                     last = info.get("last_token_usage")
                     delta = _token_usage_delta(last, {}) if turn_started and isinstance(last, dict) else {}
-                previous_total = total
+                previous_total = _update_cumulative_baseline(previous_total, total)
                 if turn_open and any(delta.values()):
                     running_usage = merge_usage(running_usage, delta)
+                    reported_usage = {}
         elif turn_open and isinstance(event_usage, dict) and event_usage:
             reported_usage = event_usage
 
@@ -259,8 +302,12 @@ def run_codex_task(
     try:
         cmd = [
             binary, *args, "--json", "--skip-git-repo-check",
-            "-c", 'approval_policy="never"', "-o", str(tmp_out),
+            "-c", 'approval_policy="never"',
         ]
+        if _headless_isolation_enabled():
+            # Disable Codex Desktop notify hooks, MCP servers, and bundled plugins in headless dispatch.
+            cmd.extend(["-c", "notify=[]", "-c", "mcp_servers={}", "-c", "plugins={}"])
+        cmd.extend(["-o", str(tmp_out)])
 
         if effective_model:
             cmd.extend(["-m", effective_model])
@@ -291,18 +338,17 @@ def run_codex_task(
         # On interruption, keep any flushed usage as a lower bound. Empty usage
         # remains missing, in line with the other workers.
         usage_partial |= bool(usage) and (cancelled or TIMEOUT_MARKER in stderr_text)
+        resolved_session = parsed_thread_id or session_id
         if cancelled:
             return WorkerResult(
                 ok=False,
                 output="",
-                session_id=session_id,
+                session_id=resolved_session,
                 error="Task cancelled by user/orchestrator.",
                 usage=usage,
                 usage_partial=usage_partial,
                 raw_exit_code=exit_code,
             )
-
-        resolved_session = parsed_thread_id or session_id
 
         file_msg = ""
         if tmp_out.exists():
