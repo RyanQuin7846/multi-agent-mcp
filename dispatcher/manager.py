@@ -592,6 +592,26 @@ class DispatchManager:
     def _count_running_tasks(self) -> int:
         return sum(1 for t in self.store.list_tasks(limit=10**9, require_current=True) if t.get("status") == "running")
 
+    def ack_task(self, task_id: str, round: int, acked: bool = True, note: str = "") -> dict[str, Any]:
+        if not isinstance(acked, bool) or not isinstance(note, str):
+            raise ValueError("acked must be a JSON boolean and note must be a string.")
+        # Serialize the round check and write with revision admission across servers.
+        with self._lock_worktree_state():
+            task = self.store.get_task(task_id, require_current=True)
+            if not task:
+                raise ValueError("Task not found.")
+            current = task.get("rounds", 1)
+            if type(round) is not int or round < 1 or type(current) is not int or round != current:
+                raise ValueError(f"Expected a positive integer matching the current round: {current}.")
+            if task.get("status") == "running":
+                raise ValueError("Cannot acknowledge a running task.")
+            return self.store.update_task(
+                task_id,
+                acked=acked,
+                acked_round=round if acked else None,
+                ack_note=(_redact_credentials(note.strip())[:200] or None) if acked else None,
+            )
+
     def revise_task(
         self,
         task_id: str,
@@ -703,6 +723,10 @@ class DispatchManager:
                 task_id,
                 status="running",
                 rounds=next_round,
+                output="",
+                acked=False,
+                acked_round=None,
+                ack_note=None,
                 stage=stage if stage is not None else current.get("stage"),
                 context_files=[str(p) for p in validated_files],
                 last_feedback=feedback,

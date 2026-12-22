@@ -114,6 +114,7 @@ class TestMultiAgentMCP(unittest.TestCase):
                 "monitor_task_detail",
                 "monitor_task_diff",
                 "monitor_ack_task",
+                "ack_task",
                 "monitor_benchmark_detail",
                 "monitor_cancel_task",
                 "worktree_create",
@@ -1381,6 +1382,8 @@ print(json.dumps({
 
         full_names = {t["name"] for t in full_tools}
         compact_names = {t["name"] for t in compact_tools}
+        self.assertIn("ack_task", compact_names)
+        self.assertIn("ack_task", full_names)
         with mock.patch.dict(os.environ, {"MULTI_AGENT_COMPACT_MODE": "1"}):
             env_srv = srv_mod.build_server(state_dir=self.state_dir)
             env_tools = env_srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]

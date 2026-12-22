@@ -14,6 +14,7 @@ import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from dispatcher import mcp_protocol, worktree
@@ -393,6 +394,10 @@ class ProcessTests(TempCase):
 class EditTests(TempCase):
     def setUp(self):
         super().setUp()
+        # Isolate replace spies from concurrent TaskStore writes in other modules.
+        worker_os = mock.patch.object(deepseek_worker, "os", SimpleNamespace(**vars(os)))
+        self.worker_os = worker_os.start()
+        self.addCleanup(worker_os.stop)
         self.path = self.root / "sample.txt"
         self.touched = set()
 
@@ -413,7 +418,7 @@ class EditTests(TempCase):
                     original = f"你好{nl}世界{nl}你好{nl}世界{extra}"
                     self.path.write_bytes(bom + original.encode(encoding))
                     self.touched.clear()
-                    with mock.patch.object(os, "replace", wraps=os.replace) as replace:
+                    with mock.patch.object(self.worker_os, "replace", wraps=os.replace) as replace:
                         result = self.edit("你好\n世界", "第一行\r\n第二行")
                     self.assertIn("first occurrence", result)
                     self.assertEqual(self.touched, {self.path.name})
@@ -432,7 +437,7 @@ class EditTests(TempCase):
         ):
             with self.subTest(data=data):
                 self.path.write_bytes(data)
-                with mock.patch.object(os, "replace") as replace:
+                with mock.patch.object(self.worker_os, "replace") as replace:
                     self.assertIn("error", self.edit("old", replacement).lower())
                 replace.assert_not_called()
                 self.assertEqual(self.path.read_bytes(), data)
@@ -440,7 +445,7 @@ class EditTests(TempCase):
 
     def test_failed_replace_leaves_original_and_removes_temp(self):
         self.path.write_bytes(b"old\r\n")
-        with mock.patch.object(os, "replace", side_effect=OSError("locked")):
+        with mock.patch.object(self.worker_os, "replace", side_effect=OSError("locked")):
             self.assertIn("locked", self.edit("old", "new"))
         self.assertEqual(self.path.read_bytes(), b"old\r\n")
         self.assertEqual(list(self.root.iterdir()), [self.path])

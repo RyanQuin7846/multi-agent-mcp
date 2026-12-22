@@ -118,12 +118,14 @@ interface TaskItem {
   } | null;
   report_conform?: boolean;
   acked?: boolean;
+  acked_round?: number | null;
+  ack_note?: string | null;
   output_preview?: string | null;
   activity_preview?: string | null;
   recent_logs?: string[];
 }
 
-interface TaskDetail {
+interface TaskDetail extends Pick<TaskItem, 'acked' | 'acked_round' | 'ack_note'> {
   task_id: string;
   worker: string;
   label: string;
@@ -251,8 +253,7 @@ const app = new App({ name: 'Multi-Agent Monitor', version: '1.0.0' }, {});
 
 let latestSnapshot: MonitorSnapshot | null = null;
 let panelTab: 'tasks' | 'benchmarks' = 'tasks';
-let taskFilter: 'all' | 'running' | 'completed' | 'failed' = 'all';
-let taskLayout: 'list' | 'board' = 'list';
+let compactBoardFilter: 'all' | keyof typeof boardColumns = 'all';
 let viewMode: 'auto' | 'compact' | 'full' = 'auto';
 let userToggledMode = false;
 let isRefreshing = false;
@@ -1018,39 +1019,78 @@ function renderBenchmarksPanel(
   const listHtml = benchmarks.length
     ? benchmarks
         .map((b) => {
+          const parsed = parseTaskLabel(b.title || b.benchmark_id);
           const statusBadge = renderStatusBadge(b.status, compact);
-          const metaParts = [b.category];
-          if (b.candidate_count) metaParts.push(`${b.candidate_count} 候选`);
-          if (b.elapsed_seconds != null) metaParts.push(`${b.elapsed_seconds}s`);
+          const metaParts: string[] = [];
+          if (parsed.date) metaParts.push(parsed.date);
           const rel = formatRelativeTime(b.updated_at);
           if (rel) metaParts.push(rel);
-          const winnerLine = b.winner_profile
-            ? `🏆 胜出: ${b.winner_profile}${b.judge_summary ? ` · ${b.judge_summary}` : ''}`
-            : b.error || (b.status === 'judging' ? '正在匿名盲评打分...' : '候选并发执行中...');
+          if (b.candidate_count) metaParts.push(`${b.candidate_count} 候选`);
+          if (b.elapsed_seconds != null) metaParts.push(`${Math.round(b.elapsed_seconds)}s`);
+          const summaryLine = b.error
+            ? b.error
+            : b.judge_summary
+              ? b.judge_summary
+              : b.winner_profile
+                ? `胜出：${b.winner_profile}`
+                : b.status === 'judging'
+                  ? '正在匿名盲评打分...'
+                  : '候选并发执行中...';
+          const fullTitleTip = b.title ? `${b.title} (${b.benchmark_id})` : b.benchmark_id;
+          const catBadge = b.category
+            ? `<span class="type-pill">${escapeHtml(b.category)}</span>`
+            : parsed.type
+              ? `<span class="type-pill">${escapeHtml(parsed.type)}</span>`
+              : '';
 
           return `
-            <div class="${compact ? 'mini-task-card' : 'task-row'} task-clickable" data-open-bench="${escapeHtml(b.benchmark_id)}" role="button" tabindex="0" title="点击查看盲测评分对比与各候选回答">
-              <div class="${compact ? 'mini-task-top' : 'task-top'}">
-                <div class="${compact ? 'mini-task-left' : 'task-left'}">
-                  <span class="${compact ? 'mini-task-name' : 'task-label'}">${escapeHtml(b.title || b.benchmark_id)}</span>
+            <div class="task-row task-clickable" data-open-bench="${escapeHtml(b.benchmark_id)}" role="button" tabindex="0" title="${escapeHtml(fullTitleTip)}">
+              <div class="task-top" style="flex-direction:column;align-items:stretch;gap:4px">
+                <div class="task-left" style="align-items:flex-start">
+                  <span class="task-title-2">${escapeHtml(parsed.topic || b.benchmark_id)}</span>
                 </div>
-                <div class="${compact ? 'mini-task-right' : 'task-right'}">
+                <div class="task-right" style="flex-wrap:wrap">
+                  ${catBadge}
+                  ${b.winner_profile ? `<span class="badge badge-ok${compact ? ' badge-xs' : ''}" title="本轮胜出">🏆 ${escapeHtml(b.winner_profile)}</span>` : ''}
                   ${statusBadge}
-                  <span class="task-chevron">${compact ? '›' : '详情 ›'}</span>
                 </div>
               </div>
-              <div class="${compact ? 'mini-task-meta' : 'task-meta'}">${escapeHtml(metaParts.join(' · '))}</div>
-              <div class="${b.error ? 'task-err' : 'task-preview task-preview-out'}">${escapeHtml(winnerLine)}</div>
+              ${metaParts.length ? `<div class="task-meta task-meta-1" title="${escapeHtml(metaParts.join(' · '))}">${escapeHtml(metaParts.join(' · '))}</div>` : ''}
+              <div class="${b.error ? 'task-err' : 'task-preview task-preview-out task-preview-2'}">${escapeHtml(summaryLine)}</div>
             </div>
           `;
         })
         .join('')
     : '';
 
+  const matrixSection = catNames.length
+    ? `
+      <details open style="margin-bottom:8px">
+        <summary class="detail-sec-head" style="cursor:pointer;list-style:none;margin-bottom:6px">
+          <h4>能力矩阵</h4>
+          <span class="pill">${escapeHtml(catNames.length)}</span>
+        </summary>
+        <div style="${compact ? 'display:flex;flex-direction:column;gap:8px' : 'display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;align-items:start'}">${matrixHtml}</div>
+      </details>
+    `
+    : matrixHtml;
+
+  const listSection = listHtml
+    ? `
+      <details open>
+        <summary class="detail-sec-head" style="cursor:pointer;list-style:none;margin-bottom:6px">
+          <h4>盲测记录</h4>
+          <span class="pill">${escapeHtml(benchmarks.length)}</span>
+        </summary>
+        <div class="task-list" style="${compact ? '' : 'display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;align-items:start'}">${listHtml}</div>
+      </details>
+    `
+    : '';
+
   return `
     <div class="bench-panel-body">
-      ${matrixHtml}
-      ${listHtml ? `<div class="bench-hist-title">最近盲测记录</div><div class="${compact ? 'mini-task-list' : 'task-list'}">${listHtml}</div>` : ''}
+      ${matrixSection}
+      ${listSection}
     </div>
   `;
 }
@@ -1198,27 +1238,106 @@ function renderBenchmarkDetailOverlay(): string {
 // Keep the shared label searchable in the ASCII-escaped monitor bundle.
 const pendingLabel = String.raw`待裁决`;
 
-function renderTaskCardPreview(t: TaskItem): string {
+const decisionAckLabel = String.raw`裁决完毕并签收`;
+
+const LABEL_TYPES = '功能|设计|修复|优化|发布|探索|研究|文档';
+const FULL_LABEL_RE = new RegExp(`^(\\d{2})(\\d{2})\\s*[｜|]\\s*(${LABEL_TYPES})\\s*[｜|]\\s*(.+)$`);
+const SHORT_LABEL_RE = new RegExp(`^(${LABEL_TYPES})\\s*[｜|]\\s*(.+)$`);
+
+function parseTaskLabel(raw?: string | null): { date: string; type: string; topic: string } {
+  const text = (raw || '').trim();
+  if (!text) return { date: '', type: '', topic: '' };
+  const full = text.match(FULL_LABEL_RE);
+  if (full) return { date: `${full[1]}/${full[2]}`, type: full[3], topic: full[4].trim() };
+  const short = text.match(SHORT_LABEL_RE);
+  if (short) return { date: '', type: short[1], topic: short[2].trim() };
+  return { date: '', type: '', topic: text };
+}
+
+function renderAckNote(task: TaskItem): string {
+  return task.acked && task.ack_note
+    ? `<div class="mini-muted" style="overflow-wrap:anywhere">已放行：${escapeHtml(task.ack_note)}</div>` : '';
+}
+
+function renderCompactDecision(task: TaskItem): string {
+  if (taskBoardColumn(task) !== 'needs_decision') {
+    return task.acked && task.ack_note
+      ? `<div class="mini-muted task-meta-1" title="已放行：${escapeHtml(task.ack_note)}">已放行：${escapeHtml(task.ack_note)}</div>`
+      : '';
+  }
+  const pending = task.report?.pending?.trim();
+  if (!pending) return '';
+  return `<div class="mini-muted task-meta-1" style="color:var(--warn,#f59e0b)" title="${pendingLabel}：${escapeHtml(pending)}"><strong>${pendingLabel}：</strong>${escapeHtml(pending)}</div>`;
+}
+
+function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
+  const isRunning = t.status === 'running';
+  const parsed = parseTaskLabel(t.label || t.task_id);
+  const statusBadge = renderStatusBadge(t.status, compact);
+  const metaParts: string[] = [];
+  if (parsed.date) metaParts.push(parsed.date);
+  const rel = formatRelativeTime(t.updated_at);
+  if (rel) metaParts.push(rel);
+  if ((t.rounds || 1) >= 2) metaParts.push(`R${t.rounds}`);
+  if (t.model) metaParts.push(t.model);
+  if (t.reasoning_effort) metaParts.push(t.reasoning_effort);
+  if (t.elapsed_seconds != null) metaParts.push(`${Math.round(t.elapsed_seconds)}s`);
+  if (t.cost_summary?.cost_usd != null) metaParts.push(`$${t.cost_summary.cost_usd.toFixed(2)}`);
+  else if (t.cost_summary?.estimated_cny != null) metaParts.push(`~¥${t.cost_summary.estimated_cny.toFixed(2)}`);
+  if (t.files_touched && t.files_touched.length > 0) metaParts.push(`${t.files_touched.length}文件`);
+
+  const guardBadge = t.quota_guard?.auto_downgraded
+    ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? '降档' : '已降档'}</span>`
+    : t.quota_guard?.level === 'warning' || t.quota_guard?.level === 'critical'
+      ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? '低额' : '低额度'}</span>`
+      : '';
+
+  const avatarHtml = AVATARS[t.worker]
+    ? `<img class="avatar-mini avatar-${escapeHtml(t.worker)}" style="margin-top:2px" src="${AVATARS[t.worker]}" alt="${escapeHtml(t.worker)}" title="${escapeHtml(t.worker)}" />`
+    : `<span class="worker-tag worker-${escapeHtml(t.worker)}">${escapeHtml(t.worker)}</span>`;
+
   const report = t.report;
   const conclusion = report?.conclusion?.trim();
-  const pending = report?.pending?.trim();
-  const parts: string[] = [];
+  const previewParts: string[] = [];
   if (conclusion && (t.report_conform ?? report?.conform ?? true)) {
-    parts.push(
-      `<div class="task-preview task-preview-out">结论：${escapeHtml(conclusion)}</div>`,
-      `<div class="task-preview task-preview-out">状态：${escapeHtml(report?.status)}</div>`,
-    );
+    const statusIcon = report?.status ? `${report.status} ` : '';
+    previewParts.push(`<div class="task-preview task-preview-out task-preview-2">${escapeHtml(statusIcon + conclusion)}</div>`);
   } else if (!t.error) {
     const preview = getTaskPreviewText(t);
     if (preview.text) {
-      parts.push(`<div class="task-preview ${preview.isOutput ? 'task-preview-out' : ''}">${escapeHtml(preview.text)}</div>`);
+      previewParts.push(`<div class="task-preview task-preview-2 ${preview.isOutput ? 'task-preview-out' : ''}">${escapeHtml(preview.text)}</div>`);
     }
   }
-  if (pending) {
-    parts.push(`<div class="banner" style="overflow-wrap:anywhere"><strong>${pendingLabel}：</strong>${escapeHtml(pending)}</div>`);
-  }
-  if (t.error) parts.push(`<div class="task-err">${escapeHtml(t.error)}</div>`);
-  return parts.join('');
+  const decisionLine = renderCompactDecision(t);
+  if (decisionLine) previewParts.push(decisionLine);
+  if (t.error) previewParts.push(`<div class="task-err">${escapeHtml(t.error)}</div>`);
+
+  const fullTitleTip = t.label ? `${t.label} (${t.task_id})` : t.task_id;
+  const metaText = metaParts.join(' · ');
+
+  return `
+    <div class="task-row task-clickable" data-open-task="${escapeHtml(t.task_id)}" role="button" tabindex="0" title="${escapeHtml(fullTitleTip)}">
+      <div class="task-top" style="flex-direction:column;align-items:stretch;gap:4px">
+        <div class="task-left" style="align-items:flex-start">
+          ${avatarHtml}
+          <span class="task-title-2">${escapeHtml(parsed.topic || t.task_id)}</span>
+        </div>
+        <div class="task-right" style="flex-wrap:wrap">
+          ${parsed.type ? `<span class="type-pill">${escapeHtml(parsed.type)}</span>` : ''}
+          ${guardBadge}
+          ${statusBadge}
+          ${
+            taskBoardColumn(t) === 'needs_decision'
+              ? `<button class="btn-ghost btn-xs" data-ack-id="${escapeHtml(t.task_id)}" title="${decisionAckLabel}" ${ackInFlight.has(t.task_id) ? 'disabled' : ''}>放行</button>`
+              : ''
+          }
+          ${isRunning ? `<button class="btn-cancel btn-cancel-xs" data-cancel-id="${escapeHtml(t.task_id)}">${compact ? '停' : '终止'}</button>` : ''}
+        </div>
+      </div>
+      ${metaText ? `<div class="task-meta task-meta-1" title="${escapeHtml(metaText)}">${escapeHtml(metaText)}</div>` : ''}
+      ${previewParts.join('')}
+    </div>
+  `;
 }
 
 const boardColumns = {
@@ -1230,11 +1349,12 @@ const boardColumns = {
 
 function taskBoardColumn(task: TaskItem): keyof typeof boardColumns {
   if (task.status === 'running') return 'running';
+  if (task.acked === true) return 'done';
   if (task.report?.pending?.trim() || /⚠|❌/.test(task.report?.status ?? '') ||
       ['failed', 'interrupted', 'cancelled'].includes(task.status)) {
     return 'needs_decision';
   }
-  return task.acked === true ? 'done' : 'to_review';
+  return 'to_review';
 }
 
 function renderTasksSection(
@@ -1242,99 +1362,24 @@ function renderTasksSection(
   benchmarks: BenchmarkSummary[],
   leaderboard: MonitorSnapshot['leaderboard'],
 ): string {
-  const runningCount = tasks.filter((t) => t.status === 'running').length;
-  const completedCount = tasks.filter((t) => t.status === 'completed').length;
-  const failedCount = tasks.filter((t) => t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted').length;
-
-  const filtered = tasks.filter((t) => {
-    if (taskFilter === 'all') return true;
-    if (taskFilter === 'running') return t.status === 'running';
-    if (taskFilter === 'completed') return t.status === 'completed';
-    return t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted';
-  });
-
-  const board = taskLayout === 'board';
   const renderRows = (items: TaskItem[]) => items.length
-    ? items
-        .map((t) => {
-          const isRunning = t.status === 'running';
-          const statusBadge = renderStatusBadge(t.status, false);
+    ? items.map((t) => renderBoardTaskCard(t, false)).join('')
+    : '<div class="empty-tasks">暂无任务</div>';
 
-          const metaParts: string[] = [];
-          metaParts.push(`R${t.rounds || 1}`);
-          if (t.model) metaParts.push(t.model);
-          if (t.reasoning_effort) metaParts.push(`effort:${t.reasoning_effort}`);
-          if (t.elapsed_seconds != null) metaParts.push(`${t.elapsed_seconds}s`);
-          if (t.cost_summary?.cost_usd != null) metaParts.push(`$${t.cost_summary.cost_usd.toFixed(2)}`);
-          else if (t.cost_summary?.estimated_cny != null) metaParts.push(`~¥${t.cost_summary.estimated_cny.toFixed(2)}`);
-          if (t.files_touched && t.files_touched.length > 0) metaParts.push(`${t.files_touched.length} 文件`);
-          const rel = formatRelativeTime(t.updated_at);
-          if (rel) metaParts.push(rel);
-
-          const guardBadge = t.quota_guard?.auto_downgraded
-            ? `<span class="badge badge-warn" title="${escapeHtml(t.quota_guard.message || '')}">已降档</span>`
-            : t.quota_guard?.level === 'warning' || t.quota_guard?.level === 'critical'
-              ? `<span class="badge badge-warn" title="${escapeHtml(t.quota_guard.message || '')}">低额度</span>`
-              : '';
-
-          const workerAvatar = AVATARS[t.worker]
-            ? `<img class="avatar-mini avatar-${escapeHtml(t.worker)}" src="${AVATARS[t.worker]}" alt="" />`
-            : '';
-
-          return `
-            <div class="task-row task-clickable" data-open-task="${escapeHtml(t.task_id)}" role="button" tabindex="0" title="点击查看任务详情与完整返回">
-              <div class="task-top"${board ? ' style="flex-direction:column;align-items:stretch;gap:4px"' : ''}>
-                <div class="task-left">
-                  ${workerAvatar}
-                  <span class="worker-tag worker-${escapeHtml(t.worker)}">${escapeHtml(t.worker)}</span>
-                  <span class="task-label" title="${escapeHtml(t.task_id)}">${escapeHtml(t.label || t.task_id)}</span>
-                </div>
-                <div class="task-right">
-                  ${guardBadge}
-                  ${statusBadge}
-                  ${isRunning ? `<button class="btn-cancel" data-cancel-id="${escapeHtml(t.task_id)}">终止</button>` : ''}
-                  <span class="task-chevron">详情 ›</span>
-                </div>
-              </div>
-              <div class="task-meta">${escapeHtml(metaParts.join(' · '))}</div>
-              ${renderTaskCardPreview(t)}
-            </div>
-          `;
-        })
-        .join('')
-    : board ? '<div class="empty-tasks">暂无任务</div>'
-    : `<div class="empty-tasks">当前筛选下暂无派单任务。在对话里让 Gemini 调用 <code>dispatch_task</code> 即可在此实时查看。</div>`;
-
-  const rows = board
-    ? `<div id="task-board" style="display:grid;grid-template-columns:repeat(4,minmax(230px,1fr));gap:10px;overflow-x:auto;align-items:start">
-        ${Object.entries(boardColumns).map(([key, title]) => {
-          const items = filtered.filter((task) => taskBoardColumn(task) === key);
-          return `<section class="task-list" style="min-width:0;overflow-wrap:anywhere">
-            <div class="detail-sec-head"><h4>${escapeHtml(title)}</h4><span class="pill">${escapeHtml(items.length)}</span></div>
-            ${renderRows(items)}
-          </section>`;
-        }).join('')}
-      </div>`
-    : renderRows(filtered);
+  const rows = `<div id="task-board" style="display:grid;grid-template-columns:repeat(4,minmax(230px,1fr));gap:10px;overflow-x:auto;align-items:start">
+      ${Object.entries(boardColumns).map(([key, title]) => {
+        const items = tasks.filter((task) => taskBoardColumn(task) === key);
+        return `<section class="task-list" style="min-width:0;overflow-wrap:anywhere">
+          <div class="detail-sec-head"><h4>${escapeHtml(title)}</h4><span class="pill">${escapeHtml(items.length)}</span></div>
+          ${renderRows(items)}
+        </section>`;
+      }).join('')}
+    </div>`;
 
   return `
     <section class="tasks-panel">
       <header class="tasks-head">
         ${renderPanelTabSwitch(tasks.length, benchmarks.length, false)}
-        ${panelTab === 'tasks' ? `<div class="filter-group" role="group" aria-label="任务视图">
-          <button class="filter-btn ${board ? '' : 'active'}" data-layout="list" aria-pressed="${!board}">列表</button>
-          <button class="filter-btn ${board ? 'active' : ''}" data-layout="board" aria-pressed="${board}">看板</button>
-        </div>` : ''}
-        ${
-          panelTab === 'tasks'
-            ? `<div class="filter-group">
-                <button class="filter-btn ${taskFilter === 'all' ? 'active' : ''}" data-filter="all">全部 (${tasks.length})</button>
-                <button class="filter-btn ${taskFilter === 'running' ? 'active' : ''}" data-filter="running">运行中 (${runningCount})</button>
-                <button class="filter-btn ${taskFilter === 'completed' ? 'active' : ''}" data-filter="completed">完成 (${completedCount})</button>
-                <button class="filter-btn ${taskFilter === 'failed' ? 'active' : ''}" data-filter="failed">异常 (${failedCount})</button>
-              </div>`
-            : ''
-        }
       </header>
       ${
         panelTab === 'tasks'
@@ -1425,88 +1470,64 @@ function renderCompactTasks(
   benchmarks: BenchmarkSummary[],
   leaderboard: MonitorSnapshot['leaderboard'],
 ): string {
-  const runningCount = tasks.filter((t) => t.status === 'running').length;
-  const completedCount = tasks.filter((t) => t.status === 'completed').length;
-  const failedCount = tasks.filter(
-    (t) => t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted',
-  ).length;
+  const renderCompactBoardCard = (t: TaskItem): string => renderBoardTaskCard(t, true);
 
-  const filtered = tasks.filter((t) => {
-    if (taskFilter === 'all') return true;
-    if (taskFilter === 'running') return t.status === 'running';
-    if (taskFilter === 'completed') return t.status === 'completed';
-    return t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted';
-  });
+  const grouped: Record<keyof typeof boardColumns, TaskItem[]> = {
+    running: [],
+    needs_decision: [],
+    to_review: [],
+    done: [],
+  };
+  for (const task of tasks) grouped[taskBoardColumn(task)].push(task);
 
-  filtered.sort((a, b) => Number(!!b.report?.pending?.trim()) - Number(!!a.report?.pending?.trim()));
+  let rows: string;
+  if (compactBoardFilter === 'all') {
+    rows = !tasks.length
+      ? `<div class="empty-tasks empty-tasks-sm">暂无派单任务</div>`
+      : (Object.entries(boardColumns) as [keyof typeof boardColumns, string][])
+          .map(([key, title]) => {
+            const items = grouped[key];
+            if (!items.length) return '';
+            return `
+              <details open style="margin-bottom:6px">
+                <summary class="detail-sec-head" style="cursor:pointer;list-style:none;margin-bottom:6px">
+                  <h4>${escapeHtml(title)}</h4>
+                  <span class="pill">${escapeHtml(items.length)}</span>
+                </summary>
+                <div class="task-list">${items.map(renderCompactBoardCard).join('')}</div>
+              </details>
+            `;
+          })
+          .filter(Boolean)
+          .join('');
+  } else {
+    const items = grouped[compactBoardFilter];
+    rows = items.length
+      ? `<div class="task-list">${items.map(renderCompactBoardCard).join('')}</div>`
+      : `<div class="empty-tasks empty-tasks-sm">暂无 ${escapeHtml(boardColumns[compactBoardFilter])} 任务</div>`;
+  }
 
-  const rows = filtered.length
-    ? filtered
-        .map((t) => {
-          const isRunning = t.status === 'running';
-          const statusBadge = renderStatusBadge(t.status, true);
-
-          const metaParts: string[] = [`R${t.rounds || 1}`];
-          if (t.model) metaParts.push(t.model);
-          if (t.reasoning_effort) metaParts.push(t.reasoning_effort);
-          if (t.elapsed_seconds != null) metaParts.push(`${t.elapsed_seconds}s`);
-          if (t.cost_summary?.cost_usd != null) metaParts.push(`$${t.cost_summary.cost_usd.toFixed(2)}`);
-          else if (t.cost_summary?.estimated_cny != null) metaParts.push(`~¥${t.cost_summary.estimated_cny.toFixed(2)}`);
-          if (t.files_touched && t.files_touched.length > 0) metaParts.push(`${t.files_touched.length}文件`);
-          const rel = formatRelativeTime(t.updated_at);
-          if (rel) metaParts.push(rel);
-
-          const guardBadge = t.quota_guard?.auto_downgraded
-            ? `<span class="badge badge-warn badge-xs" title="${escapeHtml(t.quota_guard.message || '')}">降档</span>`
-            : t.quota_guard?.level === 'warning' || t.quota_guard?.level === 'critical'
-              ? `<span class="badge badge-warn badge-xs" title="${escapeHtml(t.quota_guard.message || '')}">低额</span>`
-              : '';
-
-          const preview = getTaskPreviewText(t);
-          const avatarHtml = AVATARS[t.worker]
-            ? `<img class="avatar-mini avatar-${escapeHtml(t.worker)}" src="${AVATARS[t.worker]}" alt="" />`
-            : '';
-
-          return `
-            <div class="mini-task-card task-clickable" data-open-task="${escapeHtml(t.task_id)}" role="button" tabindex="0" title="点击查看任务详情与完整返回">
-              <div class="mini-task-top">
-                <div class="mini-task-left">
-                  ${avatarHtml}
-                  <span class="mini-task-name" title="${escapeHtml(t.task_id)}">${escapeHtml(t.label || t.task_id)}</span>
-                </div>
-                <div class="mini-task-right">
-                  ${t.report?.pending?.trim() ? `<span class="badge badge-warn badge-xs">${pendingLabel}</span>` : ''}
-                  ${guardBadge}
-                  ${statusBadge}
-                  ${isRunning ? `<button class="btn-cancel btn-cancel-xs" data-cancel-id="${escapeHtml(t.task_id)}">停</button>` : ''}
-                  <span class="task-chevron">›</span>
-                </div>
-              </div>
-              <div class="mini-task-meta">${escapeHtml(metaParts.join(' · '))}</div>
-              ${
-                t.error
-                  ? `<div class="task-err">${escapeHtml(t.error)}</div>`
-                  : preview.text
-                    ? `<div class="task-preview ${preview.isOutput ? 'task-preview-out' : ''}">${escapeHtml(preview.text)}</div>`
-                    : ''
-              }
-            </div>
-          `;
-        })
-        .join('')
-    : `<div class="empty-tasks empty-tasks-sm">暂无符合条件的派单任务</div>`;
+  const compactLabels: Record<keyof typeof boardColumns, string> = {
+    running: '运行',
+    needs_decision: '裁决',
+    to_review: '待审',
+    done: '已签',
+  };
 
   return `
     <section class="mini-tasks-panel">
-      <header class="mini-tasks-head">
+      <header class="mini-tasks-head" style="flex-wrap:wrap;gap:6px">
         ${renderPanelTabSwitch(tasks.length, benchmarks.length, true)}
         ${
           panelTab === 'tasks'
-            ? `<div class="filter-group">
-                <button class="filter-btn filter-btn-xs ${taskFilter === 'all' ? 'active' : ''}" data-filter="all">全 ${tasks.length}</button>
-                <button class="filter-btn filter-btn-xs ${taskFilter === 'running' ? 'active' : ''}" data-filter="running">跑 ${runningCount}</button>
-                <button class="filter-btn filter-btn-xs ${taskFilter === 'completed' ? 'active' : ''}" data-filter="completed">完 ${completedCount}</button>
-                <button class="filter-btn filter-btn-xs ${taskFilter === 'failed' ? 'active' : ''}" data-filter="failed">错 ${failedCount}</button>
+            ? `<div class="filter-group" style="flex-wrap:wrap">
+                <button class="filter-btn filter-btn-xs ${compactBoardFilter === 'all' ? 'active' : ''}" data-compact-board="all" title="All">全 ${tasks.length}</button>
+                ${(Object.entries(boardColumns) as [keyof typeof boardColumns, string][])
+                  .map(
+                    ([key, title]) =>
+                      `<button class="filter-btn filter-btn-xs ${compactBoardFilter === key ? 'active' : ''}" data-compact-board="${key}" title="${escapeHtml(title)}">${compactLabels[key]} ${grouped[key].length}</button>`,
+                  )
+                  .join('')}
               </div>`
             : ''
         }
@@ -1607,9 +1628,10 @@ function renderTaskActions(task?: TaskItem): string {
       <button id="btn-task-diff" class="btn-ghost btn-sm" ${diffState.loading ? 'disabled' : ''}>${diffState.loading ? '正在读取 Diff…' : '查看 Diff'}</button>
       ${task && task.status !== 'running' ? `
         ${task.acked ? '<span class="badge badge-ok">已签收</span>' : ''}
-        <button id="btn-task-ack" class="btn-ghost btn-sm" ${saving ? 'disabled' : ''}>${saving ? '保存中…' : task.acked ? '取消签收' : '签收'}</button>
+        <button id="btn-task-ack" class="btn-ghost btn-sm" ${saving ? 'disabled' : ''}>${saving ? '保存中…' : task.acked ? '取消签收' : taskBoardColumn(task) === 'needs_decision' ? decisionAckLabel : '签收'}</button>
       ` : ''}
     </div>
+    ${task ? renderAckNote(task) : ''}
     ${ackError ? `<div class="banner banner-danger" role="alert">${escapeHtml(ackError)}</div>` : ''}
     ${diffState.error ? `<div class="banner" role="alert">${escapeHtml(diffState.error)}</div>` : ''}
     ${diff ? `<section class="detail-section">
@@ -1623,6 +1645,9 @@ function renderTaskDetailOverlay(): string {
   if (!selectedTaskId) return '';
 
   const fallbackSummary = (latestSnapshot?.tasks || []).find((t) => t.task_id === selectedTaskId);
+  if (selectedTaskDetail && fallbackSummary && selectedTaskDetail.rounds !== fallbackSummary.rounds) {
+    selectedTaskDetail = null;
+  }
   const d: Partial<TaskDetail> = selectedTaskDetail || fallbackSummary || { task_id: selectedTaskId };
   const worker = d.worker || '';
   const status = d.status || 'unknown';
@@ -1862,12 +1887,6 @@ function render(): void {
   const boardElement = document.getElementById('task-board');
   if (boardElement) boardElement.scrollLeft = boardScroll;
 
-  root.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      taskLayout = btn.dataset.layout === 'board' ? 'board' : 'list';
-      render();
-    });
-  });
   document.getElementById('btn-task-diff')?.addEventListener('click', () => {
     if (selectedTaskId) void loadTaskDiff(selectedTaskId);
   });
@@ -1902,13 +1921,21 @@ function render(): void {
     });
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>('[data-compact-board]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const f = btn.dataset.filter as typeof taskFilter | undefined;
+      const f = btn.dataset.compactBoard as typeof compactBoardFilter | undefined;
       if (f) {
-        taskFilter = f;
+        compactBoardFilter = f;
         render();
       }
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-ack-id]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const task = tasks.find((t) => t.task_id === btn.dataset.ackId);
+      if (task && !task.acked) void toggleTaskAck(task);
     });
   });
 
@@ -1919,6 +1946,7 @@ function render(): void {
     };
     card.addEventListener('click', open);
     card.addEventListener('keydown', (e) => {
+      if (e.target !== card) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         open();
@@ -2062,15 +2090,20 @@ async function toggleTaskAck(task: TaskItem): Promise<void> {
   render();
   try {
     const acked = !task.acked;
-    const res = await app.callServerTool({ name: 'monitor_ack_task', arguments: { task_id: taskId, acked } });
+    const res = await app.callServerTool({ name: 'monitor_ack_task', arguments: { task_id: taskId, round: task.rounds || 1, acked } });
     const result = res.structuredContent;
     if (res.isError || result?.task_id !== taskId || result.acked !== acked) {
       throw new Error(res.content?.find((item) => item.type === 'text')?.text || '未收到签收确认');
     }
     const current = latestSnapshot?.tasks?.find((t) => t.task_id === taskId);
-    if (current) current.acked = acked;
+    const fields = { acked, acked_round: result.acked_round, ack_note: result.ack_note };
+    for (const item of [current, selectedTaskDetail]) {
+      if (item?.task_id === taskId && (item.rounds || 1) === (task.rounds || 1)) Object.assign(item, fields);
+    }
   } catch (err) {
-    if (selectedTaskId === taskId) ackError = `更新签收状态失败：${String(err)}`;
+    const message = `更新签收状态失败：${String(err)}`;
+    if (selectedTaskId === taskId) ackError = message;
+    else bannerNote = message;
   } finally {
     ackInFlight.delete(taskId);
     render();

@@ -6,6 +6,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -54,12 +55,20 @@ class TestCut2MCP(unittest.TestCase):
                     path.write_text("Contents must stay out of the prompt.", encoding="utf-8")
                 state_dir = tmp_path / "state"
                 server = build_server(state_dir, compact_mode=True)
+
+                def run_worker(**kwargs):
+                    # Wait for post-completion Git work before restoring mocks and removing cwd.
+                    workers.callback(threading.current_thread().join, 5)
+                    return WorkerResult(True, "done", "session")
+
                 with (
                     mock.patch.object(DispatchManager, "_apply_quota_guard", return_value=(None,) * 5),
                     mock.patch.object(manager_mod, "_git_status_files", return_value=[]),
+                    mock.patch.object(manager_mod.QuotaService, "trigger_background_refresh"),
                     mock.patch.object(
-                        manager_mod, f"run_{worker}_task", return_value=WorkerResult(True, "done", "session")
+                        manager_mod, f"run_{worker}_task", side_effect=run_worker
                     ) as run,
+                    ExitStack() as workers,
                 ):
                     first = self.result(
                         server, "dispatch_task", worker=worker, prompt="start", working_dir=str(cwd),

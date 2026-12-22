@@ -292,6 +292,8 @@ class TestMultiRoundAccumulation(unittest.TestCase):
         seq = iter(results)
 
         def fake(**_k):  # noqa: ANN003
+            # Completion precedes the Git probe. Keep its mock and workspace alive until the worker exits.
+            self.addCleanup(threading.current_thread().join, 5)
             item = next(seq)
             # Sleep BEFORE raising/returning: Windows clocks are coarse, so every round must take a measurable time
             # for elapsed_seconds (rounded to 2 decimals) to increase deterministically.

@@ -537,6 +537,42 @@ const html = `<!doctype html>
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .task-title-2 {
+    font-weight: 500;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .task-meta-1 {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .task-preview-2 {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    white-space: normal;
+    line-height: 1.38;
+    overflow-wrap: anywhere;
+  }
+  .type-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    background: rgba(124, 156, 255, 0.14);
+    color: var(--accent, #9cb4ff);
+    border: 1px solid rgba(124, 156, 255, 0.28);
+    flex-shrink: 0;
+  }
   .worker-tag {
     font-size: 10px;
     font-weight: 600;

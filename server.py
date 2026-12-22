@@ -217,6 +217,18 @@ def _make_output_preview(output: str | None, max_chars: int = 200) -> str:
     return (compact[: max_chars - 1] + "…") if len(compact) > max_chars else compact
 
 
+def _ack_fields(task: dict[str, Any]) -> dict[str, Any]:
+    current = task.get("rounds", 1)
+    bound = task.get("acked_round")
+    if type(bound) is not int or bound < 1:
+        bound = None
+    return {
+        "acked": type(current) is int and bound == current,
+        "acked_round": bound,
+        "ack_note": task.get("ack_note") if bound else None,
+    }
+
+
 def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
     raw_logs = redact_log_lines(t.get("logs") or [])
     worker = str(t.get("worker") or "")
@@ -226,7 +238,8 @@ def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
         "worker": worker,
         "label": t.get("label"),
         "status": t.get("status"),
-        "rounds": t.get("rounds"),
+        **_ack_fields(t),
+        "rounds": t.get("rounds", 1),
         "model": resolved_model,
         "requested_model": t.get("requested_model"),
         "reasoning_effort": t.get("reasoning_effort"),
@@ -428,7 +441,32 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 quotas = {"updated_at": None, "cached": True, "cache_age_seconds": 0.0}
         else:
             quotas = quota_service.get_quotas(force_refresh=force_refresh)
-        recent = manager.store.list_tasks(limit=25)
+        all_benchmarks = benchmark_manager.store.list_recent(limit=1000)
+        benchmark_task_ids: set[str] = set()
+        for b in all_benchmarks:
+            for cand in b.get("candidates") or []:
+                tid = cand.get("task_id")
+                if isinstance(tid, str) and tid:
+                    benchmark_task_ids.add(tid)
+            judge = b.get("judge")
+            if isinstance(judge, dict):
+                jtid = judge.get("task_id")
+                if isinstance(jtid, str) and jtid:
+                    benchmark_task_ids.add(jtid)
+
+        def _is_benchmark_subtask(t: dict[str, Any]) -> bool:
+            tid = t.get("task_id")
+            if isinstance(tid, str) and tid in benchmark_task_ids:
+                return True
+            if t.get("benchmark_id"):
+                return True
+            label = str(t.get("label") or "")
+            return "[盲测候选" in label or "[盲测评委]" in label
+
+        recent = [
+            t for t in manager.store.list_tasks(limit=100)
+            if not _is_benchmark_subtask(t)
+        ][:25]
         tasks_view = []
         for t in recent:
             raw_logs = redact_log_lines(t.get("logs") or [])
@@ -450,8 +488,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     "worker": t.get("worker"),
                     "label": t.get("label"),
                     "status": t.get("status"),
-                    "acked": bool(t.get("acked", False)),
-                    "rounds": t.get("rounds"),
+                    **_ack_fields(t),
+                    "rounds": t.get("rounds", 1),
                     "model": t.get("model") or resolve_worker_default_model(str(t.get("worker") or ""), t.get("reasoning_effort")),
                     "reasoning_effort": t.get("reasoning_effort"),
                     "sandbox_mode": t.get("sandbox_mode"),
@@ -471,7 +509,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             )
         recent_benchmarks = [
             BenchmarkManager.format_summary(b)
-            for b in benchmark_manager.store.list_recent(limit=12)
+            for b in all_benchmarks[:12]
         ]
         snap: dict[str, Any] = {
             "quotas": quotas,
@@ -490,6 +528,41 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
         if preferred_view_mode in ("compact", "full", "auto"):
             snap["preferred_view_mode"] = preferred_view_mode
         return snap
+
+    def _monitor_task_id(args: dict[str, Any], *optional: str) -> str:
+        task_id = args.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("A non-empty string task_id is required.")
+        if args.keys() - {"task_id", *optional}:
+            raise ValueError("Unexpected monitor task argument.")
+        return task_id
+
+    ack_schema = {
+        "type": "object",
+        "properties": {
+            "task_id": {"type": "string"},
+            "round": {"type": "integer", "minimum": 1},
+            "acked": {"type": "boolean", "default": True},
+            "note": {"type": "string", "default": ""},
+        },
+        "required": ["task_id", "round"],
+        "additionalProperties": False,
+    }
+
+    def _handle_ack_task(args: dict[str, Any]) -> ToolResult:
+        try:
+            task_id = _monitor_task_id(args, "round", "acked", "note")
+            task = manager.ack_task(task_id, args.get("round"), args.get("acked", True), args.get("note", ""))
+        except ValueError as exc:
+            return ToolResult(text=str(exc), is_error=True)
+        return ToolResult(text="ok", structured_content={"task_id": task_id, **_ack_fields(task)})
+
+    _register_std_tool(
+        name="ack_task",
+        description="仅在用户明确拍板放行或签收后调用。round 必须为当前轮次，acked=false 取消签收。",
+        input_schema=ack_schema,
+        handler=_handle_ack_task,
+    )
 
     if not is_compact:
         # --- MCP App UI Resource ---
@@ -586,14 +659,6 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             ),
         )
 
-        def _monitor_task_id(args: dict[str, Any], *optional: str) -> str:
-            task_id = args.get("task_id")
-            if not isinstance(task_id, str) or not task_id.strip():
-                raise ValueError("A non-empty string task_id is required.")
-            if args.keys() - {"task_id", *optional}:
-                raise ValueError("Unexpected monitor task argument.")
-            return task_id
-
         def _monitor_task_diff(args: dict[str, Any]) -> ToolResult:
             task_id = _monitor_task_id(args)
             task = manager.store.get_task(task_id)
@@ -623,16 +688,6 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             }
             return ToolResult(text=error or "ok", structured_content=result, is_error=bool(error or timed_out))
 
-        def _monitor_ack_task(args: dict[str, Any]) -> ToolResult:
-            task_id = _monitor_task_id(args, "acked")
-            acked = args.get("acked", True)
-            if not isinstance(acked, bool):
-                raise ValueError("acked must be a JSON boolean.")
-            if not manager.store.get_task(task_id, require_current=True):
-                return ToolResult(text="Task not found.", is_error=True)
-            manager.store.update_task(task_id, acked=acked)
-            return ToolResult(text="ok", structured_content={"task_id": task_id, "acked": acked})
-
         server.register_tool(
             name="monitor_task_diff",
             title="Inspect Task Changes",
@@ -651,14 +706,9 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             name="monitor_ack_task",
             title="Acknowledge Task",
             description="Set or clear the task acknowledgement without changing status.",
-            input_schema={
-                "type": "object",
-                "properties": {"task_id": {"type": "string"}, "acked": {"type": "boolean", "default": True}},
-                "required": ["task_id"],
-                "additionalProperties": False,
-            },
+            input_schema=ack_schema,
             meta={"ui": {"visibility": ["app"]}},
-            handler=_monitor_ack_task,
+            handler=_handle_ack_task,
         )
 
         server.register_tool(

@@ -51,6 +51,7 @@ description: >-
    - **省 Token**：并行派发后用 `check_task(task_ids=[...], wait_seconds=120)` 批量长等待（`<60s` 微任务合批，`check_task` 默认只回前 1200 字）；禁止 Team Lead 读大日志或大改工程文件（单次 `read_file` ≤200 行，仅 `converge` 局部参数可直改）；优先 `worktree_diff(..., summary_only=true)` 或 `scripts/magent.py diff-summary`；派单 ≥8~10 次或上下文 ~100KB 时 `/compact`。派单公共前缀保持稳定顺序（公共规则在前、动态任务/轮次证据附后，不夹动态时间戳），以提升 prefix cache 命中率。
    - **标题**：`task_label` / `title`（含 `blind_benchmark`）必须为 **`MMDD｜类型｜主题`**（只选一个：`修复＞发布＞功能＞优化＞设计＞文档＞研究＞探索`；`MMDD` 取 `created_at`；`｜` 两侧无空格，主题不含 `｜`/`|` 与换行，4–14 汉字或中英混排 ≤24 字符；简写 `类型｜主题` 由服务端补 `MMDD`；`revise_task` 保持原标题）。
    - **完工汇报**：关闭派单/批次或需用户裁决时，按 [references/meeting_room_templates.md](references/meeting_room_templates.md) §4.4（收尾 6 标签 `结论/状态/交付/验证/遗留/待办` 空行分隔、批次每任务 1 行、裁决征询）输出，不套 Markdown 表格；日常问答首句即答案。Worker 汇报与白板流水口径见 §4 及 `AGENTS.md`。
+   - **签收与放行回写**：用户明确拍板放行待裁决项或确认签收任务后，Team Lead 必须立即调用 `ack_task(task_id=..., round=<当前轮次>, acked=True, note="<简短结论>")` 回写 Monitor，避免任务滞留 `Needs Decision` / `To Review`；未经用户明确放行禁止擅自调用。
 
 ---
 
