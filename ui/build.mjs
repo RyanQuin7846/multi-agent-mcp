@@ -583,6 +583,7 @@ const html = `<!doctype html>
   }
   .worker-codex { background: var(--codex-badge-bg); color: var(--codex-badge-fg); }
   .worker-claude { background: var(--claude-badge-bg); color: var(--claude-badge-fg); }
+  .worker-gemini { background: var(--gemini-badge-bg); color: var(--gemini-badge-fg); }
   .worker-deepseek { background: var(--deepseek-badge-bg); color: var(--deepseek-badge-fg); }
   .task-meta {
     font-size: 11px;

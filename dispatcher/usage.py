@@ -6,7 +6,7 @@ Provider semantics differ, which is the root cause of mis-reported totals:
 * Codex   : ``input_tokens`` ALREADY INCLUDES ``cached_input_tokens`` (never add them again).
 * DeepSeek: ``prompt_tokens`` ALREADY INCLUDES ``cached_input_tokens`` (== prompt_cache_hit_tokens).
 
-``normalize_usage`` maps all three onto one schema so every consumer (manager views, Agent Monitor, quota scan)
+``normalize_usage`` maps all providers onto one schema so every consumer (manager views, Agent Monitor, quota scan)
 sees the same meaning. Values are read with ``is not None`` checks (never ``or`` chains) so a real ``0`` is kept.
 """
 
@@ -35,12 +35,14 @@ def _first(usage: dict[str, Any], *keys: str) -> int | float | None:
 
 def detect_provider(usage: dict[str, Any], worker: str | None = None) -> str:
     w = (worker or "").strip().lower()
-    if w in ("claude", "codex", "deepseek"):
+    if w in ("claude", "codex", "deepseek", "gemini"):
         return w
     if "prompt_tokens" in usage or "prompt_cache_hit_tokens" in usage:
         return "deepseek"
     if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
         return "claude"
+    if "cache_read_tokens" in usage or "thinking_tokens" in usage:
+        return "gemini"
     return "codex"  # input_tokens (+ optional cached_input_tokens) which is inclusive
 
 
@@ -64,13 +66,13 @@ def normalize_usage(usage: Any, worker: str | None = None) -> dict[str, Any]:
         }
     provider = detect_provider(usage, worker)
 
-    cached = _first(usage, "cached_input_tokens", "cache_read_input_tokens", "prompt_cache_hit_tokens")
+    cached = _first(usage, "cached_input_tokens", "cache_read_input_tokens", "prompt_cache_hit_tokens", "cache_read_tokens")
     cache_write = _first(usage, "cache_creation_input_tokens")
     if provider == "claude":
         base_in = _first(usage, "input_tokens") or 0
         input_total = base_in + (cached or 0) + (cache_write or 0)
     else:
-        # Codex / DeepSeek: the base figure already contains the cached portion.
+        # Codex / DeepSeek / Gemini: the base figure already contains the cached portion.
         base = _first(usage, "input_tokens", "prompt_tokens")
         input_total = base if base is not None else 0
         if cached is not None and cached > input_total:
@@ -79,7 +81,7 @@ def normalize_usage(usage: Any, worker: str | None = None) -> dict[str, Any]:
     comp_details = (
         usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
     )
-    reasoning = _first(usage, "reasoning_tokens", "reasoning_output_tokens")
+    reasoning = _first(usage, "reasoning_tokens", "reasoning_output_tokens", "thinking_tokens")
     if reasoning is None:
         reasoning = _first(out_details, "thinking_tokens", "reasoning_tokens")
     if reasoning is None:
@@ -94,7 +96,7 @@ def normalize_usage(usage: Any, worker: str | None = None) -> dict[str, Any]:
         "input_cache_write": int(cache_write or 0),
         "output": int(output or 0),
         "reasoning": int(reasoning or 0),
-        "steps": _first(usage, "num_turns", "steps"),
+        "steps": _first(usage, "num_turns", "steps", "turns_or_steps"),
         "cost_usd": float(cost) if cost is not None else None,
     }
 

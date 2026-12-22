@@ -13,6 +13,7 @@ from .base import (
     LogCallback,
     WorkerResult,
     build_sanitized_subprocess_env,
+    child_env_for_worker,
     find_executable,
     run_subprocess_cancellable,
     validate_cli_arg,
@@ -55,7 +56,7 @@ def check_claude_health() -> dict[str, Any]:
             errors="replace",
             timeout=10,
             check=False,
-            env=build_sanitized_subprocess_env(),
+            env=child_env_for_worker("claude", build_sanitized_subprocess_env()),
             **windows_no_window_kwargs(),
         )
         version = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr).strip() else "unknown"
@@ -220,6 +221,7 @@ def run_claude_task(
         cancel_event=cancel_event,
         on_log=on_log,
         timeout_seconds=timeout_seconds,
+        env=child_env_for_worker("claude", build_sanitized_subprocess_env()),
     )
 
     if cancelled:

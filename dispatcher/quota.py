@@ -22,6 +22,7 @@ from .workers.base import (
     _build_windows_safe_cmd,
     _terminate_process_tree,
     find_executable,
+    is_worker_enabled,
     run_no_child_subprocess,
     windows_no_window_kwargs,
 )
@@ -45,6 +46,14 @@ _DEEPSEEK_DOWNGRADE_STEP = {"max": "high", "xhigh": "high", "high": "low", "medi
 
 # Next-tier-down model downgrade map (stops at S1 floor: sonnet / gpt-6.2-sol / deepseek-flash)
 _MODEL_DOWNGRADE_STEP: dict[str, dict[str, str]] = {
+    "gemini": {
+        "gemini-4-neon-high": "gemini-helium-high",
+        "gemini-4-neon-xhigh": "gemini-helium-high",
+        "gemini-4-neon-medium": "gemini-helium-high",
+        "gemini-4-carbon-high": "gemini-helium-high",
+        "gemini-4-carbon-medium": "gemini-helium-high",
+        "gemini-helium-high": "gemini-helium-medium",
+    },
     "claude": {
         "fable": "opus",
         "opus": "sonnet",
@@ -63,6 +72,13 @@ _MODEL_DOWNGRADE_STEP: dict[str, dict[str, str]] = {
 def resolve_worker_default_model(worker: str, effort: str | None = None) -> str | None:
     """Resolve the effective default model name for a worker from env (never leaving it blank when configured)."""
     w = worker.strip().lower()
+    if w == "gemini":
+        eff = (effort or "").strip().lower() or _default_worker_effort(w)
+        if eff == "low":
+            return "gemini-helium-medium"
+        if eff in ("high", "xhigh", "max"):
+            return os.environ.get("GEMINI_HIGH_MODEL", "").strip() or "gemini-4-neon-high"
+        return os.environ.get("GEMINI_MODEL", "").strip() or "gemini-helium-high"
     if w == "claude":
         eff = (effort or os.environ.get("CLAUDE_EFFORT", "")).strip().lower() or "medium"
         if eff in ("high", "xhigh", "max"):
@@ -88,6 +104,7 @@ def resolve_worker_default_model(worker: str, effort: str | None = None) -> str 
 # Capability tier per worker (higher = stronger / more expensive). Used to make sure a *_FALLBACK_MODEL override
 # can only ever move a task DOWN the ladder, never "downgrade" a cheap model into a stronger one.
 _MODEL_TIER_KEYWORDS: dict[str, list[tuple[str, int]]] = {
+    "gemini": [("carbon", 4), ("neon", 3), ("helium", 2), ("hydrogen", 1)],
     "claude": [("fable", 4), ("opus", 3), ("sonnet", 2), ("haiku", 1)],
     "codex": [("astra", 4), ("sol", 3), ("terra", 2), ("luna", 1)],
     "deepseek": [("pro", 2), ("reasoner", 2), ("flash", 1), ("chat", 1)],
@@ -169,6 +186,15 @@ def _resolve_tier_downgrade(
             return None, "medium"
         return None, None
 
+    if w == "gemini":
+        # Effort is encoded in the model ID. Never raise an unknown or floor model.
+        target = _MODEL_DOWNGRADE_STEP[w].get(cur_l)
+        if not target:
+            return None, None
+        if level == "critical" or target == "gemini-helium-medium":
+            return "gemini-helium-medium", "low"
+        return target, "medium"
+
     lower_m = _next_lower_model(w, baseline_model)
     if w == "codex":
         # S3: astra:high -> S2: astra:medium -> S1: gpt-6.2-sol:low; S1 stays put.
@@ -214,6 +240,7 @@ def _env_float(name: str, default: float) -> float:
 
 def _default_worker_effort(worker: str) -> str:
     env_map = {
+        "gemini": "GEMINI_EFFORT",
         "claude": "CLAUDE_EFFORT",
         "codex": "CODEX_EFFORT",
         "deepseek": "DEEPSEEK_EFFORT",
@@ -257,7 +284,7 @@ def extract_worker_quota_point(quotas: dict[str, Any] | None, worker: str) -> di
     if not isinstance(info, dict) or info.get("status") != "ok":
         return None
 
-    if w in ("claude", "codex"):
+    if w in ("claude", "codex", "gemini"):
         fh = info.get("five_hour") or {}
         wk = info.get("weekly") or {}
         return {
@@ -339,13 +366,14 @@ def evaluate_worker_quota(
 
     # Collect healthier alternatives from the same cached snapshot
     alternatives: list[str] = []
-    for alt in ("codex", "claude", "deepseek"):
-        if alt == w:
+
+    for alt in ("codex", "claude", "deepseek", "gemini"):
+        if alt == w or not is_worker_enabled(alt):
             continue
         alt_info = quotas.get(alt)
         if not isinstance(alt_info, dict) or alt_info.get("status") != "ok":
             continue
-        if alt in ("codex", "claude"):
+        if alt in ("codex", "claude", "gemini"):
             fh_rem = (alt_info.get("five_hour") or {}).get("remaining_percent")
             wk_rem = (alt_info.get("weekly") or {}).get("remaining_percent")
             vals = [v for v in (fh_rem, wk_rem) if isinstance(v, (int, float))]
@@ -363,7 +391,7 @@ def evaluate_worker_quota(
 
     level = "ok"
     reason_prefix = ""
-    if w in ("claude", "codex"):
+    if w in ("claude", "codex", "gemini"):
         fh = info.get("five_hour") or {}
         wk = info.get("weekly") or {}
         candidates: list[tuple[float, str, str | None]] = []
@@ -1095,7 +1123,7 @@ class QuotaService:
     def refresh_worker_quota(self, worker: str, timeout_seconds: int = 5) -> dict[str, Any] | None:
         """Fast single-worker refresh (~0.2-0.5s) used when reset time elapsed or low-quota cache expired."""
         w = worker.strip().lower()
-        if w not in ("claude", "codex", "deepseek"):
+        if w not in ("claude", "codex", "deepseek", "gemini"):
             return self.get_cached_quotas()
 
         inflight_ev: threading.Event | None = None
@@ -1123,7 +1151,9 @@ class QuotaService:
 
         try:
             fetch_started = time.monotonic()
-            if w == "claude":
+            if w == "gemini":
+                fresh = fetch_gemini_quota(timeout_seconds=timeout_seconds)
+            elif w == "claude":
                 fresh = fetch_claude_quota(timeout_seconds=timeout_seconds)
             elif w == "codex":
                 fresh = fetch_codex_quota(timeout_seconds=timeout_seconds)
@@ -1154,6 +1184,8 @@ class QuotaService:
                 self._cache = base
                 self._worker_last_fetch[w] = time.monotonic()
                 self._worker_fetch_started[w] = fetch_started
+                if w == "gemini":
+                    self._gemini_last_fetch = self._worker_last_fetch[w]
                 return {**base, "cached": False, "cache_age_seconds": 0.0}
         finally:
             with self._lock:
@@ -1279,7 +1311,11 @@ class QuotaService:
                 fresh_by_worker = {"codex": codex_data, "claude": claude_data, "deepseek": deepseek_data}
                 current = self._cache or {}
                 now_mono = time.monotonic()
-                result = {"gemini": gemini_data}
+                result = {}
+                if reuse_gemini:
+                    result["gemini"] = current.get("gemini", gemini_data)
+                else:
+                    fresh_by_worker["gemini"] = gemini_data
                 for wk, fresh_data in fresh_by_worker.items():
                     newer = self._worker_fetch_started.get(wk, float("-inf")) > full_started
                     if newer and isinstance(current.get(wk), dict):
@@ -1289,11 +1325,11 @@ class QuotaService:
                         result[wk] = fresh_data
                         self._worker_last_fetch[wk] = now_mono
                         self._worker_fetch_started[wk] = full_started
+                        if wk == "gemini":
+                            self._gemini_last_fetch = now_mono
                 result.update({"updated_at": _now_iso(), "cached": False, "cache_age_seconds": 0.0})
                 self._cache = result
                 self._last_fetch = now_mono
-                if not reuse_gemini:
-                    self._gemini_last_fetch = now_mono
                 return dict(result)
         finally:
             with self._lock:

@@ -24,8 +24,9 @@ from dispatcher.benchmark import BenchmarkManager
 from dispatcher.credentials import _redact_credentials, redact_log_lines
 from dispatcher.manager import MAX_CONTEXT_FILES, DispatchManager, clamp_limit, clamp_max_output_chars
 from dispatcher.mcp_protocol import StdioMCPServer, ToolResult
-from dispatcher.quota import QuotaService, resolve_worker_default_model
+from dispatcher.quota import QuotaService, _default_worker_effort, resolve_worker_default_model
 from dispatcher.usage import normalize_usage
+from dispatcher.workers.base import enabled_workers, is_worker_enabled
 from dispatcher.worktree import create_worktree, inspect_worktree_diff
 
 
@@ -133,6 +134,9 @@ def _humanize_log_line(line: str) -> str:
             if '"turn.completed"' in raw:
                 return "本轮执行完成"
 
+    if s.startswith("[gemini]"):
+        summary = s[8:].strip().replace("launching ", "启动 ", 1).replace("done ", "结束 ", 1)
+        return f"Gemini · {summary[:160]}"
     if s.startswith("[err]"):
         return f"⚠️ {s[5:].strip()[:160]}"
     if s.startswith("[quota]"):
@@ -151,7 +155,7 @@ def _summarize_task_cost(t: dict[str, Any]) -> dict[str, Any]:
         usage = {}
     worker = str(t.get("worker") or "")
     norm = normalize_usage(usage, worker)
-    # total_in: Claude = input + cache read + cache write; Codex/DeepSeek already include cached tokens.
+    # total_in: Claude = input + cache read + cache write; Codex/DeepSeek/Gemini already include cached tokens.
     total_in = norm["input_total"]
     out_tok = norm["output"]
     cache_read = norm["input_cached"]
@@ -398,6 +402,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
         os.environ.get("MULTI_AGENT_STATE_DIR", str(ROOT_DIR / ".state"))
     ).resolve()
     is_compact = _is_compact_mode_enabled(compact_mode)
+    worker_names = list(enabled_workers())
+    worker_list = ", ".join(map(repr, worker_names)) or "(none enabled)"
     default_dispatch_wait = 0 if is_compact else 25
     max_wait_cap = 85 if is_compact else 180
     default_output_chars = 1200
@@ -516,7 +522,11 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             "tasks": tasks_view,
             "benchmarks": recent_benchmarks,
             "leaderboard": benchmark_manager.get_leaderboard(),
+            "gemini_worker": {"enabled": is_worker_enabled("gemini")},
             "defaults": {
+                "gemini_model": resolve_worker_default_model("gemini"),
+                "gemini_high_model": resolve_worker_default_model("gemini", "high"),
+                "gemini_effort": _default_worker_effort("gemini"),
                 "claude_model": os.environ.get("CLAUDE_MODEL") or "(CLI default)",
                 "claude_effort": os.environ.get("CLAUDE_EFFORT") or "(CLI default)",
                 "codex_model": os.environ.get("CODEX_MODEL") or "(config.toml default)",
@@ -797,7 +807,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             "type": "object",
             "properties": {
                 "repo_path": {"type": "string", "description": "Absolute path to the git repository."},
-                "worker": {"type": "string", "enum": ["claude", "codex", "deepseek"], "description": "Worker owning this worktree."},
+                "worker": {"type": "string", "enum": worker_names, "description": "Worker owning this worktree."},
                 "task_slug": {"type": "string", "description": "Short ASCII slug for the task (e.g. 'core-auth', 'crud-api')."},
                 "base_branch": {"type": "string", "description": "Optional base branch/commit ref (default HEAD)."},
             },
@@ -890,10 +900,10 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
     _register_std_tool(
         name="dispatch_task",
         description=(
-            "Dispatch a coding, debugging, testing, or review prompt directly to 'claude', 'codex', or 'deepseek'. "
+            f"Dispatch a coding, debugging, testing, or review prompt directly to {worker_list}. "
             "Set wait_seconds=0 to fan out multiple workers in parallel immediately, then poll with check_task."
         ),
-        compact_description="Dispatch async task to claude/codex/deepseek (defaults wait_seconds=0; poll via check_task).",
+        compact_description=f"Dispatch async task to {'/'.join(worker_names)} (defaults wait_seconds=0; poll via check_task).",
         input_schema={
             "type": "object",
             "properties": {
@@ -910,7 +920,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
                 "worker": {
                     "type": "string",
-                    "enum": ["claude", "codex", "deepseek"],
+                    "enum": worker_names,
                     "description": "Target worker agent.",
                 },
                 "prompt": {
@@ -1163,7 +1173,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     "items": {
                         "type": "object",
                         "properties": {
-                            "worker": {"type": "string", "enum": ["claude", "codex", "deepseek"]},
+                            "worker": {"type": "string", "enum": worker_names},
                             "model": {"type": "string"},
                             "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                             "working_dir": {
@@ -1181,7 +1191,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
                 "judge_worker": {
                     "type": "string",
-                    "enum": ["claude", "codex", "deepseek"],
+                    "enum": worker_names,
                     "description": "Blind judge worker (default 'deepseek').",
                 },
                 "judge_model": {"type": "string", "description": "Optional judge model override."},

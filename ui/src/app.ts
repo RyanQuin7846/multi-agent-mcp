@@ -217,6 +217,7 @@ interface LeaderboardCategory {
 }
 
 interface MonitorSnapshot {
+  gemini_worker?: { enabled: boolean };
   quotas?: {
     gemini?: GeminiQuota;
     codex?: CodexQuota;
@@ -637,6 +638,10 @@ function humanizeLogLine(line: string | null | undefined): string {
 
   if (s.startsWith('[err]')) return `⚠️ ${s.slice(5).trim().slice(0, 160)}`;
   if (s.startsWith('[quota]')) return `⚡ 额度保护: ${s.slice(7).trim().slice(0, 180)}`;
+  if (s.startsWith('[gemini]')) {
+    const summary = s.slice(8).trim().replace(/^launching /, '启动 ').replace(/^done /, '结束 ');
+    return `Gemini · ${summary.slice(0, 160)}`;
+  }
   const mDsStep = s.match(/^\[deepseek\]\s+step\s+(\d+)\s+->\s+tool\s+(.+)$/);
   if (mDsStep) return `⚙️ 第 ${mDsStep[1]} 步 · 调用 ${mDsStep[2]}`;
   const mDsDone = s.match(/^\[deepseek\]\s+finished in (\d+) step\(s\), touched (\d+) file\(s\)/);
@@ -777,11 +782,11 @@ function renderWindowRow(
   `;
 }
 
-function renderGeminiCard(gemini: GeminiQuota | undefined): string {
+function renderGeminiCard(gemini: GeminiQuota | undefined, enabled: boolean, defaults: Record<string, string>): string {
   const status = gemini?.status ?? 'loading';
   const ok = status === 'ok';
   const badge = ok
-    ? `<span class="badge badge-gemini">总控</span>`
+    ? `<span class="badge badge-gemini">${enabled ? '总控/Worker 共享' : '总控'}</span>`
     : `<span class="badge badge-warn">${escapeHtml(status)}</span>`;
 
   let body = '';
@@ -812,7 +817,7 @@ function renderGeminiCard(gemini: GeminiQuota | undefined): string {
         ${badge}
       </header>
       ${body}
-      <footer class="card-foot">角色: <code>Orchestrator</code> · 数据源 <code>agy usage</code></footer>
+      <footer class="card-foot">${enabled ? `默认: <code>${escapeHtml(defaults.gemini_model || '')}</code>` : '角色: <code>Orchestrator</code>'} · 数据源 <code>agy usage</code></footer>
     </section>
   `;
 }
@@ -1873,7 +1878,7 @@ function render(): void {
         </header>
         ${note ? `<div class="banner">${escapeHtml(note)}</div>` : ''}
         <div class="quota-grid">
-          ${renderGeminiCard(quotas.gemini)}
+          ${renderGeminiCard(quotas.gemini, !!snap.gemini_worker?.enabled, defaults)}
           ${renderCodexCard(quotas.codex, defaults)}
           ${renderClaudeCard(quotas.claude, defaults)}
           ${renderDeepSeekCard(quotas.deepseek, defaults)}

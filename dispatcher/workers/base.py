@@ -10,7 +10,9 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -18,6 +20,82 @@ from typing import Any, Callable
 
 LogCallback = Callable[[str], None]
 _SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+ALL_WORKERS = ("claude", "codex", "deepseek", "gemini")
+_HOST_CLIENT = "MULTI_AGENT_HOST_CLIENT"
+_DISABLED_WORKERS = "MULTI_AGENT_DISABLED_WORKERS"
+_GEMINI_SWITCH = "MULTI_AGENT_ENABLE_GEMINI_WORKER"
+_SUBPROCESS_WORKER: ContextVar[str | None] = ContextVar("subprocess_worker", default=None)
+_HOST_ALIASES = {
+    "antigravity": "gemini",
+    "chatgpt": "codex",
+    "openai": "codex",
+    "anthropic": "claude",
+    "local": "",
+    "none": "",
+    "qwen": "",
+    "strata": "",
+}
+
+
+def host_client() -> str:
+    host = os.environ.get(_HOST_CLIENT, "").strip().lower()
+    return _HOST_ALIASES.get(host, host)
+
+
+def _parse_worker_list(value: str) -> set[str]:
+    return {item.strip().lower() for item in value.split(",") if item.strip()}
+
+
+def disabled_workers() -> set[str]:
+    disabled = _parse_worker_list(os.environ.get(_DISABLED_WORKERS, "")).intersection(ALL_WORKERS)
+    host = host_client()
+    if host in ALL_WORKERS:
+        disabled.add(host)
+    gemini_switch = os.environ.get(_GEMINI_SWITCH, "").strip()
+    if gemini_switch == "0" or (
+        not os.environ.get(_HOST_CLIENT, "").strip() and gemini_switch != "1"
+    ):
+        disabled.add("gemini")
+    return disabled
+
+
+def enabled_workers() -> tuple[str, ...]:
+    disabled = disabled_workers()
+    return tuple(worker for worker in ALL_WORKERS if worker not in disabled)
+
+
+def is_worker_enabled(worker: str) -> bool:
+    return worker.strip().lower() in enabled_workers()
+
+
+def worker_disabled_error(worker: str) -> str:
+    worker = worker.strip().lower()
+    if worker == host_client():
+        return f"{worker} worker disabled: do not dispatch tasks to the host client itself."
+    if worker == "gemini":
+        return f"gemini worker disabled: set {_HOST_CLIENT}=local or {_GEMINI_SWITCH}=1, and check {_DISABLED_WORKERS}."
+    return f"{worker} worker disabled: check {_DISABLED_WORKERS}."
+
+
+def child_env_for_worker(worker: str, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    worker = worker.strip().lower()
+    disabled = _parse_worker_list(env.get(_DISABLED_WORKERS, ""))
+    disabled.add(worker)
+    env[_DISABLED_WORKERS] = ",".join(sorted(disabled))
+    if worker == "gemini":
+        env[_GEMINI_SWITCH] = "0"
+    return env
+
+
+@contextmanager
+def worker_subprocess_scope(worker: str) -> Iterator[None]:
+    """Apply the worker guard to subprocesses of an in-process worker."""
+    token = _SUBPROCESS_WORKER.set(worker)
+    try:
+        yield
+    finally:
+        _SUBPROCESS_WORKER.reset(token)
 
 
 def validate_cli_arg(value: str, name: str, pattern: str = r"[A-Za-z0-9._:@/-]{1,128}") -> str:
@@ -39,7 +117,8 @@ def build_sanitized_subprocess_env(
     }
     if extra_env:
         env.update(extra_env)
-    return env
+    worker = _SUBPROCESS_WORKER.get()
+    return child_env_for_worker(worker, env) if worker is not None else env
 
 
 @dataclass

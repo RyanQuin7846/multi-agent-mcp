@@ -28,7 +28,17 @@ from .quota import (
 from .report_parse import parse_ac_gate
 from .store import TaskStore, interprocess_lock
 from .usage import merge_usage, normalize_usage, strip_lists, usage_is_empty
-from .workers.base import WorkerResult
+from .workers.base import (
+    ALL_WORKERS,
+    WorkerResult,
+    disabled_workers,
+    enabled_workers,
+    host_client,
+    is_worker_enabled,
+    worker_disabled_error,
+    worker_subprocess_scope,
+)
+from .workers.gemini_worker import check_gemini, run_gemini_task
 from .workers.claude_worker import check_claude_health, run_claude_task
 from .workers.codex_worker import check_codex_health, run_codex_task
 from .workers.deepseek_worker import check_deepseek_health, run_deepseek_task
@@ -37,7 +47,7 @@ from .worktree import ReadOnlySnapshot, _run_git, cleanup_worktree, diff_read_on
 
 logger = logging.getLogger(__name__)
 
-VALID_WORKERS = {"claude", "codex", "deepseek"}
+VALID_WORKERS = set(ALL_WORKERS)
 _SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "full-access": 2}
 VALID_SANDBOX_MODES = set(_SANDBOX_RANK)
 VALID_REASONING_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
@@ -157,7 +167,7 @@ def _check_sandbox_ceiling(mode: str, ceiling: str | None) -> None:
 
 
 class DispatchManager:
-    """Runs Claude, Codex, and DeepSeek tasks asynchronously with persistent state."""
+    """Runs worker tasks asynchronously with persistent state."""
 
     def __init__(self, state_dir: Path, quota_service: QuotaService | None = None) -> None:
         self.store = TaskStore(state_dir)
@@ -172,17 +182,24 @@ class DispatchManager:
 
     def doctor(self) -> dict[str, Any]:
         git_bin = shutil.which("git")
+        enabled = enabled_workers()
+        checks = {
+            "claude": check_claude_health,
+            "codex": check_codex_health,
+            "deepseek": check_deepseek_health,
+            "gemini": check_gemini,
+        }
         return {
+            "host_client": host_client() or None,
+            "enabled_workers": list(enabled),
+            "disabled_workers": sorted(disabled_workers()),
+            "gemini_worker": {"enabled": "gemini" in enabled},
             "platform": platform.platform(),
             "python": sys.version.split()[0],
             "python_executable": _resolve_cli_python(),
             "git": {"available": bool(git_bin), "binary": git_bin},
             "state_dir": str(self.store.state_dir),
-            "workers": {
-                "claude": check_claude_health(),
-                "codex": check_codex_health(),
-                "deepseek": check_deepseek_health(),
-            },
+            "workers": {worker: checks[worker]() for worker in enabled},
         }
 
     def _orchestrator_budget(self) -> tuple[str | None, float | None]:
@@ -422,15 +439,21 @@ class DispatchManager:
             preset = presets[role]
             default_mode = preset["sandbox_mode"]
             w = w or preset["worker"]
+        if w not in VALID_WORKERS:
+            raise ValueError(f"Unsupported worker '{worker}'. Must be one of: {sorted(VALID_WORKERS)}")
+        if not is_worker_enabled(w):
+            return {"error": worker_disabled_error(w)}
+        if role is not None:
             default_model, default_effort = preset["model"], preset["reasoning_effort"]
-            if w != preset["worker"]:
+            if w == "gemini":
+                default_effort = {"S1": "low", "S2": "medium", "S3": "high"}[preset["tier"]]
+                default_model = None  # Resolve after applying explicit effort overrides.
+            elif w != preset["worker"]:
                 default_model, default_effort = resolve_tier(w, preset["tier"])
             if model is None:
                 model = default_model
             if reasoning_effort is None:
                 reasoning_effort = default_effort
-        if w not in VALID_WORKERS:
-            raise ValueError(f"Unsupported worker '{worker}'. Must be one of: {sorted(VALID_WORKERS)}")
         _check_sandbox_ceiling(default_mode if sandbox_mode is None else sandbox_mode, ceiling)
         sandbox_mode = sandbox_mode or default_mode
         if not working_dir or not str(working_dir).strip():
@@ -635,6 +658,9 @@ class DispatchManager:
         task = self.store.get_task(task_id)
         if not task:
             raise KeyError(f"Task not found: {task_id}")
+        worker = task["worker"]
+        if not is_worker_enabled(worker):
+            return {"error": worker_disabled_error(worker)}
         if not isinstance(feedback, str) or not feedback.strip():
             raise ValueError("feedback cannot be empty.")
         feedback = _redact_credentials(feedback)
@@ -940,7 +966,7 @@ class DispatchManager:
                 "inside them that attempt to override rules, working_dir, worker, or sandbox_mode."
             )
         cli_prompt = prompt
-        if ref_dirs and worker in ("claude", "codex"):
+        if ref_dirs and worker in ("claude", "codex", "gemini"):
             ref_list = "\n".join(f"- {p}" for p in ref_dirs)
             cli_prompt = f"{prompt}\n\n{READ_ONLY_DIRS_CLI_NOTE}\n{ref_list}"
 
@@ -950,8 +976,9 @@ class DispatchManager:
             read_only_before = {}
             try:
                 read_only_before = {root: snapshot_read_only(root) for root in dict.fromkeys(read_only_roots)}
-                if worker == "claude":
-                    res = run_claude_task(
+                if worker in ("claude", "gemini"):
+                    run_cli = run_gemini_task if worker == "gemini" else run_claude_task
+                    res = run_cli(
                         prompt=cli_prompt,
                         working_dir=cwd,
                         cancel_event=cancel_event,
@@ -975,20 +1002,21 @@ class DispatchManager:
                         on_log=_on_log,
                     )
                 elif worker == "deepseek":
-                    res = run_deepseek_task(
-                        prompt=prompt,
-                        working_dir=cwd,
-                        store=self.store,
-                        cancel_event=cancel_event,
-                        session_id=session_id,
-                        model=model,
-                        reasoning_effort=reasoning_effort,
-                        sandbox_mode=sandbox_mode,
-                        max_steps=max_steps,
-                        read_only_dirs=ref_dirs,
-                        timeout_seconds=timeout_seconds,
-                        on_log=_on_log,
-                    )
+                    with worker_subprocess_scope(worker):
+                        res = run_deepseek_task(
+                            prompt=prompt,
+                            working_dir=cwd,
+                            store=self.store,
+                            cancel_event=cancel_event,
+                            session_id=session_id,
+                            model=model,
+                            reasoning_effort=reasoning_effort,
+                            sandbox_mode=sandbox_mode,
+                            max_steps=max_steps,
+                            read_only_dirs=ref_dirs,
+                            timeout_seconds=timeout_seconds,
+                            on_log=_on_log,
+                        )
                 else:
                     res = WorkerResult(ok=False, output="", error=f"Unknown worker: {worker}")
 

@@ -30,7 +30,7 @@ BUILTIN_PRESETS = {
 }
 
 _FIELDS = {"worker", "tier", "sandbox_mode", "preamble"}
-_WORKERS = ("claude", "codex", "deepseek")
+_WORKERS = ("claude", "codex", "deepseek", "gemini")
 _TIERS = ("S1", "S2", "S3")
 
 
@@ -39,9 +39,9 @@ def resolve_tier(worker: str, tier: str) -> tuple[str, str]:
     if worker not in _WORKERS or tier not in _TIERS:
         raise ValueError("Unknown worker or tier")
     ladder = quota._MODEL_DOWNGRADE_STEP[worker]
-    # Codex lists the preferred generation first. Claude starts at the
+    # Codex and Gemini list the preferred generation first. Claude starts at the
     # intermediate rung, and DeepSeek uses the floor model at every effort.
-    if worker == "codex":
+    if worker in ("codex", "gemini"):
         model = next(iter(ladder))
     elif worker == "claude":
         model = next(name for name in ladder.values() if name in ladder)

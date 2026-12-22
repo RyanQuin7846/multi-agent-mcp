@@ -1,4 +1,5 @@
 {
+  "_comment": "MULTI_AGENT_HOST_CLIENT: Antigravity=gemini, Claude=claude, Codex=codex, local models=local. Optionally set MULTI_AGENT_DISABLED_WORKERS to a comma-separated worker list.",
   "mcpServers": {
     "multi-agent-dispatcher": {
       "command": "/path/to/python3",
@@ -16,6 +17,10 @@
         "CODEX_EFFORT": "medium",
         "CLAUDE_BIN": "",
         "CODEX_BIN": "",
+        "MULTI_AGENT_HOST_CLIENT": "gemini",
+        "GEMINI_MODEL": "gemini-helium-high",
+        "GEMINI_HIGH_MODEL": "gemini-4-neon-high",
+        "GEMINI_EFFORT": "medium",
         "AGY_BIN": ""
       }
     }

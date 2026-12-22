@@ -16,6 +16,7 @@ from .base import (
     WorkerResult,
     _build_windows_safe_cmd,
     build_sanitized_subprocess_env,
+    child_env_for_worker,
     find_executable,
     run_subprocess_cancellable,
     validate_cli_arg,
@@ -85,7 +86,7 @@ def check_codex_health() -> dict[str, Any]:
             errors="replace",
             timeout=10,
             check=False,
-            env=build_sanitized_subprocess_env(),
+            env=child_env_for_worker("codex", build_sanitized_subprocess_env()),
             **windows_no_window_kwargs(),
         )
         version = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr).strip() else "unknown"
@@ -113,7 +114,7 @@ def _resume_args(binary: str, session_id: str, sandbox: str, on_log: LogCallback
         help_result = subprocess.run(
             _build_windows_safe_cmd([binary, "exec", "resume", "--help"]),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=3, check=False, env=build_sanitized_subprocess_env(),
+            errors="replace", timeout=3, check=False, env=child_env_for_worker("codex", build_sanitized_subprocess_env()),
             **windows_no_window_kwargs(),
         )
         help_text = (help_result.stdout or help_result.stderr or "").strip() if help_result.returncode == 0 else ""
@@ -330,6 +331,7 @@ def run_codex_task(
             cancel_event=cancel_event,
             on_log=on_log,
             timeout_seconds=timeout_seconds,
+            env=child_env_for_worker("codex", build_sanitized_subprocess_env()),
         )
 
         parsed_thread_id, parsed_msg, usage, usage_partial = _parse_codex_jsonl(
