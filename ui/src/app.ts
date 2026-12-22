@@ -1546,6 +1546,17 @@ function renderCompactTasks(
   `;
 }
 
+function isProviderHidden(info: { status?: string } | undefined): boolean {
+  return info?.status === 'unavailable' || info?.status === 'unauthenticated';
+}
+
+function renderProviderList(entries: [{ status?: string } | undefined, () => string][]): string {
+  const visible = entries.filter(([info]) => !isProviderHidden(info));
+  return visible.length
+    ? visible.map(([, renderEntry]) => renderEntry()).join('')
+    : '<div class="card-note">未检测到已登录的 CLI 或 API Key，请先登录后点击刷新。</div>';
+}
+
 function renderCompactBody(
   quotas: NonNullable<MonitorSnapshot['quotas']>,
   tasks: TaskItem[],
@@ -1559,10 +1570,12 @@ function renderCompactBody(
 
   return `
     <div class="mini-stack">
-      ${renderCompactRow('gemini', 'Gemini', quotas.gemini?.status, quotas.gemini?.five_hour, quotas.gemini?.weekly)}
-      ${renderCompactRow('codex', 'Codex', quotas.codex?.status, quotas.codex?.five_hour, quotas.codex?.weekly)}
-      ${renderCompactRow('claude', 'Claude', quotas.claude?.status, quotas.claude?.five_hour, quotas.claude?.weekly, claudeFallback)}
-      ${renderCompactDeepSeekRow(quotas.deepseek)}
+      ${renderProviderList([
+        [quotas.gemini, () => renderCompactRow('gemini', 'Gemini', quotas.gemini?.status, quotas.gemini?.five_hour, quotas.gemini?.weekly)],
+        [quotas.codex, () => renderCompactRow('codex', 'Codex', quotas.codex?.status, quotas.codex?.five_hour, quotas.codex?.weekly)],
+        [quotas.claude, () => renderCompactRow('claude', 'Claude', quotas.claude?.status, quotas.claude?.five_hour, quotas.claude?.weekly, claudeFallback)],
+        [quotas.deepseek, () => renderCompactDeepSeekRow(quotas.deepseek)],
+      ])}
     </div>
     ${renderCompactTasks(tasks, benchmarks, leaderboard)}
   `;
@@ -1878,10 +1891,12 @@ function render(): void {
         </header>
         ${note ? `<div class="banner">${escapeHtml(note)}</div>` : ''}
         <div class="quota-grid">
-          ${renderGeminiCard(quotas.gemini, !!snap.gemini_worker?.enabled, defaults)}
-          ${renderCodexCard(quotas.codex, defaults)}
-          ${renderClaudeCard(quotas.claude, defaults)}
-          ${renderDeepSeekCard(quotas.deepseek, defaults)}
+          ${renderProviderList([
+            [quotas.gemini, () => renderGeminiCard(quotas.gemini, !!snap.gemini_worker?.enabled, defaults)],
+            [quotas.codex, () => renderCodexCard(quotas.codex, defaults)],
+            [quotas.claude, () => renderClaudeCard(quotas.claude, defaults)],
+            [quotas.deepseek, () => renderDeepSeekCard(quotas.deepseek, defaults)],
+          ])}
         </div>
         ${renderTasksSection(tasks, benchmarks, leaderboard)}
       </div>

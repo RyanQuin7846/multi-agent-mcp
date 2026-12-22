@@ -3,6 +3,7 @@ quota unknown/fallback/stale-refresh, and strict blind-benchmark verdict validat
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -710,6 +712,112 @@ class TestQuota(unittest.TestCase):
         self.assertIsNone(guard)
         self.assertIsNone(recovered)
         self.assertIn("claude", mgr._degraded_workers)
+
+
+class TestSignedOutProviders(unittest.TestCase):
+    def test_unauthenticated_matcher(self) -> None:
+        match = quota_mod._is_unauthenticated_error
+        for msg in (
+            "Not logged in", "login required", "UNAUTHENTICATED", "HTTP 401: Unauthorized",
+            "missing credentials", "no credentials found", "OAuth token not found", "Please sign in",
+            "authentication failed", "codex account authentication required", "Invalid API key",
+        ):
+            with self.subTest(msg=msg):
+                self.assertTrue(match(msg))
+        for msg in (
+            "HTTP 429 unauthorized", "request timed out", "login required: network unreachable",
+            "rate limit exceeded", "connection reset", "HTTP 503", "boom", "", "id 14010",
+        ):
+            with self.subTest(msg=msg):
+                self.assertFalse(match(msg))
+
+    def test_gemini_statuses(self) -> None:
+        def run(stdout: str, stderr: str) -> str:
+            done = subprocess.CompletedProcess([], 1, stdout, stderr)
+            with mock.patch.object(quota_mod, "find_executable", return_value="agy"), \
+                    mock.patch.object(quota_mod, "run_no_child_subprocess", return_value=done):
+                return quota_mod.fetch_gemini_quota()["status"]
+
+        self.assertEqual(run("", "You are not logged in."), "unauthenticated")
+        self.assertEqual(run("Please sign in to continue", ""), "unauthenticated")
+        self.assertEqual(run('{"error": "UNAUTHENTICATED"}', ""), "unauthenticated")
+        self.assertEqual(run("", "request timed out"), "error")
+
+    def test_codex_statuses(self) -> None:
+        for message, expected in (
+            ("codex account authentication required to read rate limits", "unauthenticated"),
+            ("429 too many requests", "error"),
+        ):
+            proc = mock.Mock()
+            proc.stdout = io.StringIO(json.dumps({"id": 2, "error": {"message": message}}) + "\n")
+            proc.stderr = io.StringIO()
+            proc.poll.return_value = 0
+            with mock.patch.object(quota_mod, "find_executable", return_value="codex"), \
+                    mock.patch.object(quota_mod.subprocess, "Popen", return_value=proc):
+                self.assertEqual(quota_mod.fetch_codex_quota()["status"], expected)
+
+    def test_missing_cli_or_key_is_unavailable(self) -> None:
+        with mock.patch.object(quota_mod, "find_executable", return_value=None), \
+                mock.patch.object(quota_mod, "_read_claude_oauth_info", return_value=(None, None, False)), \
+                mock.patch.object(quota_mod, "_scan_claude_local_usage", return_value={}), \
+                mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            for fetch in (quota_mod.fetch_codex_quota, quota_mod.fetch_claude_quota,
+                          quota_mod.fetch_gemini_quota, quota_mod.fetch_deepseek_balance):
+                with self.subTest(fetch=fetch.__name__):
+                    self.assertEqual(fetch()["status"], "unavailable")
+
+    def test_claude_without_token(self) -> None:
+        with mock.patch.object(quota_mod, "find_executable", return_value="claude"), \
+                mock.patch.object(quota_mod, "_read_claude_oauth_info", return_value=(None, None, False)), \
+                mock.patch.object(quota_mod, "_scan_claude_local_usage", return_value={}):
+            for external_auth, expected in ((False, "unauthenticated"), (True, "local_only")):
+                with mock.patch.object(quota_mod, "_claude_may_auth_without_token_file", return_value=external_auth):
+                    self.assertEqual(quota_mod.fetch_claude_quota()["status"], expected)
+
+    def test_http_401_and_429(self) -> None:
+        for code, claude, deepseek in ((401, "unauthenticated", "unauthenticated"), (429, "local_only", "error")):
+            def fail(*_a, code=code, **_k):
+                raise urllib.error.HTTPError("u", code, "x", {}, io.BytesIO(b"body"))
+
+            with mock.patch.object(quota_mod, "_read_claude_oauth_info", return_value=("t", "pro", False)), \
+                    mock.patch.object(quota_mod, "_scan_claude_local_usage", return_value={}), \
+                    mock.patch.object(quota_mod, "_refresh_claude_oauth_via_cli", return_value=False), \
+                    mock.patch.object(quota_mod.urllib.request, "urlopen", side_effect=fail), \
+                    mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}):
+                self.assertEqual(quota_mod.fetch_claude_quota()["status"], claude)
+                self.assertEqual(quota_mod.fetch_deepseek_balance()["status"], deepseek)
+
+    def test_logout_is_not_masked_by_stale_claude_cache(self) -> None:
+        svc = quota_mod.QuotaService()
+        svc._cache = {"claude": {"status": "ok"}}
+        fresh = {"status": "unauthenticated", "source": "local_logs"}
+        with mock.patch.object(quota_mod, "fetch_claude_quota", return_value=fresh):
+            self.assertEqual(svc.refresh_worker_quota("claude")["claude"]["status"], "unauthenticated")
+
+    def test_ui_hides_only_unavailable_and_unauthenticated(self) -> None:
+        ts = APP_TS.read_text(encoding="utf-8")
+        script = ""
+        for name in ("isProviderHidden", "renderProviderList"):
+            start = ts.index(f"function {name}(")
+            script += ts[start:ts.index("\n}", start) + 2] + "\n"
+        script += """
+const statuses = ['unavailable', 'unauthenticated', 'ok', 'loading', 'error', 'local_only'];
+console.log(JSON.stringify({
+  hidden: [...statuses.map(status => isProviderHidden({status})), isProviderHidden(undefined)],
+  mixed: renderProviderList([[{status: 'unavailable'}, () => 'A'], [{status: 'error'}, () => 'B']]),
+  none: renderProviderList([[{status: 'unauthenticated'}, () => 'A']]),
+}));
+"""
+        proc = subprocess.run(
+            ["node", "--experimental-strip-types", "--input-type=module-typescript"],
+            input=script, capture_output=True, encoding="utf-8", timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["hidden"], [True, True, False, False, False, False, False])
+        self.assertEqual(out["mixed"], "B")
+        self.assertIn("未检测到已登录", out["none"])
+        self.assertEqual(ts.count("${renderProviderList(["), 2)
 
 
 # --------------------------------------------------------------------------- P1-8

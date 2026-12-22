@@ -8,7 +8,9 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -504,6 +506,32 @@ def _parse_reset_timestamp(raw: Any) -> str | None:
     return None
 
 
+# Checked first: a logged-in user hitting one of these must keep their card.
+_TRANSIENT_ERROR_RE = re.compile(
+    r"\b429\b|\b50[0234]\b|rate.?limit(?:ed|\s+(?:exceeded|reached))|too many requests|time(?:d)?.?out|network|connection|econn|"
+    r"temporarily|unreachable|getaddrinfo|\bssl\b|\bdns\b",
+    re.IGNORECASE,
+)
+_UNAUTHENTICATED_ERROR_RE = re.compile(
+    r"not (?:logged|signed)[ -]?in|log[ -]?in required|unauthenticated|unauthorized|\b401\b|"
+    r"(?:missing|no) (?:\w+ )?credentials?\b|(?:missing|no) (?:oauth|access|auth) token|"
+    r"oauth (?:access )?token (?:is )?(?:missing|not found)|\b(?:sign|log)[ -]?in (?:to|with|first)\b|"
+    r"please (?:sign|log)[ -]?in|authentication (?:failed|required)|invalid[ _]api[ _]key|未登录|请先登录",
+    re.IGNORECASE,
+)
+
+
+def _is_unauthenticated_error(msg: str) -> bool:
+    """True when an error text means "not logged in / bad credentials" rather than a transient failure."""
+    text = str(msg or "")
+    return not _TRANSIENT_ERROR_RE.search(text) and bool(_UNAUTHENTICATED_ERROR_RE.search(text))
+
+
+def _failed_quota(source: str, error: str) -> dict[str, Any]:
+    status = "unauthenticated" if _is_unauthenticated_error(error) else "error"
+    return {"status": status, "source": source, "error": error}
+
+
 def _normalize_window(obj: Any) -> dict[str, Any] | None:
     if not isinstance(obj, dict):
         return None
@@ -628,7 +656,7 @@ def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
                 pass
 
         if rpc_error:
-            return {"status": "error", "source": "codex app-server", "error": rpc_error}
+            return _failed_quota("codex app-server", rpc_error)
         if not rate_result:
             return {
                 "status": "error",
@@ -660,7 +688,7 @@ def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
             "fetched_at": _now_iso(),
         }
     except Exception as exc:  # noqa: BLE001
-        return {"status": "error", "source": "codex app-server", "error": str(exc)}
+        return _failed_quota("codex app-server", str(exc))
 
 
 _CLAUDE_REFRESH_LOCK = threading.Lock()
@@ -694,6 +722,31 @@ def _read_claude_oauth_token() -> tuple[str | None, str | None]:
     """Backward-compatible wrapper returning (accessToken, subscriptionType)."""
     token, sub_type, _ = _read_claude_oauth_info()
     return token, sub_type
+
+
+def _claude_may_auth_without_token_file() -> bool:
+    """True when a missing OAuth token does not prove Claude is logged out."""
+    if any(
+        os.environ.get(name, "").strip()
+        for name in (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        )
+    ):
+        return True
+    if sys.platform == "darwin":  # Claude Code keeps credentials in the Keychain there
+        return True
+    cred_path = Path.home() / ".claude" / ".credentials.json"
+    try:
+        json.loads(cred_path.read_text(encoding="utf-8", errors="replace"))
+    except FileNotFoundError:
+        return False
+    except (OSError, json.JSONDecodeError):
+        return True  # locked or half-written while the CLI rotates tokens
+    return False
 
 
 def _refresh_claude_oauth_via_cli(timeout_seconds: int = 20) -> bool:
@@ -819,13 +872,20 @@ def fetch_claude_quota(timeout_seconds: int = 10) -> dict[str, Any]:
     token, sub_type, is_expired = _read_claude_oauth_info()
     local_stats = _scan_claude_local_usage()
     if not token:
+        if not find_executable("claude", "CLAUDE_BIN"):
+            status = "unavailable"
+        elif _claude_may_auth_without_token_file():
+            status = "local_only"
+        else:
+            status = "unauthenticated"
         return {
-            "status": "local_only",
+            "status": status,
             "source": "local_logs",
             "plan_type": sub_type,
             "five_hour": None,
             "weekly": None,
             "local_usage": local_stats,
+            **({} if status == "local_only" else {"error": "Claude CLI not found." if status == "unavailable" else "Claude not logged in."}),
             "note": "未在 ~/.claude/.credentials.json 找到 OAuth Token，仅展示本地 5h/7d Token 统计。",
             "fetched_at": _now_iso(),
         }
@@ -872,7 +932,7 @@ def fetch_claude_quota(timeout_seconds: int = 10) -> dict[str, Any]:
         elif exc.code == 401:
             err_msg = "HTTP 401（短期 Token 已过期，自动续期未生效，请在终端运行 claude 登录后刷新）"
         return {
-            "status": "local_only",
+            "status": "unauthenticated" if exc.code == 401 else "local_only",
             "source": "local_logs_fallback",
             "plan_type": sub_type,
             "five_hour": None,
@@ -928,7 +988,8 @@ def fetch_deepseek_balance(timeout_seconds: int = 10) -> dict[str, Any]:
         }
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")[:240]
-        return {"status": "error", "source": "deepseek_api", "error": f"HTTP {exc.code}: {err_body}"}
+        status = "unauthenticated" if exc.code == 401 else "error"
+        return {"status": status, "source": "deepseek_api", "error": f"HTTP {exc.code}: {err_body}"}
     except Exception as exc:  # noqa: BLE001
         return {"status": "error", "source": "deepseek_api", "error": str(exc)}
 
@@ -967,11 +1028,7 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
         res = run_no_child_subprocess(cmd, timeout=timeout_seconds)
         raw = (res.stdout or "").strip()
         if not raw:
-            return {
-                "status": "error",
-                "source": "agy usage --json",
-                "error": (res.stderr or "").strip() or f"agy exited with {res.returncode}",
-            }
+            return _failed_quota("agy usage --json", (res.stderr or "").strip() or f"agy exited with {res.returncode}")
 
         data: dict[str, Any] | None = None
         try:
@@ -991,11 +1048,8 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
                         continue
 
         if not data:
-            return {
-                "status": "error",
-                "source": "agy usage --json",
-                "error": f"Failed to parse JSON from agy usage: {raw[:200]}",
-            }
+            detail = f"{(res.stderr or '').strip()} {raw[:200]}".strip()
+            return _failed_quota("agy usage --json", f"Failed to parse JSON from agy usage: {detail}")
 
         groups = ((data.get("command") or {}).get("data") or {}).get("groups") or []
         gemini_group: dict[str, Any] | None = None
@@ -1036,6 +1090,12 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
             elif win == "weekly":
                 tp_weekly = _normalize_agy_bucket(b)
 
+        if not groups:
+            # No quota groups at all: the payload / stderr may be explaining that nobody is signed in.
+            failed = _failed_quota("agy usage --json", f"{(res.stderr or '').strip()} {raw[:400]}".strip())
+            if failed["status"] == "unauthenticated":
+                return failed
+
         return {
             "status": "ok" if (five_hour or weekly) else "error",
             "source": "agy usage --json",
@@ -1050,7 +1110,7 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
     except subprocess.TimeoutExpired:
         return {"status": "error", "source": "agy usage --json", "error": f"agy usage timed out after {timeout_seconds}s"}
     except Exception as exc:  # noqa: BLE001
-        return {"status": "error", "source": "agy usage --json", "error": str(exc)}
+        return _failed_quota("agy usage --json", str(exc))
 
 
 def _reset_epoch(resets_at: Any) -> float | None:
@@ -1079,6 +1139,11 @@ def is_worker_reset_passed(worker_info: dict[str, Any] | None, now_ts: float | N
         if isinstance(win, dict) and _is_reset_passed(win.get("resets_at"), now_ts=now_ts):
             return True
     return False
+
+
+def _is_definitively_signed_out(info: dict[str, Any]) -> bool:
+    """Not installed or no credentials at all (an HTTP 401 from an existing token may still recover)."""
+    return info.get("status") in ("unavailable", "unauthenticated") and info.get("source") == "local_logs"
 
 
 class QuotaService:
@@ -1170,6 +1235,7 @@ class QuotaService:
                 if (
                     w == "claude"
                     and fresh.get("status") != "ok"
+                    and not _is_definitively_signed_out(fresh)
                     and isinstance(prev_w, dict)
                     and prev_w.get("status") == "ok"
                     and not is_worker_reset_passed(prev_w)
@@ -1298,6 +1364,7 @@ class QuotaService:
                 prev_claude = (self._cache or {}).get("claude") if self._cache else None
                 if (
                     claude_data.get("status") != "ok"
+                    and not _is_definitively_signed_out(claude_data)
                     and isinstance(prev_claude, dict)
                     and prev_claude.get("status") == "ok"
                     and not is_worker_reset_passed(prev_claude)
