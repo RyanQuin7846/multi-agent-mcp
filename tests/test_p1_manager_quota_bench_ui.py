@@ -775,7 +775,7 @@ class TestSignedOutProviders(unittest.TestCase):
                     self.assertEqual(quota_mod.fetch_claude_quota()["status"], expected)
 
     def test_http_401_and_429(self) -> None:
-        for code, claude, deepseek in ((401, "unauthenticated", "unauthenticated"), (429, "local_only", "error")):
+        for code, claude, deepseek in ((401, "local_only", "unauthenticated"), (429, "local_only", "error")):
             def fail(*_a, code=code, **_k):
                 raise urllib.error.HTTPError("u", code, "x", {}, io.BytesIO(b"body"))
 

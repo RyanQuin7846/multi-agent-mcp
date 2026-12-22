@@ -1,7 +1,9 @@
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -271,12 +273,15 @@ class GeminiIntegrationTests(unittest.TestCase):
         mgr = manager.DispatchManager(self.root)
 
         def run_worker(**kwargs):
+            # Wait for post-completion Git work before restoring mocks and removing cwd.
+            workers.callback(threading.current_thread().join, 5)
             deepseek_worker._run_command("echo mock", self.root, 10, kwargs["cancel_event"], None)
             return base.WorkerResult(ok=True, output="done")
 
         with patch.dict(os.environ, {HOST: "local", DISABLED: "codex"}), \
                 patch.object(manager, "run_deepseek_task", side_effect=run_worker), \
-                patch.object(deepseek_worker.subprocess, "Popen") as popen:
+                patch.object(deepseek_worker.subprocess, "Popen") as popen, \
+                ExitStack() as workers:
             proc = popen.return_value.__enter__.return_value
             proc.communicate.return_value = ("done", "")
             proc.returncode = 0

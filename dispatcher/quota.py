@@ -932,7 +932,7 @@ def fetch_claude_quota(timeout_seconds: int = 10) -> dict[str, Any]:
         elif exc.code == 401:
             err_msg = "HTTP 401（短期 Token 已过期，自动续期未生效，请在终端运行 claude 登录后刷新）"
         return {
-            "status": "unauthenticated" if exc.code == 401 else "local_only",
+            "status": "local_only",
             "source": "local_logs_fallback",
             "plan_type": sub_type,
             "five_hour": None,
