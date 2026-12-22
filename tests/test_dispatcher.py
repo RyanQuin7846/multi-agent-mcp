@@ -1238,6 +1238,9 @@ print(json.dumps({"session_id": "c-rec-1", "result": f"model={model},effort={eff
 
         svc = quota_mod.QuotaService(ttl_seconds=600, min_force_interval=15)
         svc._cache = json.loads(json.dumps(low_quotas))
+        # Critical (<=10%) drops S3 (opus:high) straight to S1 (sonnet:medium) so Round 2 verifies restoring BOTH opus & high
+        svc._cache["claude"]["five_hour"]["used_percent"] = 92.0
+        svc._cache["claude"]["five_hour"]["remaining_percent"] = 8.0
         svc._last_fetch = 1e18
 
         with mock.patch.dict(os.environ, {"CLAUDE_BIN": str(claude_bin), "CLAUDE_MODEL": "opus"}), mock.patch.object(

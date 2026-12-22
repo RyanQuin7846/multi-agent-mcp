@@ -4,6 +4,7 @@ quota unknown/fallback/stale-refresh, and strict blind-benchmark verdict validat
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -490,6 +491,62 @@ def _claude_snapshot(five_hour_remaining: float | None, weekly_remaining: float 
 
 
 class TestQuota(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {
+            f"{worker}_{key}": ""
+            for worker in ("CLAUDE", "CODEX", "DEEPSEEK")
+            for key in ("MODEL", "FALLBACK_MODEL")
+        }, clear=False))
+
+    def test_claude_versioned_ladder(self) -> None:
+        sonnet = "claude-sonnet-5-6"
+        with mock.patch.dict(os.environ, {"CLAUDE_MODEL": sonnet}, clear=False):
+            for model in ("claude-opus-5-6", "claude-fable-5-6"):
+                for level in ("warning", "critical"):
+                    with self.subTest(model=model, level=level):
+                        resolve = quota_mod._resolve_tier_downgrade
+                        expected = None if level == "warning" else sonnet
+                        self.assertEqual(resolve("claude", model, "high", level), (expected, "medium"))
+                        self.assertEqual(resolve("claude", model, "medium", level), (sonnet, None))
+                        self.assertEqual(resolve("claude", sonnet, "high", level), (None, "medium"))
+                        self.assertEqual(resolve("claude", sonnet, "medium", level), (None, None))
+
+    def test_codex_and_deepseek_ladders(self) -> None:
+        resolve = quota_mod._resolve_tier_downgrade
+        for worker, model, floor, efforts, middle in (
+            ("codex", "gpt-6.3-astra", "gpt-6.4-sol", ("high", "xhigh", "max"), "medium"),
+            ("deepseek", "deepseek-v4-pro", "deepseek-v4-flash", ("xhigh", "max"), "high"),
+        ):
+            with mock.patch.dict(os.environ, {f"{worker.upper()}_MODEL": floor}, clear=False):
+                for effort in efforts:
+                    with self.subTest(worker=worker, effort=effort):
+                        next_model = None if worker == "codex" else floor
+                        self.assertEqual(resolve(worker, model, effort, "warning"), (next_model, middle))
+                        self.assertEqual(resolve(worker, model, effort, "critical"), (floor, "low"))
+                for level in ("warning", "critical"):
+                    with self.subTest(worker=worker, level=level):
+                        self.assertEqual(resolve(worker, model, middle, level), (floor, "low"))
+                        self.assertEqual(resolve(worker, model, "medium", level), (floor, "low"))
+                        self.assertEqual(resolve(worker, floor, "low", level), (None, None))
+
+    def test_model_priority_and_floor(self) -> None:
+        resolve = quota_mod._resolve_tier_downgrade
+        with mock.patch.dict(os.environ, {
+            "CLAUDE_MODEL": "claude-sonnet-5-6", "CLAUDE_FALLBACK_MODEL": "custom",
+            "CODEX_MODEL": "terra", "DEEPSEEK_FALLBACK_MODEL": "custom",
+        }, clear=False):
+            self.assertEqual(resolve("claude", "fable", "max", "critical"), ("custom", "medium"))
+            for level in ("warning", "critical"):
+                for worker, model, effort in (
+                    ("claude", "sonnet", "low"), ("claude", "haiku", "high"),
+                    ("claude", None, "medium"), ("codex", "sol", "low"),
+                    ("deepseek", "deepseek-reasoner", "low"),
+                ):
+                    self.assertEqual(resolve(worker, model, effort, level), (None, None))
+        for default in ("unknown", "claude-opus-5-6", "fable"):
+            with mock.patch.dict(os.environ, {"CLAUDE_MODEL": default}, clear=False):
+                self.assertEqual(quota_mod._next_lower_model("claude", "opus"), "sonnet")
+
     def test_confirmed_exhaustion_blocks_first_and_revised_rounds_until_latest_reset(self):
         svc = mock.Mock()
         five_hour = "2030-01-01T06:00:00Z"

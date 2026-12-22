@@ -111,12 +111,18 @@ def _next_lower_model(worker: str, current_model: str | None) -> str | None:
     env_override = os.environ.get(f"{w.upper()}_FALLBACK_MODEL", "").strip()
     cur = (current_model or "").strip()
     cur_l = cur.lower()
+    cur_rank = model_tier_rank(w, cur)
     if env_override and env_override.lower() != cur_l:
-        cur_rank = model_tier_rank(w, cur)
         ovr_rank = model_tier_rank(w, env_override)
         # Only honour the override when it is provably a lower tier (or tiers cannot be compared at all).
         if cur_rank is None or ovr_rank is None or ovr_rank < cur_rank:
             return env_override
+
+    env_model = os.environ.get(f"{w.upper()}_MODEL", "").strip()
+    if env_model and env_model.lower() != cur_l and cur_rank is not None:
+        env_rank = model_tier_rank(w, env_model)
+        if env_rank is not None and env_rank < cur_rank:
+            return env_model
 
     ladder = _MODEL_DOWNGRADE_STEP.get(w) or {}
     if cur_l in ladder:
@@ -152,16 +158,18 @@ def _resolve_tier_downgrade(
     cur_l = cur_m.lower()
     eff = (baseline_effort or "medium").strip().lower()
     is_high = eff in ("high", "xhigh", "max")
-    lower_m = _next_lower_model(w, baseline_model)
-
     if w == "claude":
-        # S3: opus:high -> S2/S1: sonnet:medium; S1 (sonnet:medium/low, haiku) stays put.
-        next_m = lower_m
-        if level == "critical" and "fable" in cur_l and next_m == "opus":
-            next_m = "sonnet"
-        next_e = "medium" if is_high else None
-        return next_m, next_e
+        if "opus" in cur_l or "fable" in cur_l:
+            if is_high and level == "warning":
+                return None, "medium"
+            # Both families share S2. Resolve below Opus so Fable skips it even with versioned IDs.
+            s1_model = _next_lower_model(w, "opus")
+            return s1_model, ("medium" if eff != "medium" else None)
+        if is_high and "haiku" not in cur_l:
+            return None, "medium"
+        return None, None
 
+    lower_m = _next_lower_model(w, baseline_model)
     if w == "codex":
         # S3: astra:high -> S2: astra:medium -> S1: gpt-6.2-sol:low; S1 stays put.
         is_astra = "astra" in cur_l
@@ -173,15 +181,18 @@ def _resolve_tier_downgrade(
             # S2 (astra:medium) or astra:low -> S1 (gpt-6.2-sol:low)
             return lower_m or "gpt-6.2-sol", ("low" if eff != "low" else None)
         # Non-astra (e.g. gpt-6.2-sol or unspecified model)
+        if eff == "low":
+            return None, None
         if not cur_l and is_high and level == "warning":
             return None, "medium"
-        next_e = "low" if eff != "low" else None
-        return lower_m, next_e
+        return lower_m, "low"
 
     if w == "deepseek":
         # S3: flash:max -> S2: flash:high -> S1: flash:low; S1 stays put.
+        if eff == "low":
+            return None, None
         if level == "critical":
-            next_e = "low" if eff != "low" else None
+            next_e = "low"
         else:
             next_e = _DEEPSEEK_DOWNGRADE_STEP.get(eff)
         return lower_m, next_e

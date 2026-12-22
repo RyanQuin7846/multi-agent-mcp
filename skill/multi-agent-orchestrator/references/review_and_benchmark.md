@@ -38,7 +38,7 @@
 当需要用客观数据判断“在自己的某类任务上，到底哪个模型/哪一档在哪个细分维度最强”时：
 1. 调用 `blind_benchmark(prompt=..., working_dir=..., category=..., candidates=[...], rubric=[...])`：
    - 并发执行 2~6 个候选（默认 `read-only` 避免互相写冲突）；
-   - 系统自动随机打乱并匿名成 `Candidate A/B/C`，由独立评委（强制 `read-only`；**首选显式传 `judge_worker="claude"` + `sonnet:medium`**，测 Claude 时切 `codex`；代码默认 `deepseek` 作零订阅额度兜底）按维度盲评打分后自动揭晓真身并写入 `.state/benchmarks.json`。
+   - 系统自动随机打乱并匿名成 `Candidate A/B/C`，由独立评委（强制 `read-only`；**首选显式传 `judge_worker="claude"` + `claude-sonnet-5-6:medium`**，测 Claude 时切 `codex`；代码默认 `deepseek` 作零订阅额度兜底）按维度盲评打分后自动揭晓真身并写入 `.state/benchmarks.json`。
    - 候选正文以随机 nonce 定界符包裹，评委 JSON 严格校验（覆盖全部候选、全部 rubric 维度、0~10 有限数、`winner` 为最高分），不合格直接判 `failed`。
 2. 连续 2~5 轮不同真实样本后，调用 `check_benchmark(category=...)` 查看按类别和细分维度沉淀的胜率与均分矩阵，作为评估后续默认派单分工的补充依据；调整默认路由还须满足下方固定样本评估流程。
 
