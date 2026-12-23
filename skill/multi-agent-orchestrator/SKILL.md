@@ -78,4 +78,4 @@ description: >-
 ## 四、按需加载参考资料
 
 - **交叉审阅（L0/L1/L2 与举证反驳）、盲测（`blind_benchmark`）与 Skill 自进化闭环**：见 [references/review_and_benchmark.md](references/review_and_benchmark.md)。
-- **白板、否决账本与指针派单模板**：见 [references/meeting_room_templates.md](references/meeting_room_templates.md)。
+- **白板、否决账本与指针派单模板**：见 [references/meeting_room_templates.md](references/meeting_room_templates.md)。Colab 远程 GPU（外部 CLI 算力，非 `worker`）派单护栏见其 §6。

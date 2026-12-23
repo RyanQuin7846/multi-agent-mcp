@@ -251,3 +251,27 @@ Worker 汇报侧（写入第 5 条「验收证据」，逐条引用编号）：
 - **用户覆盖**：设置环境变量 `MULTI_AGENT_PRESETS_FILE` 指向 JSON 文件，键为内置工位名，值仅允许 `worker`、`tier`、`sandbox_mode`、`preamble` 四个字段，例如 `{"implementer": {"tier": "S1"}}`。
   - 整份文件先整体校验，任一字段非法则**整份覆盖作废**并回退全部内置，输出 warning，不抛错；文件缺失或非 JSON 同样回退。
   - **不可提权**：`reviewer` 与 `scout` 的 `sandbox_mode` 只能是 `read-only`；`architect` 与 `implementer` 只能是 `read-only` 或 `workspace-write`，`full-access` 只能由派单参数显式指定。覆盖文件把只读工位改为 `workspace-write` 即整体作废。
+
+---
+
+## 6. Colab 远程算力派单护栏
+
+Colab 是外部 CLI 算力（`google-colab-cli`），**不是** `dispatch_task` 的 `worker`。链路：Lead → 派 `codex` / `claude` → Worker 按需调用本机 `colab` CLI。仅任务确需远程 GPU 时，把下块并入派单 prompt：
+
+```text
+【Colab 远程算力护栏】
+1. 先本地用 CPU / 小数据跑通单测，再上远程。
+2. 默认 `--gpu T4`（本机实测 1.32 CU/hr）；L4/A100/H100 烧速未在本机实测，申请 A100/H100 前须人工确认。同一任务失败最多重试 2 次。
+3. 单脚本、无产物回传：`colab run --gpu T4 --timeout 600 job.py`
+4. 需上传数据 / 拉回产物：
+   `colab new -s <name> --gpu T4` → `colab upload -s <name> <LOCAL> <REMOTE>` → `colab exec -s <name> --timeout 0 -f job.py` → `colab download -s <name> <REMOTE> <LOCAL>` → `colab stop -s <name>`
+   多会话时各步必带 `-s <name>`。
+5. `run` / `exec` 默认连续 30 秒无输出即超时；`run` 超时后直接释放实例，要取远端产物须加 `--keep`，再 `download`，取完 `stop`。
+6. Windows：`exec -f` 读含中文的 `.py` 建议设 `PYTHONUTF8=1`。官方 README 仅标注正式支持 Linux/macOS；本机 Windows 实测 `new/status/usage/exec -f/stop/sessions` 可跑通，关键长任务仍需留意。
+7. `colab drivemount` 需人在场交互，禁止无人值守自动调用。
+8. 强制收尾（成功或失败都做）：结束前跑 `colab sessions` 与 `colab usage`，确认 `Active assignments: 0`，并在验收证据中附输出；有残留先 `stop` 再复查。
+9. 沙箱 / 审批禁止执行 `colab` 时：停在本地验证完毕，汇报中给出用户可直接执行的精确命令（含收尾命令），并标「未执行」。
+10. 禁止：`dispatch_task` 填 `worker="colab"`；在 Colab 长期托管 WebUI / 常驻服务（违背 multi-agent-mcp 架构边界）；`--keep` 后不复查残留。
+```
+
+Lead 侧复核：Monitor 的 Gemini 卡片底部可直接看 `Colab` 余额与燃烧告警。
