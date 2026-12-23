@@ -679,7 +679,9 @@ print(json.dumps({
 
         with mock.patch.dict(os.environ, {"CODEX_BIN": str(codex_bin), "AGY_BIN": str(agy_bin)}), mock.patch.object(
             quota_mod, "fetch_claude_quota", return_value=fake_claude
-        ), mock.patch.object(quota_mod, "fetch_deepseek_balance", return_value=fake_ds):
+        ), mock.patch.object(quota_mod, "fetch_deepseek_balance", return_value=fake_ds), mock.patch.object(
+            quota_mod, "fetch_colab_usage", return_value={"status": "unavailable"}
+        ):
             svc = quota_mod.QuotaService(ttl_seconds=60, min_force_interval=15)
             q1 = svc.get_quotas(force_refresh=False)
             self.assertFalse(q1["cached"])
@@ -777,7 +779,7 @@ srv.run_stdio()
             quota_mod, "fetch_claude_quota", side_effect=_make_fake("claude")
         ), mock.patch.object(
             quota_mod, "fetch_deepseek_balance", side_effect=_make_fake("deepseek")
-        ):
+        ), mock.patch.object(quota_mod, "fetch_colab_usage", return_value={"status": "unavailable"}):
             svc = quota_mod.QuotaService(ttl_seconds=60, min_force_interval=15)
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
                 futs = [pool.submit(svc.get_quotas, False) for _ in range(5)]

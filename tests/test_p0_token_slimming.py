@@ -244,6 +244,8 @@ class TestServerSlimming(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.state = Path(self.tmp.name) / "state"
+        # A cold-cache monitor call would otherwise probe the real provider CLIs (including `colab usage`).
+        self.enterContext(mock.patch.object(server_mod.QuotaService, "trigger_background_refresh"))
 
     def tearDown(self) -> None:
         self.tmp.cleanup()

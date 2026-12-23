@@ -241,7 +241,7 @@ class GeminiTests(unittest.TestCase):
             service.refresh_worker_quota("gemini")
             return {"status": "error"}
 
-        for name in ("fetch_claude_quota", "fetch_codex_quota", "fetch_deepseek_balance"):
+        for name in ("fetch_claude_quota", "fetch_codex_quota", "fetch_deepseek_balance", "fetch_colab_usage"):
             self.enterContext(patch.object(quota, name, return_value={}))
         with patch.object(quota, "fetch_gemini_quota", side_effect=fetch):
             result = service.get_quotas(force_refresh=True)

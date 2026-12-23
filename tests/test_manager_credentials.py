@@ -194,7 +194,9 @@ class PromptRedactionTests(unittest.TestCase):
         self.dispatch.store.create_task("legacy", {"worker": "codex", "status": "failed", "logs": logs})
         expected = ["[out] [REDACTED:private-key]", f"[err] retry {self.safe_key}", "[out] finished"]
         self.assertEqual(self.dispatch.check_task(task_id="legacy")["recent_logs"], expected)
-        with mock.patch.object(server.QuotaService, "get_cached_quotas", return_value=None):
+        with mock.patch.object(server.QuotaService, "get_cached_quotas", return_value=None), mock.patch.object(
+            server.QuotaService, "trigger_background_refresh"
+        ):
             snapshot = self.call_monitor("monitor_snapshot")
         self.assertEqual(snapshot["tasks"][0]["recent_logs"], expected)
         detail = self.call_monitor("monitor_task_detail", task_id="legacy")

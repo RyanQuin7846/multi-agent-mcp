@@ -1,5 +1,7 @@
 """Real-time quota & balance collectors for Codex (5h/weekly), Claude (5h/weekly), and DeepSeek (balance).
 
+Also a read-only Google Colab compute-unit snapshot (``colab usage``) so idle runtimes do not burn CU unnoticed.
+
 All collectors are cached, thread-safe, zero-dependency, and consume zero LLM tokens.
 """
 
@@ -1113,6 +1115,61 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
         return _failed_quota("agy usage --json", str(exc))
 
 
+_COLAB_SOURCE = "colab usage"
+_COLAB_NUMBER = r"(-?\d[\d,]*(?:\.\d+)?)"
+_COLAB_FIELDS = {
+    "balance": re.compile(rf"^\s*Current balance:\s*{_COLAB_NUMBER}\s*compute units\s*$", re.MULTILINE),
+    "usage_rate_per_hr": re.compile(rf"^\s*Usage rate:\s*{_COLAB_NUMBER}\s*/\s*hr\s*$", re.MULTILINE),
+    "active_assignments": re.compile(r"^\s*Active assignments:\s*(\d+)\s*$", re.MULTILINE),
+}
+
+
+def fetch_colab_usage(timeout_seconds: float = 10) -> dict[str, Any]:
+    """Read the Colab CU balance via the read-only ``colab usage`` command. Never raises.
+
+    A tree-killing ``Popen`` is used rather than ``run_no_child_subprocess``: Python console-script launchers need a
+    child interpreter, and a timeout must also reap that child or it keeps the pipes open.
+    """
+    try:
+        binary = find_executable("colab", "COLAB_BIN")
+        if not binary:
+            return {"status": "unavailable", "source": _COLAB_SOURCE, "error": "Colab CLI not found."}
+        proc = subprocess.Popen(
+            _build_windows_safe_cmd([binary, "usage"]),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **windows_no_window_kwargs(),
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            _terminate_process_tree(proc)
+            proc.communicate(timeout=2.0)
+            return {"status": "error", "source": _COLAB_SOURCE, "error": f"colab usage timed out after {timeout_seconds}s"}
+        if proc.returncode != 0:
+            detail = (stderr or stdout or "").strip()[-240:]
+            return _failed_quota(_COLAB_SOURCE, f"colab usage exited with {proc.returncode}: {detail}")
+        matches = {key: pattern.search(stdout or "") for key, pattern in _COLAB_FIELDS.items()}
+        if not all(matches.values()):
+            return _failed_quota(_COLAB_SOURCE, f"Unrecognized colab usage output: {(stdout or stderr or '').strip()[:240]}")
+        balance, rate, assignments = (float(matches[key].group(1).replace(",", "")) for key in _COLAB_FIELDS)
+        return {
+            "status": "ok",
+            "source": _COLAB_SOURCE,
+            "balance": balance,
+            "usage_rate_per_hr": rate,
+            "active_assignments": int(assignments),
+            "burning": assignments > 0 or rate > 0,
+            "fetched_at": _now_iso(),
+        }
+    except Exception as exc:  # noqa: BLE001 - an optional probe must never break the worker quota collectors
+        return {"status": "error", "source": _COLAB_SOURCE, "error": str(exc)}
+
+
 def _reset_epoch(resets_at: Any) -> float | None:
     if not isinstance(resets_at, str) or not resets_at:
         return None
@@ -1147,7 +1204,7 @@ def _is_definitively_signed_out(info: dict[str, Any]) -> bool:
 
 
 class QuotaService:
-    """Thread-safe cached aggregator for Codex, Claude, and DeepSeek quotas."""
+    """Thread-safe cached aggregator for Codex, Claude, DeepSeek, and Gemini quotas plus the Colab CU snapshot."""
 
     def __init__(
         self,
@@ -1349,15 +1406,17 @@ class QuotaService:
             )
 
             # Fetch providers in parallel outside the lock (skip spawning agy CLI when its longer TTL is still fresh)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
                 f_gemini = None if reuse_gemini else pool.submit(fetch_gemini_quota)
                 f_codex = pool.submit(fetch_codex_quota)
                 f_claude = pool.submit(fetch_claude_quota)
                 f_deepseek = pool.submit(fetch_deepseek_balance)
+                f_colab = pool.submit(fetch_colab_usage)
                 gemini_data = dict(prev_gemini) if reuse_gemini and isinstance(prev_gemini, dict) else f_gemini.result()
                 codex_data = f_codex.result()
                 claude_data = f_claude.result()
                 deepseek_data = f_deepseek.result()
+                colab_data = f_colab.result()
 
             # If Claude temporarily hit 429 but previous cache had valid OAuth windows, keep previous OAuth numbers with a note
             with self._lock:
@@ -1394,6 +1453,7 @@ class QuotaService:
                         self._worker_fetch_started[wk] = full_started
                         if wk == "gemini":
                             self._gemini_last_fetch = now_mono
+                result["colab"] = colab_data
                 result.update({"updated_at": _now_iso(), "cached": False, "cache_age_seconds": 0.0})
                 self._cache = result
                 self._last_fetch = now_mono

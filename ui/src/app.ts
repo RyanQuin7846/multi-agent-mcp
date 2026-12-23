@@ -66,6 +66,15 @@ interface DeepSeekQuota {
   fetched_at?: string | null;
 }
 
+interface ColabUsage {
+  status: string;
+  balance?: number;
+  usage_rate_per_hr?: number;
+  active_assignments?: number;
+  burning?: boolean;
+  error?: string | null;
+}
+
 interface QuotaGuard {
   level?: 'ok' | 'warning' | 'critical';
   auto_downgraded?: boolean;
@@ -223,6 +232,7 @@ interface MonitorSnapshot {
     codex?: CodexQuota;
     claude?: ClaudeQuota;
     deepseek?: DeepSeekQuota;
+    colab?: ColabUsage;
     updated_at?: string;
     cached?: boolean;
     cache_age_seconds?: number;
@@ -961,6 +971,23 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
   `;
 }
 
+function renderColabStrip(colab: ColabUsage | undefined): string {
+  if (!colab || isProviderHidden(colab)) return '';
+  if (colab.status !== 'ok') {
+    return `<div class="colab-strip" title="${escapeHtml(colab.error || '')}"><strong>Colab</strong><span class="mini-muted">状态未知（colab usage 读取失败）</span></div>`;
+  }
+  const burning = !!colab.burning;
+  return `
+    <div class="colab-strip${burning ? ' colab-burning' : ''}"${burning ? ' role="alert"' : ''}>
+      <strong>Colab</strong>
+      <span>余额 <strong>${Number(colab.balance).toFixed(2)}</strong> CU</span>
+      <span>烧速 <strong>${Number(colab.usage_rate_per_hr).toFixed(2)}</strong>/hr</span>
+      <span>活跃会话 <strong>${Number(colab.active_assignments)}</strong></span>
+      ${burning ? '<span class="badge badge-danger">⚠ 正在消耗 CU，用完请停止会话</span>' : ''}
+    </div>
+  `;
+}
+
 function renderPanelTabSwitch(taskCount: number, benchCount: number, compact: boolean): string {
   const cls = compact ? 'tab-btn tab-btn-xs' : 'tab-btn';
   return `
@@ -1576,6 +1603,7 @@ function renderCompactBody(
         [quotas.claude, () => renderCompactRow('claude', 'Claude', quotas.claude?.status, quotas.claude?.five_hour, quotas.claude?.weekly, claudeFallback)],
         [quotas.deepseek, () => renderCompactDeepSeekRow(quotas.deepseek)],
       ])}
+      ${renderColabStrip(quotas.colab)}
     </div>
     ${renderCompactTasks(tasks, benchmarks, leaderboard)}
   `;
@@ -1897,6 +1925,7 @@ function render(): void {
             [quotas.claude, () => renderClaudeCard(quotas.claude, defaults)],
             [quotas.deepseek, () => renderDeepSeekCard(quotas.deepseek, defaults)],
           ])}
+          ${renderColabStrip(quotas.colab)}
         </div>
         ${renderTasksSection(tasks, benchmarks, leaderboard)}
       </div>

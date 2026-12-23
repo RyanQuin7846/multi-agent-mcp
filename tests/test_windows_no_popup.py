@@ -114,6 +114,7 @@ class TestWindowsNoPopupSubprocess(unittest.TestCase):
             patch.object(quota, "fetch_codex_quota", return_value=other_ok),
             patch.object(quota, "fetch_claude_quota", return_value=other_ok),
             patch.object(quota, "fetch_deepseek_balance", return_value=other_ok),
+            patch.object(quota, "fetch_colab_usage", return_value=other_ok),
         ):
             svc.get_quotas(force_refresh=False)
             self.assertEqual(m_gem.call_count, 1)

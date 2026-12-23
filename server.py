@@ -333,6 +333,16 @@ def _format_quota_summary(snapshot: dict[str, Any]) -> str:
     else:
         lines.append(f"- DeepSeek: {ds.get('status')} ({ds.get('error', '')})")
 
+    colab = q.get("colab") or {}
+    if colab.get("status") == "ok":
+        warn = " [WARNING: burning CU]" if colab.get("burning") else ""
+        lines.append(
+            f"- Colab: balance={colab.get('balance'):.2f} CU, rate={colab.get('usage_rate_per_hr'):.2f}/hr, "
+            f"active={colab.get('active_assignments')}{warn}"
+        )
+    elif colab.get("status") == "error":
+        lines.append(f"- Colab: error ({str(colab.get('error', ''))[:120]})")
+
     tasks = snapshot.get("tasks") or []
     running = sum(1 for t in tasks if t.get("status") == "running")
     lines.append(f"- Tasks: {running} running / {len(tasks)} recent")
