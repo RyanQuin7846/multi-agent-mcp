@@ -806,17 +806,9 @@ function renderGeminiCard(
 
   let body = '';
   if (ok) {
-    const subPills: string[] = [];
-    if (gemini?.third_party_5h) {
-      subPills.push(`站内3P 5h 剩 ${gemini.third_party_5h.remaining_percent.toFixed(0)}%`);
-    }
-    if (gemini?.third_party_weekly) {
-      subPills.push(`站内3P 7d 剩 ${gemini.third_party_weekly.remaining_percent.toFixed(0)}%`);
-    }
     body = `
       ${renderWindowRow('5 小时窗口', gemini?.five_hour, 'gemini', 300)}
       ${renderWindowRow('7 天周额度', gemini?.weekly, 'gemini', 10080)}
-      ${subPills.length ? `<div class="sub-pills">${subPills.map((p) => `<span class="pill pill-gemini">${escapeHtml(p)}</span>`).join('')}</div>` : ''}
     `;
   } else {
     body = `<div class="card-err">${escapeHtml(gemini?.error || '正在读取 agy usage --json 额度...')}</div>`;
@@ -833,7 +825,6 @@ function renderGeminiCard(
       </header>
       ${body}
       ${renderColabRow(colab)}
-      <footer class="card-foot">${enabled ? `默认: <code>${escapeHtml(defaults.gemini_model || '')}</code>` : '角色: <code>Orchestrator</code>'} · 数据源 <code>agy usage</code></footer>
     </section>
   `;
 }
@@ -865,7 +856,6 @@ function renderCodexCard(codex: CodexQuota | undefined, defaults: Record<string,
         ${badge}
       </header>
       ${body}
-      <footer class="card-foot">默认强度: <code>${escapeHtml(defaults.codex_effort || 'default')}</code></footer>
     </section>
   `;
 }
@@ -921,7 +911,6 @@ function renderClaudeCard(claude: ClaudeQuota | undefined, defaults: Record<stri
         ${badge}
       </header>
       ${body}
-      <footer class="card-foot">默认强度: <code>${escapeHtml(defaults.claude_effort || 'default')}</code></footer>
     </section>
   `;
 }
@@ -972,7 +961,6 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
         ${badge}
       </header>
       ${body}
-      <footer class="card-foot">常规: <code>${escapeHtml(defaults.deepseek_model || 'deepseek-chat')}</code> · 高档自动切 <code>reasoner</code></footer>
     </section>
   `;
 }

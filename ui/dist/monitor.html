@@ -1407,11 +1407,10 @@ container holding the app. Specify either width or maxWidth, and either height o
         ${n?`<span>${_(ub(n))}</span>`:""}
       </div>
     </div>
-  `}function dz(e,t,i,o){let n=e?.status??"loading",r=n==="ok",a=r?`<span class="badge badge-gemini">${t?"\u603B\u63A7/Worker \u5171\u4EAB":"\u603B\u63A7"}</span>`:`<span class="badge badge-warn">${_(n)}</span>`,s="";if(r){let u=[];e?.third_party_5h&&u.push(`\u7AD9\u51853P 5h \u5269 ${e.third_party_5h.remaining_percent.toFixed(0)}%`),e?.third_party_weekly&&u.push(`\u7AD9\u51853P 7d \u5269 ${e.third_party_weekly.remaining_percent.toFixed(0)}%`),s=`
+  `}function dz(e,t,i,o){let n=e?.status??"loading",r=n==="ok",a=r?`<span class="badge badge-gemini">${t?"\u603B\u63A7/Worker \u5171\u4EAB":"\u603B\u63A7"}</span>`:`<span class="badge badge-warn">${_(n)}</span>`,s="";return r?s=`
       ${_r("5 \u5C0F\u65F6\u7A97\u53E3",e?.five_hour,"gemini",300)}
       ${_r("7 \u5929\u5468\u989D\u5EA6",e?.weekly,"gemini",10080)}
-      ${u.length?`<div class="sub-pills">${u.map(c=>`<span class="pill pill-gemini">${_(c)}</span>`).join("")}</div>`:""}
-    `}else s=`<div class="card-err">${_(e?.error||"\u6B63\u5728\u8BFB\u53D6 agy usage --json \u989D\u5EA6...")}</div>`;return`
+    `:s=`<div class="card-err">${_(e?.error||"\u6B63\u5728\u8BFB\u53D6 agy usage --json \u989D\u5EA6...")}</div>`,`
     <section class="card card-gemini">
       <header class="card-head">
         <div class="card-title-wrap">
@@ -1422,7 +1421,6 @@ container holding the app. Specify either width or maxWidth, and either height o
       </header>
       ${s}
       ${mb(o)}
-      <footer class="card-foot">${t?`\u9ED8\u8BA4: <code>${_(i.gemini_model||"")}</code>`:"\u89D2\u8272: <code>Orchestrator</code>"} \xB7 \u6570\u636E\u6E90 <code>agy usage</code></footer>
     </section>
   `}function mz(e,t){let i=e?.status??"loading",o=i==="ok",n=o?`<span class="badge badge-codex">${_(e?.plan_type||"\u5DF2\u8FDE\u63A5")}</span>`:`<span class="badge badge-warn">${_(i)}</span>`,r="";return o?r=`
       ${_r("5 \u5C0F\u65F6\u7A97\u53E3",e?.five_hour,"codex",300)}
@@ -1437,7 +1435,6 @@ container holding the app. Specify either width or maxWidth, and either height o
         ${n}
       </header>
       ${r}
-      <footer class="card-foot">\u9ED8\u8BA4\u5F3A\u5EA6: <code>${_(t.codex_effort||"default")}</code></footer>
     </section>
   `}function pz(e,t){let i=e?.status??"loading",o=i==="ok",n=o?`<span class="badge badge-claude">${_(e?.plan_type||"\u5DF2\u8FDE\u63A5")}</span>`:i==="local_only"?'<span class="badge badge-warn">\u672C\u5730\u7EDF\u8BA1</span>':`<span class="badge badge-warn">${_(i)}</span>`,r="";if(o){let a=[];e?.weekly_sonnet&&a.push(`Sonnet 7d \u5269 ${(100-e.weekly_sonnet.used_percent).toFixed(0)}%`),e?.weekly_opus&&a.push(`Opus 7d \u5269 ${(100-e.weekly_opus.used_percent).toFixed(0)}%`),r=`
       ${_r("5 \u5C0F\u65F6\u4F1A\u8BDD",e?.five_hour,"claude",300)}
@@ -1466,7 +1463,6 @@ container holding the app. Specify either width or maxWidth, and either height o
         ${n}
       </header>
       ${r}
-      <footer class="card-foot">\u9ED8\u8BA4\u5F3A\u5EA6: <code>${_(t.claude_effort||"default")}</code></footer>
     </section>
   `}function fz(e,t){let i=e?.status??"loading",o=i==="ok",n=o?e?.is_available?'<span class="badge badge-deepseek">\u4F59\u989D\u5145\u8DB3</span>':'<span class="badge badge-danger">\u4F59\u989D\u4E0D\u8DB3</span>':`<span class="badge badge-warn">${_(i)}</span>`,r="";if(o){let a=[...e?.balances||[]].sort((s,u)=>Number(u.total_balance||0)-Number(s.total_balance||0));a.length===0?r='<div class="card-note">\u8D26\u6237\u5DF2\u8FDE\u901A\uFF0C\u6682\u65E0\u4F59\u989D\u660E\u7EC6\u3002</div>':r=a.map((s,u)=>{let c=s.currency==="CNY"?"\xA5":s.currency==="USD"?"$":"";return`
             <div class="balance-hero ${u===0?"balance-primary":"balance-secondary"}">
@@ -1486,7 +1482,6 @@ container holding the app. Specify either width or maxWidth, and either height o
         ${n}
       </header>
       ${r}
-      <footer class="card-foot">\u5E38\u89C4: <code>${_(t.deepseek_model||"deepseek-chat")}</code> \xB7 \u9AD8\u6863\u81EA\u52A8\u5207 <code>reasoner</code></footer>
     </section>
   `}function mb(e){if(!e||bb(e))return"";let t=e.status==="ok",i=t&&!!e.burning,o=i?'<span class="quota-flag quota-flag-danger">\u71C3\u70E7\u4E2D</span>':"",n=t?i?`<strong class="quota-flag-danger">${Number(e.balance).toFixed(2)} CU</strong><span class="mini-reset">${Number(e.usage_rate_per_hr).toFixed(2)}/hr</span>`:`<strong class="accent-gemini">${Number(e.balance).toFixed(2)} CU</strong>`:'<span class="mini-muted">\u2014</span>',r=t?i?`\u6B63\u5728\u6D88\u8017 CU\uFF08\u6D3B\u8DC3\u4F1A\u8BDD ${Number(e.active_assignments)}\uFF09\uFF0C\u7528\u5B8C\u8BF7\u505C\u6B62\u4F1A\u8BDD`:"Colab CU \u4F59\u989D":e.error||"colab usage \u8BFB\u53D6\u5931\u8D25";return`
     <div class="mini-head" title="${_(r)}"${i?' role="alert"':""}>
