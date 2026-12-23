@@ -792,7 +792,12 @@ function renderWindowRow(
   `;
 }
 
-function renderGeminiCard(gemini: GeminiQuota | undefined, enabled: boolean, defaults: Record<string, string>): string {
+function renderGeminiCard(
+  gemini: GeminiQuota | undefined,
+  enabled: boolean,
+  defaults: Record<string, string>,
+  colab: ColabUsage | undefined,
+): string {
   const status = gemini?.status ?? 'loading';
   const ok = status === 'ok';
   const badge = ok
@@ -827,6 +832,7 @@ function renderGeminiCard(gemini: GeminiQuota | undefined, enabled: boolean, def
         ${badge}
       </header>
       ${body}
+      ${renderColabRow(colab)}
       <footer class="card-foot">${enabled ? `默认: <code>${escapeHtml(defaults.gemini_model || '')}</code>` : '角色: <code>Orchestrator</code>'} · 数据源 <code>agy usage</code></footer>
     </section>
   `;
@@ -971,19 +977,25 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
   `;
 }
 
-function renderColabStrip(colab: ColabUsage | undefined): string {
+function renderColabRow(colab: ColabUsage | undefined): string {
   if (!colab || isProviderHidden(colab)) return '';
-  if (colab.status !== 'ok') {
-    return `<div class="colab-strip" title="${escapeHtml(colab.error || '')}"><strong>Colab</strong><span class="mini-muted">状态未知（colab usage 读取失败）</span></div>`;
-  }
-  const burning = !!colab.burning;
+  const ok = colab.status === 'ok';
+  const burning = ok && !!colab.burning;
+  const flag = burning ? '<span class="quota-flag quota-flag-danger">燃烧中</span>' : '';
+  const value = !ok
+    ? '<span class="mini-muted">—</span>'
+    : burning
+      ? `<strong class="quota-flag-danger">${Number(colab.balance).toFixed(2)} CU</strong><span class="mini-reset">${Number(colab.usage_rate_per_hr).toFixed(2)}/hr</span>`
+      : `<strong class="accent-gemini">${Number(colab.balance).toFixed(2)} CU</strong>`;
+  const tip = !ok
+    ? colab.error || 'colab usage 读取失败'
+    : burning
+      ? `正在消耗 CU（活跃会话 ${Number(colab.active_assignments)}），用完请停止会话`
+      : 'Colab CU 余额';
   return `
-    <div class="colab-strip${burning ? ' colab-burning' : ''}"${burning ? ' role="alert"' : ''}>
-      <strong>Colab</strong>
-      <span>余额 <strong>${Number(colab.balance).toFixed(2)}</strong> CU</span>
-      <span>烧速 <strong>${Number(colab.usage_rate_per_hr).toFixed(2)}</strong>/hr</span>
-      <span>活跃会话 <strong>${Number(colab.active_assignments)}</strong></span>
-      ${burning ? '<span class="badge badge-danger">⚠ 正在消耗 CU，用完请停止会话</span>' : ''}
+    <div class="mini-head" title="${escapeHtml(tip)}"${burning ? ' role="alert"' : ''}>
+      <span class="mini-name">Colab${flag}</span>
+      <span class="mini-val">${value}</span>
     </div>
   `;
 }
@@ -1429,6 +1441,7 @@ function renderCompactRow(
   fiveHour: QuotaWindow | null | undefined,
   weekly: QuotaWindow | null | undefined,
   fallbackText?: string,
+  extraHtml = '',
 ): string {
   const now = Date.now();
   function renderWindow(label: '5h' | '7d', win: QuotaWindow | null | undefined) {
@@ -1465,7 +1478,7 @@ function renderCompactRow(
   return `
     <div class="mini-row mini-row-${theme}" title="${escapeHtml(rowTip || name)}">
       <img class="mini-avatar avatar-${theme}" src="${AVATARS[theme]}" alt="${escapeHtml(name)}" />
-      <div class="mini-mid">${short.html}${week?.html ?? ''}</div>
+      <div class="mini-mid">${short.html}${week?.html ?? ''}${extraHtml}</div>
     </div>
   `;
 }
@@ -1598,12 +1611,11 @@ function renderCompactBody(
   return `
     <div class="mini-stack">
       ${renderProviderList([
-        [quotas.gemini, () => renderCompactRow('gemini', 'Gemini', quotas.gemini?.status, quotas.gemini?.five_hour, quotas.gemini?.weekly)],
+        [quotas.gemini, () => renderCompactRow('gemini', 'Gemini', quotas.gemini?.status, quotas.gemini?.five_hour, quotas.gemini?.weekly, undefined, renderColabRow(quotas.colab))],
         [quotas.codex, () => renderCompactRow('codex', 'Codex', quotas.codex?.status, quotas.codex?.five_hour, quotas.codex?.weekly)],
         [quotas.claude, () => renderCompactRow('claude', 'Claude', quotas.claude?.status, quotas.claude?.five_hour, quotas.claude?.weekly, claudeFallback)],
         [quotas.deepseek, () => renderCompactDeepSeekRow(quotas.deepseek)],
       ])}
-      ${renderColabStrip(quotas.colab)}
     </div>
     ${renderCompactTasks(tasks, benchmarks, leaderboard)}
   `;
@@ -1920,12 +1932,11 @@ function render(): void {
         ${note ? `<div class="banner">${escapeHtml(note)}</div>` : ''}
         <div class="quota-grid">
           ${renderProviderList([
-            [quotas.gemini, () => renderGeminiCard(quotas.gemini, !!snap.gemini_worker?.enabled, defaults)],
+            [quotas.gemini, () => renderGeminiCard(quotas.gemini, !!snap.gemini_worker?.enabled, defaults, quotas.colab)],
             [quotas.codex, () => renderCodexCard(quotas.codex, defaults)],
             [quotas.claude, () => renderClaudeCard(quotas.claude, defaults)],
             [quotas.deepseek, () => renderDeepSeekCard(quotas.deepseek, defaults)],
           ])}
-          ${renderColabStrip(quotas.colab)}
         </div>
         ${renderTasksSection(tasks, benchmarks, leaderboard)}
       </div>

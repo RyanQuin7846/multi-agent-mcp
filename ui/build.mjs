@@ -182,22 +182,6 @@ const html = `<!doctype html>
     grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
     gap: 12px;
   }
-  .colab-strip {
-    grid-column: 1 / -1;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 12px;
-    padding: 7px 10px;
-    border-radius: 10px;
-    background: var(--color-background-secondary, #171a22);
-    border: 1px solid var(--color-border-primary, rgba(255,255,255,0.1));
-    font-size: 12px;
-  }
-  .colab-burning {
-    background: var(--color-background-danger, rgba(239, 68, 68, 0.15));
-    border-color: var(--color-text-danger, #f87171);
-  }
   .card {
     background: var(--color-background-secondary, #171a22);
     border: 1px solid var(--color-border-primary, rgba(255,255,255,0.1));
