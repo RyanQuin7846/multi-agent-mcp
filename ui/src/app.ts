@@ -264,7 +264,7 @@ const app = new App({ name: 'Multi-Agent Monitor', version: '1.0.0' }, {});
 
 let latestSnapshot: MonitorSnapshot | null = null;
 let panelTab: 'tasks' | 'benchmarks' = 'tasks';
-let compactBoardFilter: 'all' | keyof typeof boardColumns = 'all';
+let compactBoardFilter: 'all' | 'running' | 'todo' | 'done' = 'all';
 let viewMode: 'auto' | 'compact' | 'full' = 'auto';
 let userToggledMode = false;
 let isRefreshing = false;
@@ -1347,6 +1347,13 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
   const fullTitleTip = t.label ? `${t.label} (${t.task_id})` : t.task_id;
   const metaText = metaParts.join(' · ');
 
+  const column = taskBoardColumn(t);
+  const needsDecision = column === 'needs_decision';
+  const ackable = needsDecision || column === 'to_review';
+  const todoBadge = compact && ackable
+    ? `<span class="badge badge-xs ${needsDecision ? 'badge-warn' : 'badge-info'}">${needsDecision ? '裁决' : '待审'}</span>`
+    : '';
+
   return `
     <div class="task-row task-clickable" data-open-task="${escapeHtml(t.task_id)}" role="button" tabindex="0" title="${escapeHtml(fullTitleTip)}">
       <div class="task-top" style="flex-direction:column;align-items:stretch;gap:4px">
@@ -1356,11 +1363,12 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
         </div>
         <div class="task-right" style="flex-wrap:wrap">
           ${parsed.type ? `<span class="type-pill">${escapeHtml(parsed.type)}</span>` : ''}
+          ${todoBadge}
           ${guardBadge}
           ${statusBadge}
           ${
-            taskBoardColumn(t) === 'needs_decision'
-              ? `<button class="btn-ghost btn-xs" data-ack-id="${escapeHtml(t.task_id)}" title="${decisionAckLabel}" ${ackInFlight.has(t.task_id) ? 'disabled' : ''}>放行</button>`
+            ackable
+              ? `<button class="btn-ghost btn-xs" data-ack-id="${escapeHtml(t.task_id)}" title="${needsDecision ? decisionAckLabel : '签收'}" ${ackInFlight.has(t.task_id) ? 'disabled' : ''}>${needsDecision ? '放行' : '签收'}</button>`
               : ''
           }
           ${isRunning ? `<button class="btn-cancel btn-cancel-xs" data-cancel-id="${escapeHtml(t.task_id)}">${compact ? '停' : '终止'}</button>` : ''}
@@ -1513,6 +1521,17 @@ function renderCompactTasks(
   };
   for (const task of tasks) grouped[taskBoardColumn(task)].push(task);
 
+  const filters = [
+    { key: 'running', label: '运行', title: boardColumns.running, items: grouped.running },
+    {
+      key: 'todo',
+      label: '待办',
+      title: `${boardColumns.needs_decision} + ${boardColumns.to_review}`,
+      items: [...grouped.needs_decision, ...grouped.to_review],
+    },
+    { key: 'done', label: '已签', title: boardColumns.done, items: grouped.done },
+  ] as const;
+
   let rows: string;
   if (compactBoardFilter === 'all') {
     rows = !tasks.length
@@ -1534,18 +1553,11 @@ function renderCompactTasks(
           .filter(Boolean)
           .join('');
   } else {
-    const items = grouped[compactBoardFilter];
-    rows = items.length
-      ? `<div class="task-list">${items.map(renderCompactBoardCard).join('')}</div>`
-      : `<div class="empty-tasks empty-tasks-sm">暂无 ${escapeHtml(boardColumns[compactBoardFilter])} 任务</div>`;
+    const active = filters.find((f) => f.key === compactBoardFilter)!;
+    rows = active.items.length
+      ? `<div class="task-list">${active.items.map(renderCompactBoardCard).join('')}</div>`
+      : `<div class="empty-tasks empty-tasks-sm">暂无 ${escapeHtml(active.title)} 任务</div>`;
   }
-
-  const compactLabels: Record<keyof typeof boardColumns, string> = {
-    running: '运行',
-    needs_decision: '裁决',
-    to_review: '待审',
-    done: '已签',
-  };
 
   return `
     <section class="mini-tasks-panel">
@@ -1555,10 +1567,10 @@ function renderCompactTasks(
           panelTab === 'tasks'
             ? `<div class="filter-group">
                 <button class="filter-btn filter-btn-xs ${compactBoardFilter === 'all' ? 'active' : ''}" data-compact-board="all" title="All">全 <span class="filter-count">${tasks.length}</span></button>
-                ${(Object.entries(boardColumns) as [keyof typeof boardColumns, string][])
+                ${filters
                   .map(
-                    ([key, title]) =>
-                      `<button class="filter-btn filter-btn-xs ${compactBoardFilter === key ? 'active' : ''}" data-compact-board="${key}" title="${escapeHtml(title)}">${compactLabels[key]} <span class="filter-count">${grouped[key].length}</span></button>`,
+                    ({ key, label, title, items }) =>
+                      `<button class="filter-btn filter-btn-xs ${compactBoardFilter === key ? 'active' : ''}" data-compact-board="${key}" title="${escapeHtml(title)}">${label} <span class="filter-count">${items.length}</span></button>`,
                   )
                   .join('')}
               </div>`
