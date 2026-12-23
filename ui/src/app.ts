@@ -1553,12 +1553,12 @@ function renderCompactTasks(
         ${renderPanelTabSwitch(tasks.length, benchmarks.length, true)}
         ${
           panelTab === 'tasks'
-            ? `<div class="filter-group" style="flex-wrap:wrap">
-                <button class="filter-btn filter-btn-xs ${compactBoardFilter === 'all' ? 'active' : ''}" data-compact-board="all" title="All">全 ${tasks.length}</button>
+            ? `<div class="filter-group">
+                <button class="filter-btn filter-btn-xs ${compactBoardFilter === 'all' ? 'active' : ''}" data-compact-board="all" title="All">全 <span class="filter-count">${tasks.length}</span></button>
                 ${(Object.entries(boardColumns) as [keyof typeof boardColumns, string][])
                   .map(
                     ([key, title]) =>
-                      `<button class="filter-btn filter-btn-xs ${compactBoardFilter === key ? 'active' : ''}" data-compact-board="${key}" title="${escapeHtml(title)}">${compactLabels[key]} ${grouped[key].length}</button>`,
+                      `<button class="filter-btn filter-btn-xs ${compactBoardFilter === key ? 'active' : ''}" data-compact-board="${key}" title="${escapeHtml(title)}">${compactLabels[key]} <span class="filter-count">${grouped[key].length}</span></button>`,
                   )
                   .join('')}
               </div>`

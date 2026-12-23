@@ -505,8 +505,8 @@ const html = `<!doctype html>
   }
   .tasks-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
 
-  /* Segmented controls */
-  .panel-tabs, .filter-group {
+  /* Segmented control: primary level only */
+  .panel-tabs {
     display: inline-flex;
     align-items: center;
     flex-wrap: wrap;
@@ -515,7 +515,7 @@ const html = `<!doctype html>
     border-radius: var(--r-inner);
     background: var(--segment-track);
   }
-  .tab-btn, .filter-btn {
+  .tab-btn {
     min-width: 28px;
     background: transparent;
     color: var(--text-2);
@@ -526,14 +526,46 @@ const html = `<!doctype html>
     transition: background-color 0.3s var(--ease), color 0.3s var(--ease);
   }
   .tab-btn { min-height: 28px; padding: 4px 12px; font-size: 12px; }
-  .filter-btn { min-height: 24px; padding: 2px 8px; font-size: 11px; }
-  .tab-btn:hover, .filter-btn:hover { color: var(--text); }
-  .tab-btn.active, .filter-btn.active {
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active {
     background: var(--segment-selected);
     color: var(--text);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
   }
   .tab-btn-xs { min-height: 24px; padding: 2px 8px; font-size: 11px; }
+
+  /* Secondary filter: trackless single row under a hairline, underline marks selection */
+  .filter-group {
+    flex: 0 0 100%;
+    min-width: 0;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .filter-group::-webkit-scrollbar { display: none; }
+  .filter-btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+    background: transparent;
+    color: var(--text-2);
+    border: none;
+    border-bottom: 2px solid transparent;
+    cursor: pointer;
+    font-weight: 500;
+    transition: border-color 0.3s var(--ease), color 0.3s var(--ease);
+  }
+  .filter-btn:hover { color: var(--text); }
+  .filter-btn.active {
+    color: var(--accent-text);
+    border-bottom-color: var(--accent-text);
+    font-weight: 600;
+  }
+  /* Inset ring so the scroll container does not clip it */
+  .filter-btn:focus-visible { outline-offset: -3px; }
+  .filter-count { opacity: 0.8; }
 
   .task-list {
     display: flex;
@@ -724,7 +756,7 @@ const html = `<!doctype html>
     flex-wrap: wrap;
   }
   .mini-tasks-head h3 { margin: 0; font-size: 12px; font-weight: 600; }
-  .filter-btn-xs { min-height: 22px; padding: 2px 8px; font-size: 10px; }
+  .filter-btn-xs { min-height: 24px; padding: 2px 8px; font-size: 11px; }
   .badge-xs { font-size: 10px; padding: 1px 8px; }
   .mini-task-list {
     display: flex;
@@ -1159,7 +1191,7 @@ const html = `<!doctype html>
       --text-3: var(--text);
       --well: var(--color-background-tertiary, var(--fill));
     }
-    :is(.btn-ghost, .btn-primary, .btn-cancel, .badge, .pill, .panel-tabs, .filter-group, .stat-box, .cost-box, .bar-track) {
+    :is(.btn-ghost, .btn-primary, .btn-cancel, .badge, .pill, .panel-tabs, .stat-box, .cost-box, .bar-track) {
       border: 1px solid var(--line);
     }
   }
