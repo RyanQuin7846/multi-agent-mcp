@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import re
 import shutil
 import sys
 import threading
@@ -48,6 +49,13 @@ from .worktree import ReadOnlySnapshot, _run_git, cleanup_worktree, diff_read_on
 logger = logging.getLogger(__name__)
 
 VALID_WORKERS = set(ALL_WORKERS)
+_SHELL_REQUEST = re.compile(
+    r"(?<![a-z0-9_])(?:git\s+diff|pytest|npm\s+test|python\s+-m\s+unittest)(?![a-z0-9_])"
+    r"|\b(?:run|execute)\s+(?:(?:the|all|unit|shell)\s+)*(?:commands?|tests?)\b"
+    r"|(?:执行|运行|跑)(?:以下|下列|一下|全部|单元|这些|如下|验收|回归|\s)*(?:命令|测试|单测|脚本)",
+    re.IGNORECASE,
+)
+_ORIGINAL_PATH = re.compile(r"(?:^|/)(?:onedrive[^/]*|d:/latex|chiba/yulab)(?:/|$)", re.IGNORECASE)
 _SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "full-access": 2}
 VALID_SANDBOX_MODES = set(_SANDBOX_RANK)
 VALID_REASONING_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
@@ -299,6 +307,7 @@ class DispatchManager:
         working_dir: Path | None = None,
         *,
         drop_missing: bool = False,
+        errors: list[str] | None = None,
     ) -> list[Path]:
         """Normalize reference dirs: absolute, existing directories, de-duplicated, never the working_dir itself."""
         if read_only_dirs is None:
@@ -320,14 +329,23 @@ class DispatchManager:
                 continue
             if "\x00" in raw:
                 raise ValueError("read_only_dirs entry contains a NUL byte.")
-            p = Path(raw.strip()).expanduser()
-            if not p.is_absolute():
-                raise ValueError(f"read_only_dir must be an absolute path: {raw!r}")
-            p = p.resolve()
-            if not p.exists() or not p.is_dir():
+            try:
+                p = Path(raw.strip()).expanduser()
+                if not p.is_absolute():
+                    if cwd_resolved is None:
+                        raise ValueError(f"read_only_dir must be an absolute path: {raw!r}")
+                    p = cwd_resolved / p
+                p = p.resolve(strict=True)
+                with os.scandir(p) as entries:
+                    next(entries, None)
+            except (OSError, RuntimeError) as exc:
                 if drop_missing:
                     continue
-                raise ValueError(f"read_only_dir does not exist or is not a directory: {p}")
+                message = f"read_only_dirs missing, unreadable or not a directory: {raw}"
+                if errors is None:
+                    raise ValueError(message) from exc
+                errors.append(message)
+                continue
             if cwd_resolved is not None and p == cwd_resolved:
                 # The working_dir is the writable workspace; listing it as read-only is contradictory -> drop it.
                 continue
@@ -354,6 +372,7 @@ class DispatchManager:
         refs: list[Path],
         *,
         inherited: bool = False,
+        errors: list[str] | None = None,
     ) -> list[Path]:
         if context_files is None:
             return []
@@ -364,11 +383,30 @@ class DispatchManager:
         for raw in context_files:
             if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
                 raise ValueError("context_files entries must be non-empty path strings without NUL bytes.")
-            path = (cwd / Path(raw).expanduser()).resolve()
-            if not any(path.is_relative_to(root) for root in roots) or not path.is_file():
+            try:
+                entry = Path(raw).expanduser()
+                for root in roots:
+                    try:
+                        path = (root / entry).resolve(strict=True)
+                    except FileNotFoundError:
+                        if entry.is_absolute():
+                            raise
+                        continue
+                    if not any(path.is_relative_to(base) for base in roots) or not path.is_file():
+                        raise ValueError
+                    with path.open("rb") as stream:
+                        stream.read(1)
+                    break
+                else:
+                    raise FileNotFoundError
+            except (OSError, RuntimeError, ValueError) as exc:
                 if inherited:
                     continue
-                raise ValueError(f"context_files entry must be an existing file inside working_dir or read_only_dirs: {raw!r}")
+                message = f"context_files must be readable files inside working_dir or read_only_dirs: {raw}"
+                if errors is None:
+                    raise ValueError(message) from exc
+                errors.append(message)
+                continue
             if path not in files:
                 files.append(path)
         return files
@@ -427,6 +465,7 @@ class DispatchManager:
         context_files: list[str] | None = None,
         role: str | None = None,
         acceptance: list[str] | None = None,
+        requires_shell: bool = False,
     ) -> dict[str, Any]:
         ceiling = None
         default_mode = "workspace-write"
@@ -441,6 +480,12 @@ class DispatchManager:
             w = w or preset["worker"]
         if w not in VALID_WORKERS:
             raise ValueError(f"Unsupported worker '{worker}'. Must be one of: {sorted(VALID_WORKERS)}")
+        if model is not None and (not isinstance(model, str) or not model.strip() or ":" in model):
+            raise ValueError("model 不能为空或包含冒号，请传入 model 和独立的 reasoning_effort。")
+        if not isinstance(requires_shell, bool):
+            raise ValueError("requires_shell must be a boolean.")
+        if w == "deepseek" and requires_shell:
+            raise ValueError("DeepSeek 派单按无 shell 工具处理，requires_shell=True 请改用其他 worker。")
         if not is_worker_enabled(w):
             return {"error": worker_disabled_error(w)}
         if role is not None:
@@ -483,10 +528,23 @@ class DispatchManager:
         if not cwd.exists() or not cwd.is_dir():
             raise ValueError(f"working_dir does not exist or is not a directory: {cwd}")
 
-        validated_refs = self._validate_read_only_dirs(read_only_dirs, working_dir=cwd)
-        validated_files = self._validate_context_files(context_files, cwd, validated_refs)
+        errors: list[str] = []
+        validated_refs = self._validate_read_only_dirs(read_only_dirs, working_dir=cwd, errors=errors)
+        validated_files = self._validate_context_files(context_files, cwd, validated_refs, errors=errors)
+        if errors:
+            raise ValueError("\n".join(errors))
         effective_max_steps = max(3, min(100, int(max_steps))) if max_steps is not None else None
         norm_model = model.strip() if isinstance(model, str) and model.strip() else None
+        warnings: list[str] = []
+        if w == "deepseek":
+            if norm_model and "v4-pro" in norm_model.lower():
+                warnings.append("DeepSeek v4-pro 请确认模型可用性及配额。")
+            if _SHELL_REQUEST.search(prompt):
+                warnings.append("任务可能需要执行命令或测试，DeepSeek 派单按无 shell 工具处理。")
+        if sandbox_mode == "full-access" and any(
+            _ORIGINAL_PATH.search(str(path).replace("\\", "/")) for path in [*validated_refs, *validated_files]
+        ):
+            warnings.append("full-access 涉及核心原稿，提示词只读非硬隔离，建议改用副本。")
 
         effective_model, effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
             worker=w,
@@ -573,6 +631,8 @@ class DispatchManager:
             read_only_dirs=validated_refs,
             context_files=validated_files,
         )
+        if warnings:
+            result["preflight_warnings"] = warnings
         return self._with_fanout_warning(result, fanout)
 
     @staticmethod

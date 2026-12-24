@@ -893,6 +893,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             wait_seconds=_clamp_wait(args.get("wait_seconds"), default_dispatch_wait),
             timeout_seconds=int(args.get("timeout_seconds") or 900),
             auto_downgrade=_strict_bool_arg(args, "dispatch_task", "auto_downgrade", default=True),
+            requires_shell=_strict_bool_arg(args, "dispatch_task", "requires_shell", default=False),
             max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
             read_only_dirs=args.get("read_only_dirs"),
             stage=args.get("stage"),
@@ -904,7 +905,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
         "type": ["array", "null"],
         "items": {"type": "string"},
         "maxItems": MAX_CONTEXT_FILES,
-        "description": "Read-only file pointers inside working_dir or read_only_dirs. Relative paths use working_dir.",
+        "description": "Readable files. Relative paths search working_dir first, then read_only_dirs in order.",
     }
 
     _register_std_tool(
@@ -919,6 +920,11 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             "properties": {
                 "stage": {**stage_schema, "description": "Optional stage to record for this task."},
                 "context_files": context_files_schema,
+                "requires_shell": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true if shell execution is required. DeepSeek dispatch rejects such tasks.",
+                },
                 "role": {
                     "type": "string",
                     "enum": ["architect", "implementer", "reviewer", "scout"],
@@ -988,7 +994,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional absolute paths to external read-only reference directories (e.g., figure libraries, "
+                        "Optional read-only directories (relative to working_dir or absolute, e.g., figure libraries, "
                         "literature templates, shared specs). DeepSeek mounts them as @ref1/@ref2 strictly read-only."
                     ),
                 },

@@ -238,6 +238,81 @@ def _make_mgr(test: unittest.TestCase) -> tuple[DispatchManager, Path]:
 
 
 # --------------------------------------------------------------------------- P1-2
+class TestDispatchPreflight(unittest.TestCase):
+    def setUp(self):
+        self.mgr, self.root = _make_mgr(self)
+        self.work = self.root / "work"
+        self.guard = self.enterContext(mock.patch.object(
+            self.mgr, "_apply_quota_guard", return_value=(None, None, None, None, None)
+        ))
+        self.launch = self.enterContext(mock.patch.object(self.mgr, "_launch_round", side_effect=lambda **kw: {}))
+
+    def dispatch(self, prompt="review test coverage", worker="deepseek", **kwargs):
+        return self.mgr.dispatch_task(worker, prompt, str(self.work), **kwargs)
+
+    def test_invalid_model(self):
+        for model in ("", "  ", "sonnet:medium"):
+            with self.subTest(model=model), self.assertRaisesRegex(ValueError, "model.*reasoning_effort"):
+                self.dispatch(worker="claude", model=model)
+        self.guard.assert_not_called()
+
+    def test_all_bad_paths(self):
+        blocked = self.root / "blocked"
+        blocked.mkdir()
+        (self.work / "denied.txt").touch()
+        with (
+            mock.patch.object(manager_mod.os, "scandir", side_effect=PermissionError),
+            mock.patch.object(Path, "open", side_effect=PermissionError),
+            self.assertRaises(ValueError) as caught,
+        ):
+            self.dispatch(read_only_dirs=[str(blocked), str(self.root / "gone")],
+                          context_files=["missing.txt", "denied.txt"])
+        for name in ("blocked", "gone", "missing.txt", "denied.txt"):
+            self.assertIn(name, str(caught.exception))
+        self.guard.assert_not_called()
+
+    def test_relative_context(self):
+        ref = self.work / "refs"
+        ref.mkdir()
+        (ref / "doc.txt").touch()
+        self.dispatch(read_only_dirs=["refs"], context_files=["doc.txt"])
+        self.assertEqual(self.launch.call_args.kwargs["context_files"], [(ref / "doc.txt").resolve()])
+
+    def test_shell_contract(self):
+        server = server_mod.build_server(self.root / "server")
+        listing = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tool = next(t for t in listing["result"]["tools"] if t["name"] == "dispatch_task")
+        self.assertEqual(tool["inputSchema"]["properties"]["requires_shell"]["type"], "boolean")
+        with mock.patch.object(DispatchManager, "dispatch_task", return_value={}) as dispatch:
+            args = dict(worker="deepseek", prompt="review", working_dir=str(self.work), requires_shell=True)
+            server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                   "params": {"name": "dispatch_task", "arguments": args}})
+            self.assertIs(dispatch.call_args.kwargs["requires_shell"], True)
+        with self.assertRaisesRegex(ValueError, "shell"):
+            self.dispatch(requires_shell=True)
+        self.guard.assert_not_called()
+        self.assertNotIn("preflight_warnings", self.dispatch(worker="claude", requires_shell=True))
+        self.launch.assert_called_once()
+
+    def test_shell_and_model_warnings(self):
+        self.assertNotIn("preflight_warnings", self.dispatch())
+        for prompt in ("run tests", "执行验收命令", "请运行git diff检查"):
+            warnings = self.dispatch(prompt, model="DeepSeek-V4-PRO")["preflight_warnings"]
+            self.assertTrue(any("shell" in w for w in warnings))
+            self.assertTrue(any("v4-pro" in w for w in warnings))
+
+    def test_originals_warning(self):
+        ref = self.root / "ChIbA" / "YULAB"
+        ref.mkdir(parents=True)
+        doc = self.work / "oneDRIVE - Lab" / "draft.txt"
+        doc.parent.mkdir()
+        doc.touch()
+        for args in (dict(read_only_dirs=[ref.as_posix()]), dict(context_files=[str(doc)])):
+            self.assertNotIn("preflight_warnings", self.dispatch(**args))
+            result = self.dispatch(sandbox_mode="full-access", **args)
+            self.assertIn("提示词只读非硬隔离，建议改用副本", result["preflight_warnings"][0])
+
+
 class TestReadOnlyDirs(unittest.TestCase):
     def setUp(self) -> None:
         self.mgr, self.root = _make_mgr(self)
