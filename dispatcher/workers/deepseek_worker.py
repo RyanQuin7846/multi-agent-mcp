@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
@@ -26,6 +27,9 @@ from ..store import TaskStore
 from .base import (
     LogCallback,
     WorkerResult,
+    _assign_process_to_job,
+    _close_win_handle,
+    _resume_win_process,
     _terminate_process_tree,
     build_sanitized_subprocess_env,
     windows_no_window_kwargs,
@@ -390,6 +394,38 @@ def _build_tool_schemas(sandbox_mode: str) -> list[dict[str, Any]]:
     return tools
 
 
+@contextmanager
+def _command_job(proc):
+    """Group the suspended shell and its descendants even where taskkill /T is denied."""
+    if os.name != "nt" or not isinstance(proc._handle, int):
+        yield None
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    job = None
+    try:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel.TerminateJobObject.restype = wintypes.BOOL
+        job = kernel.CreateJobObjectW(None, None)
+        assigned = job and _assign_process_to_job(job, proc._handle)
+        if not _resume_win_process(proc._handle):
+            raise OSError("Failed to resume suspended command shell")
+    except BaseException:
+        _close_win_handle(job)
+        proc.kill()
+        raise
+    try:
+        # An enclosing job may disallow nesting. Fall back to taskkill in that case.
+        yield (lambda: kernel.TerminateJobObject(job, 1)) if assigned else None
+    finally:
+        _close_win_handle(job)
+
+
 def _run_command(
     command: str,
     working_dir: Path,
@@ -405,6 +441,9 @@ def _run_command(
     if time.monotonic() >= stop_at:
         return "Command timed out."
 
+    win_kwargs = windows_no_window_kwargs()
+    if os.name == "nt":
+        win_kwargs["creationflags"] = win_kwargs.get("creationflags", 0) | 0x00000004  # CREATE_SUSPENDED
     with subprocess.Popen(
         command,
         cwd=str(working_dir),
@@ -417,14 +456,17 @@ def _run_command(
         text=True,
         encoding="utf-8",
         errors="replace",
-        **windows_no_window_kwargs(),
-    ) as proc:
+        **win_kwargs,
+    ) as proc, _command_job(proc) as terminate_job:
         while True:
             remaining = stop_at - time.monotonic()
             cancelled = cancel_event is not None and cancel_event.is_set()
             if cancelled or remaining <= 0:
                 # Terminate the shell's children too, including processes holding the pipes.
-                _terminate_process_tree(proc)
+                if terminate_job and terminate_job():
+                    proc.wait(timeout=3)
+                else:
+                    _terminate_process_tree(proc)
                 return "Command cancelled." if cancelled else "Command timed out."
             try:
                 stdout, stderr = proc.communicate(timeout=min(0.1, remaining))

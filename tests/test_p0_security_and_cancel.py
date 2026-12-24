@@ -97,21 +97,21 @@ class GitBoundaryTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["timeout"], 5)
 
 
+def _cleanup_temp(temp):
+    for attempt in range(6):
+        try:
+            temp.cleanup()
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.1)
+
+
 class ReadOnlyAuditTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
-
-        def _cleanup_temp():
-            for attempt in range(6):
-                try:
-                    temp.cleanup()
-                    return
-                except PermissionError:
-                    if attempt == 5:
-                        raise
-                    time.sleep(0.1)
-
-        self.addCleanup(_cleanup_temp)
+        self.addCleanup(_cleanup_temp, temp)
         self.base = Path(temp.name).resolve()
         self.root = self.base / "workspace"
         self.root.mkdir()
@@ -239,7 +239,7 @@ COMMAND = ("run_command", {"command": "echo unexpected"})
 class CancellationTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+        self.addCleanup(_cleanup_temp, temp)
         self.root = Path(temp.name)
         self.mgr = manager.DispatchManager(self.root / "state")
         self.cancel = threading.Event()
@@ -347,18 +347,41 @@ class CancellationTests(unittest.TestCase):
 
     def test_dispatch_cancel_stops_running_command_and_reports_done(self):
         (self.root / "slow.py").write_text(
-            "import pathlib, time\npathlib.Path('started').touch()\ntime.sleep(10)\n", encoding="utf-8"
+            "import os, pathlib, time\n"
+            "marker = pathlib.Path('pid.tmp')\n"
+            "marker.write_text(str(os.getpid()), encoding='ascii')\n"
+            "marker.rename('started')\n"
+            "time.sleep(10)\n", encoding="utf-8"
         )
         self.chat.return_value = tool_response(("run_command", {"command": f'"{sys.executable}" slow.py'}), WRITE)
         task = self.mgr.dispatch_task(
             "deepseek", "test", str(self.root), sandbox_mode="full-access", wait_seconds=0, timeout_seconds=30
         )
         tid = task["task_id"]
-        until = time.monotonic() + 5
-        while not (self.root / "started").exists() and time.monotonic() < until:
-            time.sleep(0.02)
-        cancelled = self.mgr.cancel_task(tid)
-        self.assertTrue((self.root / "started").exists())
+        thread = next(t for t in threading.enumerate() if t.name == f"worker-{tid}")
+        started = self.root / "started"
+        child = None
+        try:
+            until = time.monotonic() + 5
+            while not started.exists() and time.monotonic() < until:
+                time.sleep(0.02)
+            self.assertTrue(started.exists())
+            if os.name == "nt":
+                # Popen waits for cmd.exe. Track slow.py separately before taskkill.
+                import _winapi
+
+                pid = int(started.read_text(encoding="ascii"))
+                child = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+            cancelled = self.mgr.cancel_task(tid)
+        finally:
+            self.mgr._cancel_events[tid].set()
+            thread.join(timeout=5)
+            if child is not None:
+                try:
+                    self.assertEqual(_winapi.WaitForSingleObject(child, 5000), _winapi.WAIT_OBJECT_0)
+                finally:
+                    _winapi.CloseHandle(child)
+            self.assertFalse(thread.is_alive(), "Dispatch worker did not exit after cancellation")
         self.assertEqual(cancelled, {"task_id": tid, "cancelled": True, "cancel_state": "done", "status": "cancelled"})
         self.assertFalse((self.root / "output").exists())
         self.assertIs(self.chat.call_args.kwargs["cancel_event"], self.mgr._cancel_events[tid])
