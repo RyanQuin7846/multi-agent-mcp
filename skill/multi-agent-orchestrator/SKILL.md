@@ -27,8 +27,13 @@ The user is the **Idea Leader** who sets direction; you (Gemini) are the team's 
    - **`scaffold` (building from scratch / cross-module refactoring)**: may create an isolated `worktree` and run in parallel with `medium` or an upgraded model as difficulty warrants. For complex tasks, first run 1 read-only alignment round written to the board, then write code.
    - **`converge` (fine-tuning parameters / curves / local feel on an existing frame)**: **no cold-start heavyweight dispatch**. Prefer reusing the original thread with `revise_task`; if only local parameter / angle / timing closure remains, the Team Lead or a lightweight model adjusts directly on the existing branch.
    - **No self-dispatch**: `MULTI_AGENT_HOST_CLIENT` (e.g. `gemini`/`claude`/`codex`/`local`) automatically hides the host worker and rejects self-dispatch; worker subprocesses inherit the disabled list to prevent recursion.
-   - **Dispatch by default (don't just do it yourself)**: whenever `multi-agent-dispatcher` is available and the task is a substantive deliverable (writing / changing code, fixing bugs, writing tests, architecture design, long-document review, academic writing, batch triage), **Gemini by default does not do it personally** but dispatches to the matching worker per the station table below. Gemini completes it directly only when the user explicitly names Gemini, for everyday Q&A / lightweight read-only checks of ≤2 steps, tiny config / single-line tweaks (including `converge` local parameter closure), Antigravity-exclusive tool tasks such as browser / image generation, or pure coordination and sign-off.
-   - **SAS-first; MAS is a conditional exception**: before dispatching, ask three questions: (a) can the same worker continue in the same thread via `revise_task` (keeps the prefix cache, avoids cold-starting a new session for small changes); (b) are subtasks' write domains mutually exclusive and aggregation light, so concurrency cuts tail latency; (c) are heterogeneous model / tool capabilities needed, or does a weak base need an independent fresh context to overcome early stopping. If all three are no, finish in a single context and do not dispatch multiple tasks.
+   - **Task Mode Decision Gate (choose the mode first, then decide whether to dispatch)**: check level 6 first, since it overrides the rest; otherwise take the first level that fits.
+     1) **Direct answer (Chatbot)**: Q&A, explanation, light checks → answer directly, no dispatch.
+     2) **Script-first**: deterministic flow seen ≥3 times, with stable I/O and a machine-checkable result → propose a script / `magent` subcommand; reuse it after user approval, no Agent.
+     3) **Default Recipe (Workflow)**: known steps matching R1–R4 in [references/recipes_and_modes.md](references/recipes_and_modes.md) → run the recipe; don't redesign the flow each time.
+     4) **Single Agent (SAS-first)**: path unknown but verifiable and reversible → one context or one Worker in the same thread (`revise_task` first). The Lead itself handles only tiny tweaks, `converge` closure, Antigravity-exclusive tools, coordination, or work the user assigns to Gemini.
+     5) **Multi-Agent (MAS)**: only for parallel work with mutually exclusive write domains, or a clear gain from independent context, heterogeneous views, or strong verification.
+     6) **Stop & Escalate (Human Gate)**: very low error tolerance with no rollback / verification, or extreme latency / cost sensitivity → warn the user or fall back to read-only analysis + human-confirmed execution.
    - **2-round stop-loss and delayed cleanup**: if engineering tests are all green for 2 consecutive rounds but the user is still unsatisfied, stop immediately and realign direction with the user or take over to close out. **Before the user confirms the experience / merge, `worktree_cleanup(force=true)` is forbidden** (this "2-round stop-loss" is the user-facing convergence cap; for the "2 revision rounds" of cross-review see `references/review_and_benchmark.md`).
 3. **Acceptance grading and no one-off pipelines**:
    - **Static checks (unit tests / still screenshots) ≠ dynamic / subjective experience acceptance**. For timelines, animation smoothness, or interaction feel, still screenshots only assist with pose; they must be backed by dynamic replay or frame-diff / trajectory data assertions, otherwise explicitly mark 「动态体验待用户确认」 and do not claim completion.
@@ -56,26 +61,21 @@ The single source of truth for station presets (`architect` / `implementer` / `r
 
 ---
 
-## 2. Mode A: Software Engineering Collaboration (five-step loop)
+## 2. Mode A: Software Engineering (R1–R3; steps, budgets, and exits in `references/recipes_and_modes.md`)
 
-1. **Freeze contract and board**: commit the baseline and `.agent/BOARD.md` (or `CONTRACT.md`) in the main repo, specifying interfaces, directory ownership, and objective acceptance commands (with `stage="scaffold"`, a read-only alignment round may run first).
-2. **Worktree-isolated dispatch**: after `worktree_create`, run `dispatch_task(..., wait_seconds=0, context_files=[...])` in parallel; the prompt contains goal / stage, the board and rejected ledger to read, edit boundaries, and acceptance criteria (DeepSeek reads `AGENTS.md` first when it exists).
-3. **Async collection and two-track re-check**: batch-wait with `check_task(task_ids=[...], wait_seconds=120)`; check for out-of-scope edits with `worktree_diff(..., summary_only=true)`; pass `--basetemp=.pytest_tmp` to Windows `pytest`; send high-risk modules to a heterogeneous `read-only` cross-check (format and evidence rules in `references/review_and_benchmark.md` §1).
-4. **Same-thread rework and interruption recovery**: substandard work must be revised in the original thread with `revise_task(task_id=..., feedback=...)` (at most 2 rounds, first line must summarize the disposition per ID); write newly rejected approaches to `.agent/rejected.md`. If an MCP restart leaves a task `interrupted`, first check that worktree's `git status` and on-disk outputs: continue with `revise_task` when there is a `session_id` and it can resume, otherwise re-dispatch (never blindly auto-rerun). Long task / experiment scripts must be re-runnable and persist results.
-5. **Integration and delayed cleanup**: summarize to the user and call `worktree_cleanup` only **after the user confirms the experience / merge**.
+1. **Freeze and dispatch**: commit the baseline and `.agent/BOARD.md` (interfaces, ownership, acceptance commands). For parallel writes, `worktree_create` first, then `dispatch_task(..., wait_seconds=0, context_files=[...])` with the Boundary Card (DeepSeek reads `AGENTS.md` first when it exists).
+2. **Collect and re-check**: run `worktree_diff(..., summary_only=true)` for out-of-scope edits and re-run acceptance (Windows `pytest`: `--basetemp=.pytest_tmp`). Rework in the original thread; write rejected approaches to `.agent/rejected.md`.
+3. **Interruption recovery**: if an MCP restart leaves a task `interrupted`, check the worktree's `git status` and on-disk outputs first; use `revise_task` if its `session_id` can resume, otherwise re-dispatch (never blindly auto-rerun). Long scripts must be re-runnable and persist results.
+4. **Delayed cleanup**: `worktree_cleanup` only **after the user confirms the experience / merge**.
 
----
+## 3. Mode B: Academic Writing / Scientific Plotting / Proposal Review (R3 or R4, no worktree)
 
-## 3. Mode B: Academic Writing / Scientific Plotting / Proposal Review (no worktree)
-
-1. **Style and fact contract**: specify genre, word count / layout, no-fabrication boundaries, and Skills to follow; mount past papers / sample figure libraries via `read_only_dirs`.
-2. **Lead drafting**: pick the best model / tier by consulting `check_benchmark(category=...)` and produce a first draft.
-3. **Heterogeneous red-team review**: send a `read-only` model from a different family to check "de-defensive writing / AI tone, data fidelity, figure font size ≥9pt and color-blind friendliness".
-4. **Same-thread convergence rework**: send it back to the lead author's original thread with `revise_task`.
+Freeze genre, length / layout, no-fabrication boundaries, and Skills; mount past papers / figures via `read_only_dirs`. Pick the lead author with `check_benchmark(category=...)`. A `read-only` reviewer from another model family checks defensive writing / AI tone, data fidelity, and figures (font ≥9pt, color-blind friendly); rework in the author's original thread.
 
 ---
 
 ## 4. References to Load on Demand
 
+- **Default recipes R1–R4, tactics vs. hard boundaries, and dated reference assumptions**: [references/recipes_and_modes.md](references/recipes_and_modes.md).
 - **Cross-review (L0/L1/L2 and evidence-based rebuttal), blind testing (`blind_benchmark`), and the Skill self-evolution loop**: [references/review_and_benchmark.md](references/review_and_benchmark.md).
 - **Board, rejected ledger, and pointer-dispatch templates**: [references/meeting_room_templates.md](references/meeting_room_templates.md). Guardrails for Colab remote GPU dispatch (external CLI compute, not a `worker`) are in its §6.

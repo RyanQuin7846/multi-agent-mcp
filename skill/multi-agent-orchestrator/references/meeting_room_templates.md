@@ -69,7 +69,15 @@ When dispatching, **pass only paths and incremental constraints; don't paste lar
 5. **验收证据**：逐项报告结论，每条已执行的验收附实际执行的完整命令与关键输出摘要（如退出码、通过数或失败断言）。未执行的项标明「未执行」并说明原因。命令和输出须来自实测，禁止伪造。若要求写入文件并在最终回复粘贴汇报全文，最终回复只含汇报正文：首字符必须是 `结论:`，禁止开场白、自我说明、客套收尾（见 §4.1）。
 6. **受阻交接与可复跑落盘**：长任务/实验脚本须保证**可复跑且中间结果落盘**（防 MCP 重启或额度波动丢失进度）。受阻时先在授权范围内尝试其他做法，继续完成和验证可独立推进的部分。向 Team Lead 交接已完成的产物路径与证据、受阻项和已尝试的路径，以及解阻所需的输入、权限或决定。需要接手时注明当前 task/worktree、接手方与下一步。
 7. **替换前确认**：外部证据表明需要替换原定交付物或验收标准时，向 Team Lead 提交证据、当前缺口和替代方案，由 Team Lead 先向用户确认。等待期间继续推进可独立完成的工作，禁止静默替换或按替代标准宣告完成。
+8. **边界卡（Boundary Card）**：
+   - 目标与验收（Goal & Acceptance）：<一句话交付物> | <验收命令或 [AC-n]>
+   - 自主范围（Autonomous Scope）：<可写路径>；步骤、顺序、排查战术可自主调整，偏离配方时写 1 行理由
+   - 禁止事项（Prohibitions）：<禁改路径 / 禁做动作>；不得自行修改验收标准、预算、沙箱等级、`AGENTS.md` 或 Skill
+   - 预算上限（Budget Cap）：<超时 / 返工轮次 ≤2 / Worker 数>
+   - 升级人工触发（Human Escalation Triggers）：<不可回滚操作 / 需越界 / 预算耗尽 / 同一验收换方案后仍失败>
 ```
+
+The **5-line Boundary Card** goes last because it changes per task (stable prefix convention). It summarizes items 2–4; keep details there and make sure the two agree. Recipe defaults for the budget line are in [recipes_and_modes.md](recipes_and_modes.md).
 
 ### `[AC-n]` Acceptance Numbering Example (dispatch / report)
 
@@ -233,7 +241,10 @@ Line-break hard rule (fix from 1220 user feedback): when a user reply uses a tem
 
 ## 5. Station Presets
 
-The four built-in stations are **suggested defaults and documentation conventions for a single dispatch**. The single source of truth is the code in `dispatcher/presets.py`, queried with `magent preset`. At this stage the **MCP tool schema is unchanged**: `dispatch_task` accepts no `role` parameter and presets are not expanded automatically; callers still pass `worker`, `sandbox_mode`, etc. explicitly. Sandbox and read-only constraints are not enforced by path-level code; they are only dispatch conventions.
+The four built-in stations are **defaults for a single dispatch**. The single source of truth is `dispatcher/presets.py`, queried with `magent preset`. `dispatch_task` accepts an optional `role` (`architect` / `implementer` / `reviewer` / `scout`); supply `worker` or `role`:
+
+- **Filled from the preset**: `role` supplies the worker, model, effort, and `sandbox_mode`. Explicit arguments take precedence, but `sandbox_mode` cannot exceed the role ceiling (`reviewer` / `scout`: `read-only`; `architect` / `implementer`: `workspace-write`).
+- **Not filled**: the preamble is not injected into the prompt. The authorized write paths in a prompt are a dispatch convention, not path-level enforcement.
 
 | Station | Default executor | Tier | Default `sandbox_mode` | Role |
 | --- | --- | --- | --- | --- |
@@ -243,7 +254,7 @@ The four built-in stations are **suggested defaults and documentation convention
 | `scout` | `deepseek` | S1 | `read-only` | Read-only search; reports relevant paths and evidence |
 
 - **Model and effort are not hard-coded here**: `magent preset show <role>` resolves them by the quota downgrade rules, so they change with quota state.
-- **`implementer` defaults to `workspace-write`**. If Windows needs `full-access` per item 5 of this Skill, the caller passes `sandbox_mode="full-access"` explicitly to `dispatch_task`; the preset itself never defaults to `full-access`.
+- **`implementer` defaults to `workspace-write`**. If Windows needs `full-access` per item 5 of this Skill, omit `role` and pass `worker` + `sandbox_mode="full-access"` explicitly; combining `role` with `full-access` exceeds the role ceiling and is rejected.
 - **`reviewer` bad-cop preamble**: assume the implementation is defective; report only provable problems (`file:line` or command output); mark unsupported ones `GUESS`; preferably use an executor from a different source than the `implementer`. The preamble is printed by `magent preset show reviewer`; the caller copies it to the end of the dispatch prompt; it is not auto-injected at this stage.
 - **Queries** (plain text, no side effects):
   - `magent preset list`: lists the four stations' executor, tier, and sandbox.
