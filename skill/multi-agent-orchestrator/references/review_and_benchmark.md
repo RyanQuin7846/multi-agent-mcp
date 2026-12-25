@@ -18,8 +18,8 @@ Follow this file when entering code / manuscript cross-review, blind comparison,
 
    **Review examples (ordered by impact; fill angle brackets with real evidence)**
 
-   - `[R-01][BLOCKER] <路径:行号> | Appending a record overwrote existing board content | <command actually run and output excerpt showing old content lost> | Re-run the original failing case after the fix.`
-   - `[R-02][MAJOR] <路径:行号> | Acceptance notes lack how to report unexecuted items | <corresponding contract entry and original doc text> | Add status and reason for unexecuted items.`
+   - `[R-01][BLOCKER] <path:line> | Appending a record overwrote existing board content | <command actually run and output excerpt showing old content lost> | Re-run the original failing case after the fix.`
+   - `[R-02][MAJOR] <path:line> | Acceptance notes lack how to report unexecuted items | <corresponding contract entry and original doc text> | Add status and reason for unexecuted items.`
    - **Safety boundaries listed separately**: <this round's applicable sandbox, permissions, file ownership, credential, and merge boundaries, plus verification evidence>.
 
 3. **Evidence-based rebuttal by the reviewee + delegated fake-checking**:

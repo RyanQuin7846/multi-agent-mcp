@@ -33,7 +33,7 @@ When starting multi-agent collaboration, aligning a complex design, or recording
 - [TeamLead][MMDD HH:MM] ...
 ```
 
-The Team Lead appends alignment history with `magent board append --owner TeamLead --text "<记录>"`; the Team Lead updates current status and next step.
+The Team Lead appends alignment history with `magent board append --owner TeamLead --text "<entry>"`; the Team Lead updates current status and next step.
 
 ---
 
@@ -60,21 +60,21 @@ When dispatching, **pass only paths and incremental constraints; don't paste lar
 **Stable prefix convention**: common rule items come first in a fixed order, with dynamic file pointers / this round's failure evidence appended. Never insert timestamps or other dynamic content at the head of the template, to raise prefix cache hits. Consistent with SAS-first: for small changes, continue the same thread with `revise_task` rather than opening a new session; review is triggered by risk (low risk: same-thread self-check + acceptance commands; only high risk gets heterogeneous read-only review).
 
 ```markdown
-1. **必读现场**：请先通过 `context_files` / `read_only_dirs` 挂载的主仓库绝对路径读取 `.agent/BOARD.md` 与 `.agent/rejected.md`（若 worktree 内不存在，切勿读相对路径），对齐「用户原话」与已否决项；区分「用户原话」与「Team Lead 假设」，动手前先核验假设。
-2. **任务目标**：<一句话交付物>。如使用 `stage`，填 `scaffold`（搭架子）或 `converge`（收敛微调），也可省略。
-   - 基线提交：`<commit>`；工作目录 / worktree：`<绝对路径>`。
-   - 唯一写者：`<角色或任务 ID>`；其他参与者只读或汇报增量。
-3. **修改边界**：仅允许修改 `<目录/文件>`，禁止越界；严禁在 `.pytest_tmp/` 编写一次性截图/媒体管线。
-4. **验收标准**：<客观命令>；若涉及动态手感/主观视觉体验，静态截图仅作位姿辅助，未做动态回放/实机试玩时须显式声明「动态体验待用户确认」。
-5. **验收证据**：逐项报告结论，每条已执行的验收附实际执行的完整命令与关键输出摘要（如退出码、通过数或失败断言）。未执行的项标明「未执行」并说明原因。命令和输出须来自实测，禁止伪造。若要求写入文件并在最终回复粘贴汇报全文，最终回复只含汇报正文：首字符必须是 `结论:`，禁止开场白、自我说明、客套收尾（见 §4.1）。
-6. **受阻交接与可复跑落盘**：长任务/实验脚本须保证**可复跑且中间结果落盘**（防 MCP 重启或额度波动丢失进度）。受阻时先在授权范围内尝试其他做法，继续完成和验证可独立推进的部分。向 Team Lead 交接已完成的产物路径与证据、受阻项和已尝试的路径，以及解阻所需的输入、权限或决定。需要接手时注明当前 task/worktree、接手方与下一步。
-7. **替换前确认**：外部证据表明需要替换原定交付物或验收标准时，向 Team Lead 提交证据、当前缺口和替代方案，由 Team Lead 先向用户确认。等待期间继续推进可独立完成的工作，禁止静默替换或按替代标准宣告完成。
-8. **边界卡（Boundary Card）**：
-   - 目标与验收（Goal & Acceptance）：<一句话交付物> | <验收命令或 [AC-n]>
-   - 自主范围（Autonomous Scope）：<可写路径>；步骤、顺序、排查战术可自主调整，偏离配方时写 1 行理由
-   - 禁止事项（Prohibitions）：<禁改路径 / 禁做动作>；不得自行修改验收标准、预算、沙箱等级、`AGENTS.md` 或 Skill
-   - 预算上限（Budget Cap）：<超时 / 返工轮次 ≤2 / Worker 数>
-   - 升级人工触发（Human Escalation Triggers）：<不可回滚操作 / 需越界 / 预算耗尽 / 同一验收换方案后仍失败>
+1. **Read the scene first**: read `.agent/BOARD.md` and `.agent/rejected.md` through the main repository's absolute paths mounted via `context_files` / `read_only_dirs` (if they don't exist inside the worktree, never read relative paths), and align with 「用户原话」 and the rejected items; distinguish 「用户原话」 from 「Team Lead 假设」, and verify hypotheses before acting.
+2. **Task goal**: <one-sentence deliverable>. If `stage` is used, fill in `scaffold` (build the skeleton) or `converge` (converge and fine-tune); it may also be omitted.
+   - Baseline commit: `<commit>`; working directory / worktree: `<absolute path>`.
+   - Sole writer: `<role or task ID>`; other participants only read or report deltas.
+3. **Modification boundary**: only `<directories/files>` may be modified, nothing outside them; writing one-off screenshot / media pipelines in `.pytest_tmp/` is strictly forbidden.
+4. **Acceptance criteria**: <objective commands>; where dynamic feel or subjective visual experience is involved, still screenshots only assist with pose, and without dynamic replay / real playtesting you must explicitly declare 「动态体验待用户确认」.
+5. **Acceptance evidence**: report a conclusion item by item; each executed check carries the full command actually run and a summary of key output (e.g. exit code, pass count, or failed assertion). Mark unexecuted items 「未执行」 and give the reason. Commands and output must come from real runs; fabrication is forbidden. If asked to write to a file and paste the full report in the final reply, the final reply contains only the report body: the first characters must be `结论:`, with no preamble, self-description, or polite sign-off (see §4.1).
+6. **Blocked handoff and rerunnable persistence**: long tasks / experiment scripts must be **rerunnable, with intermediate results written to disk** (so an MCP restart or quota fluctuation doesn't lose progress). When blocked, first try other approaches within the authorized scope, and keep completing and verifying the parts that can progress independently. Hand off to the Team Lead the completed artifact paths and evidence, the blocked items and paths already tried, and the input, permission, or decision needed to unblock. If a takeover is needed, state the current task/worktree, who takes over, and the next step.
+7. **Confirm before substituting**: when external evidence shows that the agreed deliverable or acceptance criteria need to be replaced, submit the evidence, current gap, and alternative to the Team Lead, who confirms with the user first. Keep advancing independently completable work while waiting; silently substituting or declaring completion against substitute criteria is forbidden.
+8. **Boundary Card**:
+   - Goal & Acceptance: <one-sentence deliverable> | <acceptance commands or [AC-n]>
+   - Autonomous Scope: <writable paths>; steps, order, and debugging tactics may be adjusted freely; write a 1-line reason when deviating from the recipe
+   - Prohibitions: <paths not to modify / actions not to take>; do not change acceptance criteria, budget, sandbox level, `AGENTS.md`, or a Skill on your own
+   - Budget Cap: <timeout / rework rounds ≤2 / number of Workers>
+   - Human Escalation Triggers: <irreversible operations / need to go out of scope / budget exhausted / the same acceptance still fails after changing approach>
 ```
 
 The **5-line Boundary Card** goes last because it changes per task (stable prefix convention). It summarizes items 2–4; keep details there and make sure the two agree. Recipe defaults for the budget line are in [recipes_and_modes.md](recipes_and_modes.md).
@@ -83,15 +83,15 @@ The **5-line Boundary Card** goes last because it changes per task (stable prefi
 
 When a dispatch passes `acceptance`, the server generates the `[AC-1]`..`[AC-n]` checklist in order and appends it to the end of the dispatch prompt. Without `acceptance`, keep the prose style of items 4 and 5 above; numbering is not required.
 
-Dispatch side (written into item 4, 「验收标准」):
+Dispatch side (written into item 4, "Acceptance criteria"):
 
 ```text
-4. 验收标准：
-   - [AC-1] `python -m unittest tests.test_skill_rules -v` → 期望 exit 0，全部通过
-   - [AC-2] `git status --porcelain` → 仅限授权范围
+4. Acceptance criteria:
+   - [AC-1] `python -m unittest tests.test_skill_rules -v` → expect exit 0, all passing
+   - [AC-2] `git status --porcelain` → authorized scope only
 ```
 
-Worker report side (written into item 5, 「验收证据」, citing each number):
+Worker report side (item 5, "Acceptance evidence", reported in the `验收证据:` field, citing each number):
 
 ```text
 验收证据:
@@ -116,10 +116,10 @@ Worker report side (written into item 5, 「验收证据」, citing each number)
 ### Team Lead Sign-off Record Template
 
 ```markdown
-- 任务 / worktree：<任务 ID 与绝对路径>；基线提交：`<commit>`。
-- 验收命令：`<实际执行的完整命令>`；退出码：<实际退出码>；关键输出：<通过数、失败断言或输出摘录>。
-- 实际 worktree diff：<核对方式与变更文件、关键差异；含未跟踪文件>；范围核对：<符合 / 越界及处理>。
-- 签收结论：<通过 / 未通过 / 受阻及下一步>；未执行的检查注明原因。
+- Task / worktree: <task ID and absolute path>; baseline commit: `<commit>`.
+- Acceptance command: `<full command actually run>`; exit code: <actual exit code>; key output: <pass count, failed assertion, or output excerpt>.
+- Actual worktree diff: <how it was checked, changed files, key differences; include untracked files>; scope check: <within scope / out of scope and how handled>.
+- Sign-off verdict: <passed / failed / blocked and next step>; give the reason for any check not executed.
 ```
 
 ### Rework Feedback Example
@@ -127,12 +127,12 @@ Worker report side (written into item 5, 「验收证据」, citing each number)
 After the previous round ends, send incremental feedback in the original task thread with `revise_task`, following the [cross-review and evidence-based rebuttal protocol](review_and_benchmark.md). Fill the angle brackets with this round's actual information.
 
 ```markdown
-- 原目标：初始化协作白板，并让追加命令把新记录写在末尾。
-- 本轮改动点：修复白板末行无换行时新记录与旧行粘连的问题。
-- 审阅 ID：[R-01][BLOCKER]
-- 原失败证据：`<审阅方实际执行的命令>` → <退出码与显示新旧记录粘连的输出片段>。
-- 复验命令：`python -m unittest tests.test_magent_cli -v`
-- 回复要求：首行按 ID 给出 `ACCEPT(改动位置)`、`PARTIAL(采纳部分与理由)` 或 `REJECT(可核查证据)`。正文附实际复验命令和关键输出，未执行则注明原因。涉及替换交付物或验收标准时，沿用派单模板的替换前确认条款。
+- Original goal: initialize the shared board and make the append command write new records at the end.
+- This round's change: fix new records sticking to the old line when the board's last line has no newline.
+- Review ID: [R-01][BLOCKER]
+- Original failure evidence: `<command the reviewer actually ran>` → <exit code and output excerpt showing the old and new records stuck together>.
+- Re-verification command: `python -m unittest tests.test_magent_cli -v`
+- Reply requirements: on the first line, give per ID `ACCEPT(change location)`, `PARTIAL(adopted part and reason)`, or `REJECT(checkable evidence)`. The body includes the actual re-verification command and key output; if unexecuted, give the reason. When replacing a deliverable or acceptance criteria is involved, the dispatch template's confirm-before-substituting clause applies.
 ```
 
 ### Staged Delivery Example
@@ -270,19 +270,19 @@ The four built-in stations are **defaults for a single dispatch**. The single so
 Colab is external CLI compute (`google-colab-cli`), **not** a `worker` of `dispatch_task`. Chain: Lead → dispatch `codex` / `claude` → Worker calls the local `colab` CLI as needed. Only when a task truly needs a remote GPU, merge the block below into the dispatch prompt:
 
 ```text
-【Colab 远程算力护栏】
-1. 先本地用 CPU / 小数据跑通单测，再上远程。
-2. 默认 `--gpu T4`（本机实测 1.32 CU/hr）；L4/A100/H100 烧速未在本机实测，申请 A100/H100 前须人工确认。同一任务失败最多重试 2 次。
-3. 单脚本、无产物回传：`colab run --gpu T4 --timeout 600 job.py`
-4. 需上传数据 / 拉回产物：
+[Colab remote compute guardrails]
+1. Get the unit tests passing locally with CPU / small data before going remote.
+2. Default to `--gpu T4` (measured on this machine at 1.32 CU/hr); L4/A100/H100 burn rates have not been measured on this machine, and requesting A100/H100 needs human confirmation first. Retry a failed task at most 2 times.
+3. Single script, no artifacts to bring back: `colab run --gpu T4 --timeout 600 job.py`
+4. When uploading data / pulling back artifacts:
    `colab new -s <name> --gpu T4` → `colab upload -s <name> <LOCAL> <REMOTE>` → `colab exec -s <name> --timeout 0 -f job.py` → `colab download -s <name> <REMOTE> <LOCAL>` → `colab stop -s <name>`
-   多会话时各步必带 `-s <name>`。
-5. `run` / `exec` 默认连续 30 秒无输出即超时；`run` 超时后直接释放实例，要取远端产物须加 `--keep`，再 `download`，取完 `stop`。
-6. Windows：`exec -f` 读含中文的 `.py` 建议设 `PYTHONUTF8=1`。官方 README 仅标注正式支持 Linux/macOS；本机 Windows 实测 `new/status/usage/exec -f/stop/sessions` 可跑通，关键长任务仍需留意。
-7. `colab drivemount` 需人在场交互，禁止无人值守自动调用。
-8. 强制收尾（成功或失败都做）：结束前跑 `colab sessions` 与 `colab usage`，确认 `Active assignments: 0`，并在验收证据中附输出；有残留先 `stop` 再复查。
-9. 沙箱 / 审批禁止执行 `colab` 时：停在本地验证完毕，汇报中给出用户可直接执行的精确命令（含收尾命令），并标「未执行」。
-10. 禁止：`dispatch_task` 填 `worker="colab"`；在 Colab 长期托管 WebUI / 常驻服务（违背 multi-agent-mcp 架构边界）；`--keep` 后不复查残留。
+   With multiple sessions, every step must carry `-s <name>`.
+5. `run` / `exec` time out by default after 30 consecutive seconds without output; `run` releases the instance right after a timeout, so to fetch remote artifacts add `--keep`, then `download`, then `stop`.
+6. Windows: when `exec -f` reads a `.py` containing Chinese, setting `PYTHONUTF8=1` is recommended. The official README only lists Linux/macOS as formally supported; on this machine's Windows, `new/status/usage/exec -f/stop/sessions` were tested and work, but still watch critical long tasks.
+7. `colab drivemount` needs a person present to interact; unattended automatic calls are forbidden.
+8. Mandatory teardown (on success or failure): before finishing, run `colab sessions` and `colab usage`, confirm `Active assignments: 0`, and attach the output to the acceptance evidence; if anything is left over, `stop` it first and check again.
+9. When the sandbox / approvals forbid running `colab`: stop once local verification is done, give in the report the exact commands the user can run directly (including teardown commands), and mark them 「未执行」.
+10. Forbidden: setting `worker="colab"` in `dispatch_task`; hosting a WebUI / long-running service on Colab long term (violates the multi-agent-mcp architecture boundary); not checking for leftovers after `--keep`.
 ```
 
 Lead-side check: the `Colab` balance and burn-rate alerts are visible at the bottom of the Monitor's Gemini card.

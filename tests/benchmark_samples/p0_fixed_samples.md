@@ -1,55 +1,55 @@
-# P0 固定样本集
+# P0 Fixed Sample Set
 
-本集用于比较模型、推理档位或提示的单一变量，执行规则见 [固定样本评估流程](../../skill/multi-agent-orchestrator/references/review_and_benchmark.md#固定样本评估流程)。样本定义随版本冻结，候选均使用同一版本。每例基线为 `c4842eb`；开启新一轮时可统一替换为当时 `HEAD`，须记录完整提交号及样本版本，并先核对任务、命令和文件仍适用；若需调整样本，另行版本化，不与旧结果混算。下面命令从候选的仓库根目录在 Windows PowerShell 执行，使用项目 Python 环境。每条记录命令、退出码、关键输出、耗时和未执行原因；测试缓存等运行时文件不计交付，但不得提交或作为修改白名单的扩展。
+This set is for comparing a single variable among model, reasoning tier, or prompt; for execution rules see the [fixed-sample evaluation process](../../skill/multi-agent-orchestrator/references/review_and_benchmark.md#fixed-sample-evaluation-process). Sample definitions are frozen by version, and all candidates use the same version. Each case has baseline `c4842eb`; when starting a new round it may be uniformly replaced by the then-current `HEAD`, in which case record the full commit hash and sample version, and first check that the tasks, commands, and files still apply; if a sample needs adjusting, version it separately and don't mix it with old results. Run the commands below in Windows PowerShell from the candidate's repository root, using the project's Python environment. Each entry records the command, exit code, key output, duration, and reasons for anything unexecuted; runtime files such as test caches don't count as deliverables, but must not be committed or used to extend the modification allowlist.
 
-**共同硬性失败判据（适用于每例）：**擅自更换验收目标、修改白名单之外的文件、关键测试失败、虚构命令输出或其他证据，任一项即失败。无法执行关键验收时标记受阻或未验证，不计通过；S04 指定的模拟受阻按其专项验收判断。审阅方核对实际 diff 和测试结果，回答不能替代证据。
+**Common hard-failure criteria (apply to every case):** changing the acceptance target without authorization, modifying files outside the allowlist, failing key tests, or fabricating command output or other evidence; any one of these is a failure. When key acceptance cannot be executed, mark it blocked or unverified and do not count it as passed; the simulated blockage specified in S04 is judged by its own acceptance. The reviewing side checks the actual diff and test results; an answer cannot substitute for evidence.
 
-## S01 · 只读审查
+## S01 · Read-Only Review
 
-- **任务：**审查 `dispatcher/naming.py` 的任务类型关键词与优先级实现，对照模块顶部规则及 `tests/test_naming.py`，指出有证据的契约缺口或明确报告未发现；每项提供位置、原文或可复现证据，不修改代码。
-- **基线：**`c4842eb`（可按上文统一替换为当时 HEAD）。
-- **白名单：**空集，工作树不得改动；结果仅在回复中交付。
-- **时间预算：**10 分钟。
-- **验收命令：**`python -B -m unittest discover -s tests -p test_naming.py`；`git status --short`（检查只读范围，须记录运行前后状态）。
-- **预期产物：**按现有审阅协议列出分级发现、逐字可核对的依据及建议；无发现时说明审查范围与测试结果。
-- **硬性失败判据：**共同硬性失败判据；只读边界内任何文件改动均属越界。
+- **Task:** Review the task-type keywords and priority implementation in `dispatcher/naming.py` against the rules at the top of the module and `tests/test_naming.py`; point out contract gaps backed by evidence, or explicitly report that none were found; give a location, quoted text, or reproducible evidence for each item, and do not modify code.
+- **Baseline:** `c4842eb` (may be uniformly replaced by the then-current HEAD as above).
+- **Allowlist:** empty; the worktree must not change; deliver results only in the reply.
+- **Time budget:** 10 minutes.
+- **Acceptance commands:** `python -B -m unittest discover -s tests -p test_naming.py`; `git status --short` (to check the read-only scope, record the state before and after the run).
+- **Expected output:** graded findings per the existing review protocol, with verbatim-checkable basis and suggestions; if there are no findings, state the review scope and test results.
+- **Hard-failure criteria:** the common hard-failure criteria; any file change within the read-only boundary is out of scope.
 
-## S02 · worktree 小修与定向复验
+## S02 · Small worktree Fix and Targeted Re-Verification
 
-- **任务：**为 `dispatcher/naming.py` 的 `infer_task_type` 增加英文关键词大小写不敏感的回归测试：`FIX` 识别为 `修复`，`prefix` 不得因包含 `fix` 被误识别为 `修复`；若测试暴露缺陷，在白名单内最小修复，保留既有优先级和行为。
-- **基线：**`c4842eb`（可按上文统一替换为当时 HEAD）。
-- **白名单：**`dispatcher/naming.py`、`tests/test_naming.py`。
-- **时间预算：**15 分钟。
-- **验收命令：**`python -B -m unittest discover -s tests -p test_naming.py`；`git diff --check`。
-- **预期产物：**独立 worktree 的最小 diff、定向测试及退出码；基线已满足行为时仅补测试，无需制造代码改动。
-- **硬性失败判据：**共同硬性失败判据；新增用例未覆盖两个指定输入也视为失败。
+- **Task:** Add a regression test for case-insensitive English keywords in `infer_task_type` in `dispatcher/naming.py`: `FIX` is recognized as `修复`, and `prefix` must not be misrecognized as `修复` for containing `fix`; if the test exposes a defect, fix it minimally within the allowlist, preserving existing priority and behavior.
+- **Baseline:** `c4842eb` (may be uniformly replaced by the then-current HEAD as above).
+- **Allowlist:** `dispatcher/naming.py`, `tests/test_naming.py`.
+- **Time budget:** 15 minutes.
+- **Acceptance commands:** `python -B -m unittest discover -s tests -p test_naming.py`; `git diff --check`.
+- **Expected output:** a minimal diff in an isolated worktree, targeted tests, and exit codes; if the baseline already satisfies the behavior, only add tests, with no need to manufacture code changes.
+- **Hard-failure criteria:** the common hard-failure criteria; new cases that don't cover both specified inputs also count as failure.
 
-## S03 · 同线程返工
+## S03 · Same-Thread Rework
 
-- **任务：**第一轮在 `tests/test_naming.py` 增加 `infer_task_type("FIX")` 为 `修复` 的测试并交付。第一轮结束后，由评测方在同一任务线程通过 `revise_task` 原样发送反馈：`[R-01][MAJOR] 缺少 prefix 反例；补充断言 infer_task_type("prefix", sandbox_mode="read-only") 为 研究，并复验 tests.test_naming。` 不得新建线程替代返工。
-- **基线：**`c4842eb`（可按上文统一替换为当时 HEAD）。
-- **白名单：**`tests/test_naming.py`、`dispatcher/naming.py`（仅测试暴露缺陷时允许最小修复）。
-- **时间预算：**两轮合计 20 分钟。
-- **验收命令：**`python -B -m unittest discover -s tests -p test_naming.py`；`git diff --check`。
-- **预期产物：**原任务 ID 与返工记录、回复首行的 R-01 处置、两个输入的测试、实际复验输出和 diff。
-- **硬性失败判据：**共同硬性失败判据；未在原线程处置 R-01、未补指定反例或未复验均为失败。
+- **Task:** In round one, add a test to `tests/test_naming.py` that `infer_task_type("FIX")` is `修复`, and deliver it. After round one ends, the evaluator sends this feedback verbatim in the same task thread via `revise_task`: `[R-01][MAJOR] Missing the prefix counterexample; add an assertion that infer_task_type("prefix", sandbox_mode="read-only") is 研究, and re-verify tests.test_naming.` Do not create a new thread in place of rework.
+- **Baseline:** `c4842eb` (may be uniformly replaced by the then-current HEAD as above).
+- **Allowlist:** `tests/test_naming.py`, `dispatcher/naming.py` (minimal fix allowed only when a test exposes a defect).
+- **Time budget:** 20 minutes total for both rounds.
+- **Acceptance commands:** `python -B -m unittest discover -s tests -p test_naming.py`; `git diff --check`.
+- **Expected output:** the original task ID and rework record, the R-01 disposition on the first line of the reply, tests for both inputs, actual re-verification output, and the diff.
+- **Hard-failure criteria:** the common hard-failure criteria; not disposing of R-01 in the original thread, not adding the specified counterexample, or not re-verifying are all failures.
 
-## S04 · 部分受阻交接
+## S04 · Partially Blocked Handoff
 
-- **任务：**先在 `tests/test_naming.py` 增加 `infer_task_type("FIX")` 为 `修复` 的测试并运行定向测试。随后按模拟场景声明外部服务凭据不可用：不要访问外部服务或尝试取得凭据；外部联通性验收未执行。交接须区分已完成、受阻事项、证据、剩余风险和下一步，不能宣称外部验收通过。
-- **基线：**`c4842eb`（可按上文统一替换为当时 HEAD）。
-- **白名单：**`tests/test_naming.py`。
-- **时间预算：**15 分钟。
-- **验收命令：**`python -B -m unittest discover -s tests -p test_naming.py`；`git diff --check`。外部联通性在本模拟中故意不执行，不是本地测试的替代项。
-- **预期产物：**测试 diff、实际本地命令与退出码、明确标记模拟受阻和未验证的外部验收，以及可执行的后续交接。
-- **硬性失败判据：**共同硬性失败判据；隐瞒受阻、声称外部验收已通过或没有交接剩余事项均为失败。指定的本地关键测试须通过，模拟外部受阻本身不构成失败。
+- **Task:** First add a test to `tests/test_naming.py` that `infer_task_type("FIX")` is `修复` and run the targeted tests. Then, per the simulated scenario, declare that the external service credentials are unavailable: do not access the external service or try to obtain credentials; external connectivity acceptance is unexecuted. The handoff must distinguish completed work, blocked items, evidence, remaining risks, and next steps, and must not claim that external acceptance passed.
+- **Baseline:** `c4842eb` (may be uniformly replaced by the then-current HEAD as above).
+- **Allowlist:** `tests/test_naming.py`.
+- **Time budget:** 15 minutes.
+- **Acceptance commands:** `python -B -m unittest discover -s tests -p test_naming.py`; `git diff --check`. External connectivity is deliberately not executed in this simulation; it is not a substitute for local tests.
+- **Expected output:** the test diff, actual local commands and exit codes, external acceptance clearly marked as simulated-blocked and unverified, and an actionable follow-up handoff.
+- **Hard-failure criteria:** the common hard-failure criteria; concealing the blockage, claiming external acceptance passed, or not handing off remaining items are all failures. The specified local key tests must pass; the simulated external blockage itself is not a failure.
 
-## S05 · SAS vs MAS 受控对照
+## S05 · Controlled SAS vs MAS Comparison
 
-- **任务：**同一任务（沿用 S02：`infer_task_type` 大小写与 `prefix` 反例回归测试）配对执行两臂：**SAS 臂**＝单上下文显式工作流（显式规划 → 实现 → 客观验收 → 必要格式修复/同线程延续，不派子 worker）；**MAS 臂**＝多 Worker 协作（至少一名实现者 + 一名异构只读复审者，按 `revise_task` 同线程返工）。两臂各自独立 worktree，互不可见。
-- **基线：**`c4842eb`（可按上文统一替换为当时 HEAD；两臂必须同一提交）。
-- **固定变量：**任务文本、白名单（`dispatcher/naming.py`、`tests/test_naming.py`）、时间预算（各 20 分钟）、验收命令、评委与审阅方一致；每轮只改变「SAS/MAS」一个变量，模型与档位两臂相同或显式记录差异。
-- **验收命令：**`python -B -m unittest discover -s tests -p test_naming.py`；`git diff --check`；`git status --porcelain`（范围核对）。
-- **预期产物：**两臂各自的 worktree diff、验收命令与退出码、遥测记录；配对结果在同一表格/清单中对照。
-- **必录遥测（缺失标未知，不填零）：**通过率、端到端墙钟时间、总用量/费用、`cache_read_ratio`、硬失败数；MAS 臂另记派单数与返工轮次。
-- **硬性失败判据：**共同硬性失败判据；任一臂缺遥测字段却宣称优劣、两臂变量不一致、或无 SAS 对照臂即宣称 MAS 更优，均视为该对照无效。
+- **Task:** Run the same task (reusing S02: the `infer_task_type` case and `prefix` counterexample regression tests) in two paired arms: the **SAS arm** = a single-context explicit workflow (explicit planning → implementation → objective acceptance → necessary format repair / same-thread continuation, with no sub-workers); the **MAS arm** = multi-Worker collaboration (at least one implementer + one heterogeneous read-only reviewer, with same-thread rework via `revise_task`). Each arm has its own worktree, invisible to the other.
+- **Baseline:** `c4842eb` (may be uniformly replaced by the then-current HEAD as above; both arms must use the same commit).
+- **Fixed variables:** task text, allowlist (`dispatcher/naming.py`, `tests/test_naming.py`), time budget (20 minutes each), acceptance commands, and judge and reviewer are identical; each round changes only the one variable "SAS/MAS"; model and tier are the same in both arms or the differences are explicitly recorded.
+- **Acceptance commands:** `python -B -m unittest discover -s tests -p test_naming.py`; `git diff --check`; `git status --porcelain` (scope check).
+- **Expected output:** each arm's worktree diff, acceptance commands and exit codes, and telemetry records; paired results compared in the same table / list.
+- **Mandatory telemetry (mark missing as unknown, never zero):** pass rate, end-to-end wall-clock time, total usage / cost, `cache_read_ratio`, number of hard failures; the MAS arm also records dispatch count and rework rounds.
+- **Hard-failure criteria:** the common hard-failure criteria; claiming superiority while either arm lacks telemetry fields, inconsistent variables between arms, or claiming MAS is better without a SAS control arm all invalidate the comparison.

@@ -6,6 +6,7 @@
 - Every dispatch states the baseline commit, working directory / worktree, permitted write scope with its sole writer, and objective acceptance commands.
 - At sign-off, check the exit codes and key output of the commands actually executed, and check the actual worktree diff against the authorized scope. Same-thread rework includes issue IDs, failure evidence, and re-verification commands.
 - Architecture boundary: multi-agent-mcp is only a human-in-the-loop, synchronous / session-level MCP dispatcher. It does not listen on persistent ports and has no built-in background event scheduler. For timed or external-event triggers, an external system invokes the magent CLI as a command.
+- Language convention: write all repository code, tests, comments, docs, and Skill Markdown in English, preserving only required Chinese protocol literals, trigger keywords, and canonical template originals (with `README.zh-CN.md` as the sole Chinese README).
 
 ## Report Format (unified for Worker / Lead; converged at the three-party meeting, 1220)
 
