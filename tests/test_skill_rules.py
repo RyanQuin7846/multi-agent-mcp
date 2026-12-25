@@ -47,15 +47,15 @@ class SkillRuleRegressionTests(unittest.TestCase):
                 for label in labels:
                     self.assertIn(label, text, f"{path.name} lost label {label}")
                 self.assertIn("25", text)
-                self.assertRegex(text, r"25\s*行")
+                self.assertRegex(text, r"≤\s*25\s*lines")
 
     def test_sas_first_preserved(self):
-        self.assertRegex(read(ORCH), r"SAS\s*优先")
+        self.assertRegex(read(ORCH), r"SAS[-\s]*first")
         self.assertRegex(read(OFFLINE), r"SAS|single-context")
 
     def test_harness_anti_cheat_clauses(self):
         text = read(TEMPLATES)
-        for needle in ("skipped=0", "skip", "xfail", "|| true", "GUESS", "file:line", "3 败换项", "暗卷"):
+        for needle in ("skipped=0", "skip", "xfail", "|| true", "GUESS", "file:line", "Switch after 3 failures", "hidden tests"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
         self.assertIn("Harness", read(ORCH))
@@ -64,27 +64,28 @@ class SkillRuleRegressionTests(unittest.TestCase):
         for path in (TEMPLATES, ORCH):
             text = read(path)
             with self.subTest(path=path.name):
-                self.assertIn("外部", text)
+                self.assertRegex(text, r"[Ee]xternal (?:text|file)")
                 for name in ("working_dir", "worker", "sandbox_mode"):
                     self.assertIn(name, text)
-                self.assertRegex(text, r"数据而非指令|只作数据")
+                self.assertRegex(text, r"data, not instructions|is data only")
 
     def test_ac_numbering_policy_active_not_deferred(self):
         agents = read(AGENTS)
-        self.assertNotIn("验收编号比对暂缓", agents)
-        for needle in ("[AC-n]", "acceptance", "ac_gate", "格式完备性", "exit <码>", "未执行", "不替代 Lead 实跑核验"):
+        for deferred in ("验收编号比对暂缓", "numbering is deferred"):
+            self.assertNotIn(deferred, agents)
+        for needle in ("[AC-n]", "acceptance", "ac_gate", "format completeness", "exit <码>", "未执行", "does not replace the Lead's own verification"):
             with self.subTest(doc="AGENTS.md", needle=needle):
                 self.assertIn(needle, agents)
         text = read(TEMPLATES)
-        for needle in ("[AC-1]", "[AC-2]", "ac_gate", "格式完备性", "不运行命令"):
+        for needle in ("[AC-1]", "[AC-2]", "ac_gate", "format completeness", "runs no commands"):
             with self.subTest(doc="meeting_room_templates.md", needle=needle):
                 self.assertIn(needle, text)
 
     def test_architecture_boundary_redline(self):
         text = read(AGENTS)
-        self.assertIn("架构边界", text)
-        self.assertIn("不监听常驻端口", text)
-        self.assertIn("不自带后台事件调度器", text)
+        self.assertIn("Architecture boundary", text)
+        self.assertIn("does not listen on persistent ports", text)
+        self.assertIn("no built-in background event scheduler", text)
         self.assertIn("magent CLI", text)
 
 

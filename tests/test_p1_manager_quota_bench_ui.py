@@ -105,19 +105,19 @@ console.log(JSON.stringify({
         self.assertEqual(self.samples["short"][:2], [54, 46])
         self.assertAlmostEqual(self.samples["week"][0], 300 / 7)
         self.assertAlmostEqual(self.samples["week"][1], 400 / 7)
-        self.assertEqual(self.samples["custom"][:3], [25, 75, "已过 1小时30分 / 2小时"])
+        self.assertEqual(self.samples["custom"][:3], [25, 75, "Elapsed 1h30m / 2h"])
         self.assertEqual(self.samples["fallback"][:2], [50, 50])
 
     def test_bounds_and_missing_reset(self) -> None:
-        self.assertEqual(self.samples["expired"][:3], [0, 100, "第 7 天 / 共 7 天"])
+        self.assertEqual(self.samples["expired"][:3], [0, 100, "Day 7 of 7"])
         self.assertEqual(self.samples["future"][:2], [100, 0])
         self.assertEqual(self.samples["invalid"], [None] * 3)
 
     def test_elapsed_labels(self) -> None:
-        self.assertEqual(self.samples["short"][3], "时间参考线：剩余时间 54%（已过 2小时18分 / 5小时）")
-        self.assertEqual(self.samples["early"][2], "已过 45分钟 / 5小时")
-        self.assertEqual(self.samples["start"][2], "已过 <1分钟 / 5小时")
-        self.assertEqual(self.samples["week"][2], "第 5 天 / 共 7 天")
+        self.assertEqual(self.samples["short"][3], "Time marker: 54% time left (Elapsed 2h18m / 5h)")
+        self.assertEqual(self.samples["early"][2], "Elapsed 45m / 5h")
+        self.assertEqual(self.samples["start"][2], "Elapsed <1m / 5h")
+        self.assertEqual(self.samples["week"][2], "Day 5 of 7")
 
     def test_compact_windows(self) -> None:
         for theme, row in zip(("gemini", "codex", "claude"), self.samples["rows"], strict=True):
@@ -125,15 +125,15 @@ console.log(JSON.stringify({
                 self.assertEqual(row.count('class="bar-track mini-track"'), 2)
                 self.assertEqual(row.count(f'class="bar-time-marker accent-{theme}"'), 2)
                 title = row.split('title="', 1)[1].split('"', 1)[0]
-                self.assertEqual(title.count("时间参考线"), 2)
+                self.assertEqual(title.count("Time marker"), 2)
                 short, week = row.split('class="mini-window"')[1:]
                 self.assertIn('class="mini-period">5h</span>', short)
                 self.assertIn('16%</strong><span class="mini-reset">2h42m', short)
-                self.assertIn('偏低', short)
+                self.assertIn('Low', short)
                 self.assertIn('left:54.00%', short)
                 self.assertIn('class="mini-period">7d</span>', week)
                 self.assertIn('8%</strong><span class="mini-reset">2d3h', week)
-                self.assertIn('紧张', week)
+                self.assertIn('Critical', week)
                 self.assertIn('left:30.36%', week)
         for key in ("noWeek", "unavailable"):
             self.assertNotIn("7d", self.samples[key])
@@ -310,7 +310,7 @@ class TestDispatchPreflight(unittest.TestCase):
         for args in (dict(read_only_dirs=[ref.as_posix()]), dict(context_files=[str(doc)])):
             self.assertNotIn("preflight_warnings", self.dispatch(**args))
             result = self.dispatch(sandbox_mode="full-access", **args)
-            self.assertIn("提示词只读非硬隔离，建议改用副本", result["preflight_warnings"][0])
+            self.assertIn("Read-only prompt instructions cannot enforce isolation. Use a copy", result["preflight_warnings"][0])
 
 
 class TestReadOnlyDirs(unittest.TestCase):
@@ -891,7 +891,7 @@ console.log(JSON.stringify({
         out = json.loads(proc.stdout)
         self.assertEqual(out["hidden"], [True, True, False, False, False, False, False])
         self.assertEqual(out["mixed"], "B")
-        self.assertIn("未检测到已登录", out["none"])
+        self.assertIn("No signed-in CLI or API key detected", out["none"])
         self.assertEqual(ts.count("${renderProviderList(["), 2)
 
 

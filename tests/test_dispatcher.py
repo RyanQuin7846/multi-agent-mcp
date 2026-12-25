@@ -806,7 +806,7 @@ srv.run_stdio()
         h_codex_turn = server_mod._humanize_log_line(
             '[out] {"type":"turn.completed","usage":{"input_tokens":52017,"output_tokens":170}}'
         )
-        self.assertIn("本轮完成", h_codex_turn)
+        self.assertIn("Turn completed", h_codex_turn)
         self.assertIn("52,017", h_codex_turn)
 
         h_codex_msg = server_mod._humanize_log_line(
@@ -853,8 +853,8 @@ srv.run_stdio()
         self.assertEqual(sc["output"], "## Summary\nMean length is 21.4 words.")
         self.assertEqual(sc["prompt"], "Compute sentence length stats")
         self.assertEqual(sc["files_touched"], ["scripts/stylometry.py"])
-        self.assertEqual(sc["formatted_logs"][0], "开始思考与执行")
-        self.assertIn("本轮完成", sc["formatted_logs"][1])
+        self.assertEqual(sc["formatted_logs"][0], "Thinking & executing")
+        self.assertIn("Turn completed", sc["formatted_logs"][1])
 
     def test_quota_guard_warning_and_auto_downgrade(self) -> None:
         fake_quotas = {

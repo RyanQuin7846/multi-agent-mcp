@@ -1,62 +1,62 @@
-# 交叉审阅、盲测选型与 Skill 自进化协议 (`references/review_and_benchmark.md`)
+# Cross-Review, Blind-Test Selection, and Skill Self-Evolution Protocol (`references/review_and_benchmark.md`)
 
-当进入代码/文稿交叉审阅、盲测对比或任务后 Skill 复盘时，按本文件执行。
-
----
-
-## 一、交叉审阅与有据反驳协议（适用模式 A / B）
-
-1. **分级触发门禁（防官僚化）**：
-   - **L0（免互审）**：单文件小改、格式化、一次性脚本 → 直接单测/自检过关。
-   - **L1（按风险触发的单轮轻互审）**：常规低风险小修优先同线程自检 + 客观验收命令，不默认异构互审；核心架构、安全/权限、跨模块高风险改动、对外事实声明或需独立举证时，启用异构 `read-only` 审 1 轮 + 同线程 `revise_task` 处置，验收通过即止，不强制开第 2 轮复核。
-   - **L2（双轮强互审）**：核心架构/安全/防数据泄露、论文主稿/终审、多模块复杂集成 → 启用完整双轮互审、原线程复核与分歧裁决。
-
-2. **审阅方分级 + 举证硬门槛**：
-   - 保持 `sandbox_mode="read-only"`，直接返回 ≤1200 字结构化正文（不落盘）；每条格式：`[ID][BLOCKER|MAJOR|MINOR] 位置 | 问题 | 依据 | 建议`。
-   - `BLOCKER / MAJOR` 必须附可逐字校验依据（可复制命令+输出片段 / `路径:行号`+引号原文 / 契约或源数据条目）；无依据一律降为 `MINOR` 且不进入 `feedback`。
-   - **软件 `BLOCKER`**：契约破坏、测试失败、越界修改、安全问题；**写作/绘图 `BLOCKER / MAJOR`**：数据不符、编造、公式符号错误、图字号 `<9pt` 或缺单位/图例遮挡/非色盲配色、逻辑断层或防御性写作（须引原文句并附缺失前提或通过 `read_only_dirs` 挂载的 Skill 条款号）。
-
-   **审阅示例（按影响排序，尖括号处填实际证据）**
-
-   - `[R-01][BLOCKER] <路径:行号> | 追加记录覆盖了既有白板内容 | <实际执行的命令与显示旧内容丢失的输出片段> | 修复后复验原失败用例。`
-   - `[R-02][MAJOR] <路径:行号> | 验收说明缺少未执行项的报告方式 | <对应契约条目与文档原文> | 补充未执行项的状态与原因。`
-   - **安全边界单列**：<本轮适用的沙箱、权限、文件所有权、凭证和合并边界，以及核对证据>。
-
-3. **被审阅方有据反驳 + 查假下放**：
-   - `revise_task` 强制要求作者在**回复首行**给出逐 ID 处置汇总（防 `check_task` 截断），对每个 `BLOCKER / MAJOR` 明确表态 `ACCEPT(改动位置/引文)`、`PARTIAL(采纳部分+理由)` 或 `REJECT(测试/契约/源数据/反例证据)`，禁止盲从；`MINOR` 可不答。
-   - **防伪证据与盲从**：Team Lead 仅对 1 条最关键 `BLOCKER` 做 O(1) 抽验，其余引文真伪由作者在反驳中核验——一旦实锤审阅方伪造引用，整份报告作废并换审阅方。代码核对 `worktree_diff`、写作/绘图核对 `ACCEPT` 附带的改动后原文/图位置，声称 `ACCEPT` 而无实际改动即判盲从。
-
-4. **复验、裁决与收敛上限**：
-   - 默认最多 **2 轮**修订（每轮范围 = 上轮未关闭项 + 本轮新引入回归）；第 2 轮复核复用同一审阅线程。
-   - 关闭 `BLOCKER` 前须定向复验原失败证据；`MAJOR` 的 `PARTIAL / REJECT` 须经 Team Lead 确认接受风险或裁决。终止条件：`BLOCKER=0`、全部 `MAJOR` 已处置且验收通过。
-   - 遇分歧且无法判定时派第三方家族只读裁定（关键裁决传 `auto_downgrade=false`）；超 2 轮未通过、环境故障无法判定或换主笔达上限（最多 1 次），一律升级用户决策。被证实的审阅方误报模式按第三节沉淀为 Skill 禁令。
+Follow this file when entering code / manuscript cross-review, blind comparison, or a post-task Skill retrospective.
 
 ---
 
-## 二、盲测选型（Blind A/B Benchmark）与能力矩阵沉淀
+## 1. Cross-Review and Evidence-Based Rebuttal Protocol (Modes A / B)
 
-当需要用客观数据判断“在自己的某类任务上，到底哪个模型/哪一档在哪个细分维度最强”时：
-1. 调用 `blind_benchmark(prompt=..., working_dir=..., category=..., candidates=[...], rubric=[...])`：
-   - 并发执行 2~6 个候选（默认 `read-only` 避免互相写冲突）；
-   - 系统自动随机打乱并匿名成 `Candidate A/B/C`，由独立评委（强制 `read-only`；**首选显式传 `judge_worker="claude"` + `claude-sonnet-5-6:medium`**，测 Claude 时切 `codex`；代码默认 `deepseek` 作零订阅额度兜底）按维度盲评打分后自动揭晓真身并写入 `.state/benchmarks.json`。
-   - 候选正文以随机 nonce 定界符包裹，评委 JSON 严格校验（覆盖全部候选、全部 rubric 维度、0~10 有限数、`winner` 为最高分），不合格直接判 `failed`。
-2. 连续 2~5 轮不同真实样本后，调用 `check_benchmark(category=...)` 查看按类别和细分维度沉淀的胜率与均分矩阵，作为评估后续默认派单分工的补充依据；调整默认路由还须满足下方固定样本评估流程。
+1. **Tiered trigger gate (against bureaucracy)**:
+   - **L0 (no peer review)**: small single-file change, formatting, one-off script → pass on unit tests / self-check.
+   - **L1 (risk-triggered single-round light review)**: routine low-risk small fixes prefer same-thread self-check + objective acceptance commands, with no heterogeneous review by default. For core architecture, security / permissions, high-risk cross-module changes, external factual claims, or when independent evidence is needed, run 1 round of heterogeneous `read-only` review + same-thread `revise_task` disposition; stop once acceptance passes, with no forced round-2 re-check.
+   - **L2 (two-round strong review)**: core architecture / security / data-leak prevention, paper lead draft / final review, complex multi-module integration → full two-round review, original-thread re-check, and dispute ruling.
 
-3. **SAS 对照臂**：评估多 Agent（MAS）方案或高档模型时，须配对一个同等优化的单上下文（SAS）工作流作为对照臂——显式规划 + 客观验收 + 必要的格式修复/延续，两臂任务、基线、预算、验收一致；同步记录端到端墙钟时间、总用量/费用、`cache_read_ratio` 与通过率，缺失的用量标未知，不填零。无对照臂的 MAS 优势结论不予采信。
+2. **Reviewer grading + hard evidence bar**:
+   - Keep `sandbox_mode="read-only"` and return a structured body of ≤1200 characters directly (not written to disk); each item: `[ID][BLOCKER|MAJOR|MINOR] location | problem | basis | suggestion`.
+   - `BLOCKER / MAJOR` must include verbatim-checkable basis (copyable command + output excerpt / `path:line` + quoted original / contract or source-data entry); without basis it is downgraded to `MINOR` and excluded from `feedback`.
+   - **Software `BLOCKER`**: broken contract, failing tests, out-of-scope edits, security issues. **Writing / plotting `BLOCKER / MAJOR`**: data mismatch, fabrication, formula symbol errors, figure font `<9pt` or missing units / legend occlusion / non-color-blind-safe palette, logic gaps or defensive writing (quote the original sentence and give the missing premise, or the clause number of a Skill mounted via `read_only_dirs`).
 
-### 固定样本评估流程
+   **Review examples (ordered by impact; fill angle brackets with real evidence)**
 
-固定任务及各自的基线、白名单、预算和验收命令见 [P0 固定样本集](../../../tests/benchmark_samples/p0_fixed_samples.md)。一轮开始前冻结样本版本和实际基线提交；对照组与候选组的环境、任务、预算、验收和评委保持一致，每次只改变模型、推理档位、提示三者之一，记录请求配置及实际执行配置和降级情况。
+   - `[R-01][BLOCKER] <路径:行号> | Appending a record overwrote existing board content | <command actually run and output excerpt showing old content lost> | Re-run the original failing case after the fix.`
+   - `[R-02][MAJOR] <路径:行号> | Acceptance notes lack how to report unexecuted items | <corresponding contract entry and original doc text> | Add status and reason for unexecuted items.`
+   - **Safety boundaries listed separately**: <this round's applicable sandbox, permissions, file ownership, credential, and merge boundaries, plus verification evidence>.
 
-1. 只读样本沿用现有 `blind_benchmark`；写入样本的每个候选在同一基线的独立 worktree 执行，不共享写入目录。对同线程返工保留原任务和反馈记录；受阻样本保留实际受阻证据。
-2. 审阅方先核对每个 worktree 的 `worktree_diff`、白名单和实际验收命令、退出码及输出，再将产物和证据匿名比较。擅自更换验收目标、越界修改、关键测试失败或虚构证据均为硬性失败，不以盲评分数抵消；未执行的验收标为未验证，不得冒称通过。
-3. 对同时通过硬门槛的候选交换呈现顺序复评，并人工抽核分歧案例及其原始证据。记录样本级结果和复评顺序，避免把自动评分当作事实核验。
-4. 用 `check_benchmark` 汇总现有盲测结果，结合任务和用量记录逐样本汇总通过率、耗时、token、配额增量及返工次数；写入样本的人工比较结果单独记录，缺失或不可获取的用量标为未知，不填零。比较时注明样本数、失败和未验证项。
-5. 完成并通过一轮覆盖代表性样本的评估后，才评估是否调整默认路由；保存原配置、变更依据和结果，以便回退。原有不同真实样本的连续评估仍可作为补充。
+3. **Evidence-based rebuttal by the reviewee + delegated fake-checking**:
+   - `revise_task` requires the author to give a per-ID disposition summary on the **first line of the reply** (guards against `check_task` truncation), taking an explicit position on each `BLOCKER / MAJOR`: `ACCEPT(change location/quote)`, `PARTIAL(adopted part + reason)`, or `REJECT(test/contract/source-data/counterexample evidence)`; no blind compliance. `MINOR` may go unanswered.
+   - **Against fake evidence and blind compliance**: the Team Lead spot-checks only the 1 most critical `BLOCKER` in O(1); the authenticity of other citations is verified by the author during rebuttal. Once a reviewer is proven to have forged a citation, the whole report is void and the reviewer is replaced. Check code via `worktree_diff`; check writing / plotting via the revised text / figure location attached to each `ACCEPT`. Claiming `ACCEPT` without an actual change counts as blind compliance.
+
+4. **Re-verification, ruling, and convergence cap**:
+   - By default at most **2 rounds** of revision (each round's scope = items left open last round + regressions newly introduced this round); the round-2 re-check reuses the same review thread.
+   - Before closing a `BLOCKER`, re-verify the original failure evidence specifically; `PARTIAL / REJECT` on a `MAJOR` requires the Team Lead to accept the risk or rule. Termination: `BLOCKER=0`, every `MAJOR` disposed, and acceptance passed.
+   - On a dispute that can't be decided, send a third-party family for a read-only ruling (pass `auto_downgrade=false` for key rulings). Failing after 2 rounds, undecidable environment faults, or hitting the cap on changing the lead author (at most once) all escalate to the user. Confirmed reviewer false-positive patterns are distilled into Skill prohibitions per Section 3.
+
 ---
 
-## 三、Skill 自进化闭环（每次关键任务或盲测后）
+## 2. Blind A/B Benchmark Selection and Capability Matrix
 
-1. **分流至 `harness-evolution` 做证据化诊断**：涉及基于执行轨迹改进 Harness/Skill/规则或审计常驻文本膨胀时，调用全局技能 `harness-evolution` 执行双维拆解、组件成本路由与防伪归因（多处混改未隔离须标 `confounded`、未复跑须标 `unvalidated`，无明确对照证据则输出 `NO_ENTRY`，避免伪经验入库）。
-2. **提炼可复用的失败模式或高分经验（最多 1~3 条）**：过滤掉一次性偶发上下文，只保留有证据支撑、跨任务可复用的硬规则。
-3. **先建议、后落盘（严禁静默改写）**：向用户交付结果时附带简短的 **「Skill 进化建议」**（指明更新哪份 `SKILL.md` 及精确 1~3 条规则），**经用户确认后**用最小增量 edit 写入。
+When you need objective data on "which model / tier is strongest, on which sub-dimension, for a class of your own tasks":
+1. Call `blind_benchmark(prompt=..., working_dir=..., category=..., candidates=[...], rubric=[...])`:
+   - Runs 2~6 candidates concurrently (default `read-only` to avoid write conflicts);
+   - The system shuffles and anonymizes them as `Candidate A/B/C`; an independent judge (forced `read-only`; **preferably pass `judge_worker="claude"` + `claude-sonnet-5-6:medium` explicitly**, switching to `codex` when testing Claude; the code default `deepseek` is the zero-subscription-quota fallback) scores blind by dimension, then identities are revealed and written to `.state/benchmarks.json`.
+   - Candidate bodies are wrapped in random nonce delimiters and the judge JSON is strictly validated (covers all candidates and all rubric dimensions, finite numbers 0~10, `winner` is the top score); failures are marked `failed`.
+2. After 2~5 rounds on different real samples, call `check_benchmark(category=...)` to view the win-rate and mean-score matrix accumulated by category and sub-dimension, as supplementary input for evaluating later default dispatch roles; changing default routing also requires the fixed-sample evaluation process below.
+
+3. **SAS control arm**: when evaluating a multi-agent (MAS) scheme or a high-tier model, pair it with an equally optimized single-context (SAS) workflow as the control arm: explicit planning + objective acceptance + necessary format repair / continuation, with identical task, baseline, budget, and acceptance in both arms. Record end-to-end wall-clock time, total usage / cost, `cache_read_ratio`, and pass rate; mark missing usage as unknown, never zero. MAS superiority claims without a control arm are not accepted.
+
+### Fixed-Sample Evaluation Process
+
+Fixed tasks with their baselines, allowlists, budgets, and acceptance commands are in the [P0 fixed sample set](../../../tests/benchmark_samples/p0_fixed_samples.md). Before a round, freeze the sample version and actual baseline commit; keep environment, task, budget, acceptance, and judge identical between control and candidate groups, changing only one of model, reasoning tier, or prompt each time, and record requested config, actually executed config, and any downgrade.
+
+1. Read-only samples use the existing `blind_benchmark`; for write samples each candidate runs in its own worktree on the same baseline, with no shared write directory. Keep the original task and feedback record for same-thread rework; keep the actual blocking evidence for blocked samples.
+2. Reviewers first check each worktree's `worktree_diff`, allowlist, actual acceptance commands, exit codes, and output, then compare artifacts and evidence anonymously. Changing the acceptance target without authorization, out-of-scope edits, failing key tests, or fabricated evidence are hard failures not offset by blind scores; unexecuted acceptance is marked unverified and must not be claimed as passed.
+3. For candidates that all pass the hard gates, re-evaluate with swapped presentation order, and manually spot-check disputed cases and their raw evidence. Record sample-level results and re-evaluation order so automated scores are not treated as fact-checking.
+4. Summarize existing blind results with `check_benchmark` and, with task and usage records, aggregate per sample the pass rate, duration, tokens, quota increment, and rework count; record manual comparison results for write samples separately; mark missing or unobtainable usage unknown, never zero. State sample count, failures, and unverified items when comparing.
+5. Only after completing and passing one round covering representative samples, evaluate whether to adjust default routing; save the original config, rationale, and results for rollback. The earlier continued evaluation on different real samples remains a supplement.
+---
+
+## 3. Skill Self-Evolution Loop (after each key task or blind test)
+
+1. **Route to `harness-evolution` for evidence-based diagnosis**: for improving Harness / Skills / rules from execution traces or auditing bloat in always-on text, invoke the global skill `harness-evolution` to do two-dimensional decomposition, component cost routing, and anti-fake attribution (mixed multi-site changes not isolated must be marked `confounded`, not re-run must be marked `unvalidated`, and with no clear control evidence output `NO_ENTRY`, so pseudo-experience never gets stored).
+2. **Distill reusable failure patterns or high-scoring experience (at most 1~3)**: filter out one-off incidental context; keep only evidence-backed hard rules reusable across tasks.
+3. **Suggest first, write later (no silent rewrites)**: when delivering results to the user, attach a brief "Skill evolution suggestion" (naming which `SKILL.md` to update and the exact 1~3 rules), and write them with a minimal incremental edit **after the user confirms**.

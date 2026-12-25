@@ -305,7 +305,7 @@ function formatShortCountdown(iso: string | null | undefined): string {
   const target = Date.parse(iso);
   if (Number.isNaN(target)) return '';
   const diffMs = target - Date.now();
-  if (diffMs <= 0) return '即将重置';
+  if (diffMs <= 0) return 'Resetting soon';
   const totalMin = Math.floor(diffMs / 60_000);
   const days = Math.floor(totalMin / 1440);
   const hours = Math.floor((totalMin % 1440) / 60);
@@ -519,36 +519,36 @@ function formatTokens(n: number | undefined): string {
 }
 
 function formatResetCountdown(iso: string | null | undefined): string {
-  if (!iso) return '重置时间未知';
+  if (!iso) return 'Reset time unknown';
   const target = Date.parse(iso);
   if (Number.isNaN(target)) return iso;
   const diffMs = target - Date.now();
-  if (diffMs <= 0) return '即将重置';
+  if (diffMs <= 0) return 'Resetting soon';
   const totalMin = Math.floor(diffMs / 60_000);
   const days = Math.floor(totalMin / 1440);
   const hours = Math.floor((totalMin % 1440) / 60);
   const mins = totalMin % 60;
-  if (days > 0) return `${days}天 ${hours}小时 后重置`;
-  if (hours > 0) return `${hours}小时 ${mins}分 后重置`;
-  return `${Math.max(1, mins)}分钟 后重置`;
+  if (days > 0) return `Resets in ${days}d ${hours}h`;
+  if (hours > 0) return `Resets in ${hours}h ${mins}m`;
+  return `Resets in ${Math.max(1, mins)}m`;
 }
 
 function formatStatusLabel(status: string, compact: boolean): string {
   switch (status) {
     case 'running':
-      return '运行中';
+      return 'Running';
     case 'judging':
-      return '盲评中';
+      return 'Judging';
     case 'completed':
-      return compact ? '完成' : '已完成';
+      return compact ? 'Done' : 'Completed';
     case 'failed':
-      return '失败';
+      return 'Failed';
     case 'cancelled':
-      return compact ? '取消' : '已取消';
+      return compact ? 'Cancel' : 'Cancelled';
     case 'interrupted':
-      return compact ? '中断' : '已中断';
+      return compact ? 'Halted' : 'Interrupted';
     default:
-      return status || '未知';
+      return status || 'Unknown';
   }
 }
 
@@ -566,10 +566,10 @@ function renderStatusBadge(status: string, compact: boolean): string {
 function formatRelativeTime(epochSec: number | null | undefined): string {
   if (!epochSec) return '';
   const diff = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
-  if (diff < 60) return `${diff}s 前`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m 前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h 前`;
-  return `${Math.floor(diff / 86400)}d 前`;
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
 }
 
 function unescapeJsonFragment(raw: string): string {
@@ -590,14 +590,14 @@ function humanizeLogLine(line: string | null | undefined): string {
       try {
         const obj = JSON.parse(raw) as Record<string, unknown>;
         const evType = String(obj.type ?? '');
-        if (evType === 'thread.started') return '会话已建立';
-        if (evType === 'turn.started') return '开始思考与执行';
+        if (evType === 'thread.started') return 'Session started';
+        if (evType === 'turn.started') return 'Thinking & executing';
         if (evType === 'turn.completed') {
           const u = (obj.usage || {}) as Record<string, number>;
           const parts: string[] = [];
-          if (u.input_tokens != null) parts.push(`输入 ${formatTokens(u.input_tokens)}`);
-          if (u.output_tokens != null) parts.push(`输出 ${formatTokens(u.output_tokens)}`);
-          return parts.length ? `本轮完成（${parts.join(' · ')} tok）` : '本轮完成';
+          if (u.input_tokens != null) parts.push(`in ${formatTokens(u.input_tokens)}`);
+          if (u.output_tokens != null) parts.push(`out ${formatTokens(u.output_tokens)}`);
+          return parts.length ? `Turn completed (${parts.join(' · ')} tok)` : 'Turn completed';
         }
         if (evType === 'item.completed' || evType === 'item.started') {
           const item = (obj.item || {}) as Record<string, unknown>;
@@ -606,10 +606,10 @@ function humanizeLogLine(line: string | null | undefined): string {
             return `💬 ${String(item.text).replace(/\s+/g, ' ').trim().slice(0, 160)}`;
           }
           if (itype === 'command_execution' && item.command) {
-            return `⚙️ 执行命令: ${String(item.command).replace(/\s+/g, ' ').trim().slice(0, 140)}`;
+            return `⚙️ Running command:${String(item.command).replace(/\s+/g, ' ').trim().slice(0, 140)}`;
           }
-          if (itype === 'reasoning') return '💭 推理分析中...';
-          if (itype === 'file_change') return '📝 修改文件';
+          if (itype === 'reasoning') return '💭 Reasoning...';
+          if (itype === 'file_change') return '📝 Editing file';
         }
         if ('duration_api_ms' in obj || 'total_cost_usd' in obj) {
           const parts: string[] = [];
@@ -617,9 +617,9 @@ function humanizeLogLine(line: string | null | undefined): string {
             parts.push(`API ${(obj.duration_api_ms / 1000).toFixed(1)}s`);
           }
           const u = (obj.usage || {}) as Record<string, number>;
-          if (u.output_tokens != null) parts.push(`输出 ${formatTokens(u.output_tokens)} tok`);
+          if (u.output_tokens != null) parts.push(`out ${formatTokens(u.output_tokens)} tok`);
           if (typeof obj.total_cost_usd === 'number') parts.push(`$${obj.total_cost_usd.toFixed(2)}`);
-          return parts.length ? `执行完成（${parts.join(' · ')}）` : '执行完成';
+          return parts.length ? `Completed (${parts.join(' · ')})` : 'Completed';
         }
       } catch {
         // Fallback for truncated JSON lines
@@ -629,33 +629,33 @@ function humanizeLogLine(line: string | null | undefined): string {
         }
         const mCmd = raw.match(/"type"\s*:\s*"command_execution".*?"command"\s*:\s*"((?:[^"\\]|\\.)*)/);
         if (mCmd) {
-          return `⚙️ 执行命令: ${unescapeJsonFragment(mCmd[1]).replace(/\s+/g, ' ').trim().slice(0, 140)}`;
+          return `⚙️ Running command:${unescapeJsonFragment(mCmd[1]).replace(/\s+/g, ' ').trim().slice(0, 140)}`;
         }
         if (raw.includes('"duration_api_ms"') || raw.includes('"total_cost_usd"')) {
           const parts: string[] = [];
           const mMs = raw.match(/"duration_api_ms"\s*:\s*(\d+)/);
           if (mMs) parts.push(`API ${(Number(mMs[1]) / 1000).toFixed(1)}s`);
           const mOut = raw.match(/"output_tokens"\s*:\s*(\d+)/);
-          if (mOut) parts.push(`输出 ${formatTokens(Number(mOut[1]))} tok`);
+          if (mOut) parts.push(`out ${formatTokens(Number(mOut[1]))} tok`);
           const mCost = raw.match(/"total_cost_usd"\s*:\s*([0-9.]+)/);
           if (mCost) parts.push(`$${Number(mCost[1]).toFixed(2)}`);
-          return parts.length ? `执行完成（${parts.join(' · ')}）` : '执行完成';
+          return parts.length ? `Completed (${parts.join(' · ')})` : 'Completed';
         }
-        if (raw.includes('"turn.completed"')) return '本轮执行完成';
+        if (raw.includes('"turn.completed"')) return 'Turn completed';
       }
     }
   }
 
   if (s.startsWith('[err]')) return `⚠️ ${s.slice(5).trim().slice(0, 160)}`;
-  if (s.startsWith('[quota]')) return `⚡ 额度保护: ${s.slice(7).trim().slice(0, 180)}`;
+  if (s.startsWith('[quota]')) return `⚡ Quota protection:${s.slice(7).trim().slice(0, 180)}`;
   if (s.startsWith('[gemini]')) {
-    const summary = s.slice(8).trim().replace(/^launching /, '启动 ').replace(/^done /, '结束 ');
+    const summary = s.slice(8).trim();
     return `Gemini · ${summary.slice(0, 160)}`;
   }
   const mDsStep = s.match(/^\[deepseek\]\s+step\s+(\d+)\s+->\s+tool\s+(.+)$/);
-  if (mDsStep) return `⚙️ 第 ${mDsStep[1]} 步 · 调用 ${mDsStep[2]}`;
+  if (mDsStep) return `⚙️ Step ${mDsStep[1]} · tool ${mDsStep[2]}`;
   const mDsDone = s.match(/^\[deepseek\]\s+finished in (\d+) step\(s\), touched (\d+) file\(s\)/);
-  if (mDsDone) return `执行完成（共 ${mDsDone[1]} 步 · 改动 ${mDsDone[2]} 个文件）`;
+  if (mDsDone) return `Completed (steps: ${mDsDone[1]} · files changed: ${mDsDone[2]})`;
   if (s.startsWith('[orchestrator]')) return `🎯 ${s.replace(/^\[orchestrator\]\s*/, '')}`;
   return s.slice(0, 180);
 }
@@ -687,10 +687,10 @@ function formatUsageSummary(usage: Record<string, unknown> | undefined): string[
       ((u.output_tokens_details as Record<string, unknown> | undefined)?.thinking_tokens ?? 0),
   );
   const cost = typeof u.total_cost_usd === 'number' ? u.total_cost_usd : null;
-  if (inTok > 0) chips.push(`输入 ${formatTokens(inTok)}`);
-  if (cacheRead > 0) chips.push(`缓存命中 ${formatTokens(cacheRead)}`);
-  if (outTok > 0) chips.push(`输出 ${formatTokens(outTok)}`);
-  if (reasoning > 0) chips.push(`思考 ${formatTokens(reasoning)}`);
+  if (inTok > 0) chips.push(`Input ${formatTokens(inTok)}`);
+  if (cacheRead > 0) chips.push(`Cache hit ${formatTokens(cacheRead)}`);
+  if (outTok > 0) chips.push(`Output ${formatTokens(outTok)}`);
+  if (reasoning > 0) chips.push(`Thinking ${formatTokens(reasoning)}`);
   if (cost != null) chips.push(`$${cost.toFixed(3)}`);
   return chips;
 }
@@ -721,19 +721,19 @@ function formatWindowElapsedLabel({ windowMs, elapsedMs }: WindowProgress): stri
   if (windowMs >= dayMs) {
     const totalDays = Math.ceil(windowMs / dayMs);
     const day = Math.min(totalDays, Math.floor(elapsedMs / dayMs) + 1);
-    return `第 ${day} 天 / 共 ${totalDays} 天`;
+    return `Day ${day} of ${totalDays}`;
   }
   function duration(ms: number): string {
     const minutes = Math.floor(ms / 60_000);
-    if (!minutes) return '<1分钟';
-    if (minutes < 60) return `${minutes}分钟`;
-    return `${Math.floor(minutes / 60)}小时` + (minutes % 60 ? `${minutes % 60}分` : '');
+    if (!minutes) return '<1m';
+    if (minutes < 60) return `${minutes}m`;
+    return `${Math.floor(minutes / 60)}h` + (minutes % 60 ? `${minutes % 60}m` : '');
   }
-  return `已过 ${duration(elapsedMs)} / ${duration(windowMs)}`;
+  return `Elapsed ${duration(elapsedMs)} / ${duration(windowMs)}`;
 }
 
 function windowTimeHint(progress: WindowProgress): string {
-  return `时间参考线：剩余时间 ${progress.remainingTimePct.toFixed(0)}%（${formatWindowElapsedLabel(progress)}）`;
+  return `Time marker: ${progress.remainingTimePct.toFixed(0)}% time left (${formatWindowElapsedLabel(progress)})`;
 }
 // @quota-time-end
 
@@ -753,7 +753,7 @@ function renderWindowRow(
       <div class="quota-row">
         <div class="quota-row-head">
           <span class="quota-label">${escapeHtml(label)}</span>
-          <span class="quota-muted">暂无数据</span>
+          <span class="quota-muted">No data</span>
         </div>
         <div class="bar-track"><div class="bar-fill tone-muted" style="width:0%"></div></div>
       </div>
@@ -765,17 +765,17 @@ function renderWindowRow(
   const fillClass = rem <= 10 ? 'tone-danger' : rem < 20 ? 'tone-warn' : `bar-${theme}`;
   const warnTag =
     rem <= 10
-      ? '<span class="quota-flag quota-flag-danger">紧张</span>'
+      ? '<span class="quota-flag quota-flag-danger">Critical</span>'
       : rem < 20
-        ? '<span class="quota-flag quota-flag-warn">偏低</span>'
+        ? '<span class="quota-flag quota-flag-warn">Low</span>'
         : '';
   return `
     <div class="quota-row">
       <div class="quota-row-head">
         <span class="quota-label">${escapeHtml(label)}${warnTag}</span>
         <span class="quota-val">
-          <strong class="accent-${theme}">剩 ${rem.toFixed(0)}%</strong>
-          <span class="quota-sub">（已用 ${used.toFixed(0)}%）</span>
+          <strong class="accent-${theme}">${rem.toFixed(0)}% left</strong>
+          <span class="quota-sub">(${used.toFixed(0)}% used)</span>
         </span>
       </div>
       <div class="bar-wrap">
@@ -801,17 +801,17 @@ function renderGeminiCard(
   const status = gemini?.status ?? 'loading';
   const ok = status === 'ok';
   const badge = ok
-    ? `<span class="badge badge-gemini">${enabled ? '总控/Worker 共享' : '总控'}</span>`
+    ? `<span class="badge badge-gemini">${enabled ? 'Lead + Worker' : 'Lead'}</span>`
     : `<span class="badge badge-warn">${escapeHtml(status)}</span>`;
 
   let body = '';
   if (ok) {
     body = `
-      ${renderWindowRow('5 小时窗口', gemini?.five_hour, 'gemini', 300)}
-      ${renderWindowRow('7 天周额度', gemini?.weekly, 'gemini', 10080)}
+      ${renderWindowRow('5h window', gemini?.five_hour, 'gemini', 300)}
+      ${renderWindowRow('7d quota', gemini?.weekly, 'gemini', 10080)}
     `;
   } else {
-    body = `<div class="card-err">${escapeHtml(gemini?.error || '正在读取 agy usage --json 额度...')}</div>`;
+    body = `<div class="card-err">${escapeHtml(gemini?.error || 'Reading agy usage --json quota...')}</div>`;
   }
 
   return `
@@ -833,17 +833,17 @@ function renderCodexCard(codex: CodexQuota | undefined, defaults: Record<string,
   const status = codex?.status ?? 'loading';
   const ok = status === 'ok';
   const badge = ok
-    ? `<span class="badge badge-codex">${escapeHtml(codex?.plan_type || '已连接')}</span>`
+    ? `<span class="badge badge-codex">${escapeHtml(codex?.plan_type || 'Connected')}</span>`
     : `<span class="badge badge-warn">${escapeHtml(status)}</span>`;
 
   let body = '';
   if (ok) {
     body = `
-      ${renderWindowRow('5 小时窗口', codex?.five_hour, 'codex', 300)}
-      ${renderWindowRow('7 天周额度', codex?.weekly, 'codex', 10080)}
+      ${renderWindowRow('5h window', codex?.five_hour, 'codex', 300)}
+      ${renderWindowRow('7d quota', codex?.weekly, 'codex', 10080)}
     `;
   } else {
-    body = `<div class="card-err">${escapeHtml(codex?.error || '正在读取 codex app-server 额度...')}</div>`;
+    body = `<div class="card-err">${escapeHtml(codex?.error || 'Reading codex app-server quota...')}</div>`;
   }
 
   return `
@@ -864,23 +864,23 @@ function renderClaudeCard(claude: ClaudeQuota | undefined, defaults: Record<stri
   const status = claude?.status ?? 'loading';
   const ok = status === 'ok';
   const badge = ok
-    ? `<span class="badge badge-claude">${escapeHtml(claude?.plan_type || '已连接')}</span>`
+    ? `<span class="badge badge-claude">${escapeHtml(claude?.plan_type || 'Connected')}</span>`
     : status === 'local_only'
-      ? `<span class="badge badge-warn">本地统计</span>`
+      ? `<span class="badge badge-warn">Local stats</span>`
       : `<span class="badge badge-warn">${escapeHtml(status)}</span>`;
 
   let body = '';
   if (ok) {
     const subPills: string[] = [];
     if (claude?.weekly_sonnet) {
-      subPills.push(`Sonnet 7d 剩 ${(100 - claude.weekly_sonnet.used_percent).toFixed(0)}%`);
+      subPills.push(`Sonnet 7d ${(100 - claude.weekly_sonnet.used_percent).toFixed(0)}% left`);
     }
     if (claude?.weekly_opus) {
-      subPills.push(`Opus 7d 剩 ${(100 - claude.weekly_opus.used_percent).toFixed(0)}%`);
+      subPills.push(`Opus 7d ${(100 - claude.weekly_opus.used_percent).toFixed(0)}% left`);
     }
     body = `
-      ${renderWindowRow('5 小时会话', claude?.five_hour, 'claude', 300)}
-      ${renderWindowRow('7 天周额度', claude?.weekly, 'claude', 10080)}
+      ${renderWindowRow('5h session', claude?.five_hour, 'claude', 300)}
+      ${renderWindowRow('7d quota', claude?.weekly, 'claude', 10080)}
       ${subPills.length ? `<div class="sub-pills">${subPills.map((p) => `<span class="pill pill-claude">${escapeHtml(p)}</span>`).join('')}</div>` : ''}
       ${claude?.stale_note ? `<div class="card-note">${escapeHtml(claude.stale_note)}</div>` : ''}
     `;
@@ -889,15 +889,15 @@ function renderClaudeCard(claude: ClaudeQuota | undefined, defaults: Record<stri
     body = `
       <div class="local-stat-grid">
         <div class="stat-box">
-          <div class="stat-k">近 5 小时本地 Token</div>
+          <div class="stat-k">Local tokens, 5h</div>
           <div class="stat-v accent-claude">${formatTokens(loc?.five_hour_tokens)}</div>
         </div>
         <div class="stat-box">
-          <div class="stat-k">近 7 天本地 Token</div>
+          <div class="stat-k">Local tokens, 7d</div>
           <div class="stat-v accent-claude">${formatTokens(loc?.weekly_tokens)}</div>
         </div>
       </div>
-      <div class="card-note">${escapeHtml(claude?.error || claude?.note || '正在读取 Claude 用量...')}</div>
+      <div class="card-note">${escapeHtml(claude?.error || claude?.note || 'Reading Claude usage...')}</div>
     `;
   }
 
@@ -920,8 +920,8 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
   const ok = status === 'ok';
   const badge = ok
     ? ds?.is_available
-      ? `<span class="badge badge-deepseek">余额充足</span>`
-      : `<span class="badge badge-danger">余额不足</span>`
+      ? `<span class="badge badge-deepseek">Funded</span>`
+      : `<span class="badge badge-danger">Low balance</span>`
     : `<span class="badge badge-warn">${escapeHtml(status)}</span>`;
 
   let body = '';
@@ -930,7 +930,7 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
       (a, b) => Number(b.total_balance || 0) - Number(a.total_balance || 0),
     );
     if (balances.length === 0) {
-      body = `<div class="card-note">账户已连通，暂无余额明细。</div>`;
+      body = `<div class="card-note">Account connected; no balance details yet.</div>`;
     } else {
       body = balances
         .map((b, idx) => {
@@ -939,8 +939,8 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
             <div class="balance-hero ${idx === 0 ? 'balance-primary' : 'balance-secondary'}">
               <div class="balance-main ${idx === 0 ? 'accent-deepseek' : ''}">${symbol}${escapeHtml(b.total_balance)} <span class="balance-cur">${escapeHtml(b.currency)}</span></div>
               <div class="balance-split">
-                <span>充值: ${symbol}${escapeHtml(b.topped_up_balance ?? '0')}</span>
-                <span>赠金: ${symbol}${escapeHtml(b.granted_balance ?? '0')}</span>
+                <span>Topped up: ${symbol}${escapeHtml(b.topped_up_balance ?? '0')}</span>
+                <span>Granted: ${symbol}${escapeHtml(b.granted_balance ?? '0')}</span>
               </div>
             </div>
           `;
@@ -948,7 +948,7 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
         .join('');
     }
   } else {
-    body = `<div class="card-err">${escapeHtml(ds?.error || '正在读取 DeepSeek 余额...')}</div>`;
+    body = `<div class="card-err">${escapeHtml(ds?.error || 'Reading DeepSeek balance...')}</div>`;
   }
 
   return `
@@ -969,17 +969,17 @@ function renderColabRow(colab: ColabUsage | undefined): string {
   if (!colab || isProviderHidden(colab)) return '';
   const ok = colab.status === 'ok';
   const burning = ok && !!colab.burning;
-  const flag = burning ? '<span class="quota-flag quota-flag-danger">燃烧中</span>' : '';
+  const flag = burning ? '<span class="quota-flag quota-flag-danger">Burning</span>' : '';
   const value = !ok
     ? '<span class="mini-muted">—</span>'
     : burning
       ? `<strong class="quota-flag-danger">${Number(colab.balance).toFixed(2)} CU</strong><span class="mini-reset">${Number(colab.usage_rate_per_hr).toFixed(2)}/hr</span>`
       : `<strong class="accent-gemini">${Number(colab.balance).toFixed(2)} CU</strong>`;
   const tip = !ok
-    ? colab.error || 'colab usage 读取失败'
+    ? colab.error || 'Failed to read colab usage'
     : burning
-      ? `正在消耗 CU（活跃会话 ${Number(colab.active_assignments)}），用完请停止会话`
-      : 'Colab CU 余额';
+      ? `Consuming CU (active sessions: ${Number(colab.active_assignments)}); stop the session when done`
+      : 'Colab CU balance';
   return `
     <div class="mini-head" title="${escapeHtml(tip)}"${burning ? ' role="alert"' : ''}>
       <span class="mini-name">Colab${flag}</span>
@@ -992,8 +992,8 @@ function renderPanelTabSwitch(taskCount: number, benchCount: number, compact: bo
   const cls = compact ? 'tab-btn tab-btn-xs' : 'tab-btn';
   return `
     <div class="panel-tabs">
-      <button class="${cls} ${panelTab === 'tasks' ? 'active' : ''}" data-panel-tab="tasks">派单任务 (${taskCount})</button>
-      <button class="${cls} ${panelTab === 'benchmarks' ? 'active' : ''}" data-panel-tab="benchmarks">盲测能力榜 (${benchCount})</button>
+      <button class="${cls} ${panelTab === 'tasks' ? 'active' : ''}" data-panel-tab="tasks">Tasks (${taskCount})</button>
+      <button class="${cls} ${panelTab === 'benchmarks' ? 'active' : ''}" data-panel-tab="benchmarks">Benchmarks (${benchCount})</button>
     </div>
   `;
 }
@@ -1016,7 +1016,7 @@ function renderBenchmarksPanel(
             <div class="bench-cat-card">
               <div class="bench-cat-head">
                 <span class="bench-cat-name">${escapeHtml(cat)}</span>
-                <span class="mini-muted">共 ${info.rounds} 轮 · 领先 <strong>${escapeHtml(info.top_profile || '-')}</strong></span>
+                <span class="mini-muted">Rounds: ${info.rounds} · Top:<strong>${escapeHtml(info.top_profile || '-')}</strong></span>
               </div>
               <div class="bench-rank-list">
                 ${ranking
@@ -1025,7 +1025,7 @@ function renderBenchmarksPanel(
                     <div class="bench-rank-row">
                       <span class="bench-rank-pos">${idx === 0 ? '🏆' : `#${idx + 1}`}</span>
                       <span class="bench-rank-prof">${escapeHtml(r.profile)}</span>
-                      <span class="bench-rank-stat"><strong>${r.avg_score.toFixed(1)}</strong>分 · 胜率 ${r.win_rate_percent.toFixed(0)}% (${r.wins}/${r.rounds})</span>
+                      <span class="bench-rank-stat"><strong>${r.avg_score.toFixed(1)}</strong> pts · Win ${r.win_rate_percent.toFixed(0)}% (${r.wins}/${r.rounds})</span>
                     </div>`,
                   )
                   .join('')}
@@ -1036,7 +1036,7 @@ function renderBenchmarksPanel(
                       ${bestDims
                         .map(
                           ([dim, best]) =>
-                            `<span class="pill" title="${escapeHtml(dim)} 最强">${escapeHtml(dim)}: <strong>${escapeHtml(best.profile)}</strong> (${best.avg_score.toFixed(1)})</span>`,
+                            `<span class="pill" title="Best at ${escapeHtml(dim)}">${escapeHtml(dim)}: <strong>${escapeHtml(best.profile)}</strong> (${best.avg_score.toFixed(1)})</span>`,
                         )
                         .join('')}
                     </div>`
@@ -1046,7 +1046,7 @@ function renderBenchmarksPanel(
           `;
         })
         .join('')
-    : `<div class="empty-tasks ${compact ? 'empty-tasks-sm' : ''}">暂无盲测统计。在对话里让 Gemini 调用 <code>blind_benchmark</code> 跑几轮真实任务盲测，这里会自动沉淀各场景能力矩阵。</div>`;
+    : `<div class="empty-tasks ${compact ? 'empty-tasks-sm' : ''}">No benchmark stats yet. Ask Gemini in chat to call <code>blind_benchmark</code> on a few real tasks; the capability matrix for each scenario builds up here.</div>`;
 
   const listHtml = benchmarks.length
     ? benchmarks
@@ -1057,17 +1057,17 @@ function renderBenchmarksPanel(
           if (parsed.date) metaParts.push(parsed.date);
           const rel = formatRelativeTime(b.updated_at);
           if (rel) metaParts.push(rel);
-          if (b.candidate_count) metaParts.push(`${b.candidate_count} 候选`);
+          if (b.candidate_count) metaParts.push(`Candidates: ${b.candidate_count}`);
           if (b.elapsed_seconds != null) metaParts.push(`${Math.round(b.elapsed_seconds)}s`);
           const summaryLine = b.error
             ? b.error
             : b.judge_summary
               ? b.judge_summary
               : b.winner_profile
-                ? `胜出：${b.winner_profile}`
+                ? `Winner: ${b.winner_profile}`
                 : b.status === 'judging'
-                  ? '正在匿名盲评打分...'
-                  : '候选并发执行中...';
+                  ? 'Anonymous blind scoring...'
+                  : 'Candidates running...';
           const fullTitleTip = b.title ? `${b.title} (${b.benchmark_id})` : b.benchmark_id;
           const catBadge = b.category
             ? `<span class="type-pill">${escapeHtml(b.category)}</span>`
@@ -1083,7 +1083,7 @@ function renderBenchmarksPanel(
                 </div>
                 <div class="task-right" style="flex-wrap:wrap">
                   ${catBadge}
-                  ${b.winner_profile ? `<span class="badge badge-ok${compact ? ' badge-xs' : ''}" title="本轮胜出">🏆 ${escapeHtml(b.winner_profile)}</span>` : ''}
+                  ${b.winner_profile ? `<span class="badge badge-ok${compact ? ' badge-xs' : ''}" title="Round winner">🏆 ${escapeHtml(b.winner_profile)}</span>` : ''}
                   ${statusBadge}
                 </div>
               </div>
@@ -1099,7 +1099,7 @@ function renderBenchmarksPanel(
     ? `
       <details open style="margin-bottom:8px">
         <summary class="detail-sec-head" style="cursor:pointer;list-style:none;margin-bottom:6px">
-          <h4>能力矩阵</h4>
+          <h4>Capability matrix</h4>
           <span class="pill">${escapeHtml(catNames.length)}</span>
         </summary>
         <div style="${compact ? 'display:flex;flex-direction:column;gap:8px' : 'display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;align-items:start'}">${matrixHtml}</div>
@@ -1111,7 +1111,7 @@ function renderBenchmarksPanel(
     ? `
       <details open>
         <summary class="detail-sec-head" style="cursor:pointer;list-style:none;margin-bottom:6px">
-          <h4>盲测记录</h4>
+          <h4>Benchmark history</h4>
           <span class="pill">${escapeHtml(benchmarks.length)}</span>
         </summary>
         <div class="task-list" style="${compact ? '' : 'display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;align-items:start'}">${listHtml}</div>
@@ -1144,11 +1144,11 @@ function renderBenchmarkDetailOverlay(): string {
           <table class="md-table">
             <thead>
               <tr>
-                <th>揭晓身份</th>
-                <th>匿名代号</th>
-                <th>综合分</th>
+                <th>Identity</th>
+                <th>Alias</th>
+                <th>Overall</th>
                 ${rubric.map((dim) => `<th>${escapeHtml(dim)}</th>`).join('')}
-                <th>耗时</th>
+                <th>Time</th>
               </tr>
             </thead>
             <tbody>
@@ -1175,7 +1175,7 @@ function renderBenchmarkDetailOverlay(): string {
           </table>
         </div>
       `
-      : `<div class="detail-empty">${benchDetailLoading ? '正在加载评分详情...' : '尚未生成盲评结果。'}</div>`;
+      : `<div class="detail-empty">${benchDetailLoading ? 'Loading scores...' : 'No blind review results yet.'}</div>`;
 
   const prosConsHtml = results.length
     ? results
@@ -1184,16 +1184,16 @@ function renderBenchmarkDetailOverlay(): string {
           <div class="bench-eval-card">
             <div class="bench-eval-head">
               <strong>${b.winner_profile === r.profile ? '🏆 ' : ''}${escapeHtml(r.profile)}</strong>
-              <span class="pill">${escapeHtml(r.blind_label)} · ${r.overall_score.toFixed(1)} 分</span>
+              <span class="pill">${escapeHtml(r.blind_label)} · ${r.overall_score.toFixed(1)} pts</span>
             </div>
             ${
               r.strengths && r.strengths.length
-                ? `<div class="bench-pros">✅ 优点：${escapeHtml(r.strengths.join('；'))}</div>`
+                ? `<div class="bench-pros">✅ Strengths: ${escapeHtml(r.strengths.join('; '))}</div>`
                 : ''
             }
             ${
               r.weaknesses && r.weaknesses.length
-                ? `<div class="bench-cons">⚠️ 不足：${escapeHtml(r.weaknesses.join('；'))}</div>`
+                ? `<div class="bench-cons">⚠️ Weaknesses: ${escapeHtml(r.weaknesses.join('; '))}</div>`
                 : ''
             }
           </div>
@@ -1208,14 +1208,14 @@ function renderBenchmarkDetailOverlay(): string {
           (c) => `
           <details class="detail-fold">
             <summary>
-              ${escapeHtml(c.profile)}${c.blind_label ? `（原 ${escapeHtml(c.blind_label)}）` : ''} · ${escapeHtml(formatStatusLabel(c.status || '', false))}${c.elapsed_seconds != null ? ` · ${c.elapsed_seconds}s` : ''}
+              ${escapeHtml(c.profile)}${c.blind_label ? ` (was ${escapeHtml(c.blind_label)})` : ''} · ${escapeHtml(formatStatusLabel(c.status || '', false))}${c.elapsed_seconds != null ? ` · ${c.elapsed_seconds}s` : ''}
             </summary>
             ${
               c.error
                 ? `<pre class="detail-pre detail-pre-err">${escapeHtml(c.error)}</pre>`
                 : c.output
                   ? `<div class="detail-md">${renderMarkdown(c.output)}</div>`
-                  : `<div class="detail-empty">暂无输出</div>`
+                  : `<div class="detail-empty">No output</div>`
             }
           </details>
         `,
@@ -1228,7 +1228,7 @@ function renderBenchmarkDetailOverlay(): string {
       <div class="detail-drawer" role="dialog" aria-modal="true">
         <header class="detail-head">
           <div class="detail-head-left">
-            <button id="btn-bench-close" class="btn-ghost btn-sm">← 返回</button>
+            <button id="btn-bench-close" class="btn-ghost btn-sm">← Back</button>
             <div class="detail-title-wrap">
               <h2 class="detail-title">${escapeHtml(b.title || selectedBenchmarkId)}</h2>
               <div class="detail-sub">${escapeHtml(b.category || 'general')} · ${escapeHtml(selectedBenchmarkId)}</div>
@@ -1244,21 +1244,21 @@ function renderBenchmarkDetailOverlay(): string {
           ${b.error ? `<div class="banner banner-sm banner-danger">${escapeHtml(b.error)}</div>` : ''}
           ${
             b.winner_profile
-              ? `<div class="bench-winner-box">🏆 <strong>本轮胜出：${escapeHtml(b.winner_profile)}</strong>${b.winner_blind_label ? `（盲评代号 ${escapeHtml(b.winner_blind_label)}）` : ''}${b.judge_summary ? `<div class="bench-winner-sum">${escapeHtml(b.judge_summary)}</div>` : ''}</div>`
+              ? `<div class="bench-winner-box">🏆 <strong>Winner: ${escapeHtml(b.winner_profile)}</strong>${b.winner_blind_label ? ` (alias ${escapeHtml(b.winner_blind_label)})` : ''}${b.judge_summary ? `<div class="bench-winner-sum">${escapeHtml(b.judge_summary)}</div>` : ''}</div>`
               : ''
           }
           <section class="detail-section">
             <div class="detail-sec-head">
-              <h4>盲评多维得分</h4>
-              ${b.judge?.worker ? `<span class="mini-muted">评委: ${escapeHtml(b.judge.worker)} (${escapeHtml(b.judge.reasoning_effort || 'high')})</span>` : ''}
+              <h4>Blind review scores</h4>
+              ${b.judge?.worker ? `<span class="mini-muted">Judge: ${escapeHtml(b.judge.worker)} (${escapeHtml(b.judge.reasoning_effort || 'high')})</span>` : ''}
             </div>
             ${scoreTableHtml}
             ${prosConsHtml ? `<div class="bench-eval-list">${prosConsHtml}</div>` : ''}
           </section>
-          ${candOutputsHtml ? `<section class="detail-section"><div class="detail-sec-head"><h4>各候选完整回答对照</h4></div>${candOutputsHtml}</section>` : ''}
+          ${candOutputsHtml ? `<section class="detail-section"><div class="detail-sec-head"><h4>Full candidate answers</h4></div>${candOutputsHtml}</section>` : ''}
           ${
             b.prompt
-              ? `<details class="detail-fold"><summary>查看评测任务提示词（Prompt）</summary><pre class="detail-pre detail-prompt">${escapeHtml(b.prompt)}</pre></details>`
+              ? `<details class="detail-fold"><summary>View benchmark prompt</summary><pre class="detail-pre detail-prompt">${escapeHtml(b.prompt)}</pre></details>`
               : ''
           }
         </div>
@@ -1267,10 +1267,9 @@ function renderBenchmarkDetailOverlay(): string {
   `;
 }
 
-// Keep the shared label searchable in the ASCII-escaped monitor bundle.
-const pendingLabel = String.raw`待裁决`;
+const pendingLabel = 'Needs decision';
 
-const decisionAckLabel = String.raw`裁决完毕并签收`;
+const decisionAckLabel = 'Resolve & sign off';
 
 const LABEL_TYPES = '功能|设计|修复|优化|发布|探索|研究|文档';
 const FULL_LABEL_RE = new RegExp(`^(\\d{2})(\\d{2})\\s*[｜|]\\s*(${LABEL_TYPES})\\s*[｜|]\\s*(.+)$`);
@@ -1288,18 +1287,18 @@ function parseTaskLabel(raw?: string | null): { date: string; type: string; topi
 
 function renderAckNote(task: TaskItem): string {
   return task.acked && task.ack_note
-    ? `<div class="mini-muted" style="overflow-wrap:anywhere">已放行：${escapeHtml(task.ack_note)}</div>` : '';
+    ? `<div class="mini-muted" style="overflow-wrap:anywhere">Cleared: ${escapeHtml(task.ack_note)}</div>` : '';
 }
 
 function renderCompactDecision(task: TaskItem): string {
   if (taskBoardColumn(task) !== 'needs_decision') {
     return task.acked && task.ack_note
-      ? `<div class="mini-muted task-meta-1" title="已放行：${escapeHtml(task.ack_note)}">已放行：${escapeHtml(task.ack_note)}</div>`
+      ? `<div class="mini-muted task-meta-1" title="Cleared: ${escapeHtml(task.ack_note)}">Cleared: ${escapeHtml(task.ack_note)}</div>`
       : '';
   }
   const pending = task.report?.pending?.trim();
   if (!pending) return '';
-  return `<div class="mini-muted task-meta-1" style="color:var(--warn,#f59e0b)" title="${pendingLabel}：${escapeHtml(pending)}"><strong>${pendingLabel}：</strong>${escapeHtml(pending)}</div>`;
+  return `<div class="mini-muted task-meta-1" style="color:var(--warn,#f59e0b)" title="${pendingLabel}:${escapeHtml(pending)}"><strong>${pendingLabel}: </strong>${escapeHtml(pending)}</div>`;
 }
 
 function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
@@ -1316,12 +1315,12 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
   if (t.elapsed_seconds != null) metaParts.push(`${Math.round(t.elapsed_seconds)}s`);
   if (t.cost_summary?.cost_usd != null) metaParts.push(`$${t.cost_summary.cost_usd.toFixed(2)}`);
   else if (t.cost_summary?.estimated_cny != null) metaParts.push(`~¥${t.cost_summary.estimated_cny.toFixed(2)}`);
-  if (t.files_touched && t.files_touched.length > 0) metaParts.push(`${t.files_touched.length}文件`);
+  if (t.files_touched && t.files_touched.length > 0) metaParts.push(`files: ${t.files_touched.length}`);
 
   const guardBadge = t.quota_guard?.auto_downgraded
-    ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? '降档' : '已降档'}</span>`
+    ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? 'Down' : 'Downgraded'}</span>`
     : t.quota_guard?.level === 'warning' || t.quota_guard?.level === 'critical'
-      ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? '低额' : '低额度'}</span>`
+      ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? 'Low' : 'Low quota'}</span>`
       : '';
 
   const avatarHtml = AVATARS[t.worker]
@@ -1351,7 +1350,7 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
   const needsDecision = column === 'needs_decision';
   const ackable = needsDecision || column === 'to_review';
   const todoBadge = compact && ackable
-    ? `<span class="badge badge-xs ${needsDecision ? 'badge-warn' : 'badge-info'}">${needsDecision ? '裁决' : '待审'}</span>`
+    ? `<span class="badge badge-xs ${needsDecision ? 'badge-warn' : 'badge-info'}">${needsDecision ? 'Decide' : 'Review'}</span>`
     : '';
 
   return `
@@ -1368,10 +1367,10 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
           ${statusBadge}
           ${
             ackable
-              ? `<button class="btn-ghost btn-xs" data-ack-id="${escapeHtml(t.task_id)}" title="${needsDecision ? decisionAckLabel : '签收'}" ${ackInFlight.has(t.task_id) ? 'disabled' : ''}>${needsDecision ? '放行' : '签收'}</button>`
+              ? `<button class="btn-ghost btn-xs" data-ack-id="${escapeHtml(t.task_id)}" title="${needsDecision ? decisionAckLabel : 'Sign off'}" ${ackInFlight.has(t.task_id) ? 'disabled' : ''}>${needsDecision ? 'Clear' : 'Sign off'}</button>`
               : ''
           }
-          ${isRunning ? `<button class="btn-cancel btn-cancel-xs" data-cancel-id="${escapeHtml(t.task_id)}">${compact ? '停' : '终止'}</button>` : ''}
+          ${isRunning ? `<button class="btn-cancel btn-cancel-xs" data-cancel-id="${escapeHtml(t.task_id)}">${compact ? 'Stop' : 'Terminate'}</button>` : ''}
         </div>
       </div>
       ${metaText ? `<div class="task-meta task-meta-1" title="${escapeHtml(metaText)}">${escapeHtml(metaText)}</div>` : ''}
@@ -1404,7 +1403,7 @@ function renderTasksSection(
 ): string {
   const renderRows = (items: TaskItem[]) => items.length
     ? items.map((t) => renderBoardTaskCard(t, false)).join('')
-    : '<div class="empty-tasks">暂无任务</div>';
+    : '<div class="empty-tasks">No tasks</div>';
 
   const rows = `<div id="task-board" style="display:grid;grid-template-columns:repeat(4,minmax(230px,1fr));gap:10px;overflow-x:auto;align-items:start">
       ${Object.entries(boardColumns).map(([key, title]) => {
@@ -1446,12 +1445,12 @@ function renderCompactRow(
     const tone = !win ? 'muted' : rem <= 10 ? 'danger' : rem < 20 ? 'warn' : '';
     const fillClass = tone ? `tone-${tone}` : `bar-${theme}`;
     const warnFlag = tone === 'danger' || tone === 'warn'
-      ? `<span class="quota-flag quota-flag-${tone}">${tone === 'danger' ? '紧张' : '偏低'}</span>`
+      ? `<span class="quota-flag quota-flag-${tone}">${tone === 'danger' ? 'Critical' : 'Low'}</span>`
       : '';
     const rightMeta = win
       ? `<strong class="accent-${theme}">${rem.toFixed(0)}%</strong><span class="mini-reset">${escapeHtml(formatShortCountdown(win.resets_at))}</span>`
       : `<span class="mini-muted">${escapeHtml(fallbackText || status || '...')}</span>`;
-    const tip = win ? `${name} ${label} 剩余 ${rem.toFixed(0)}%${progress ? ' · ' + windowTimeHint(progress) : ''}` : '';
+    const tip = win ? `${name} ${label} ${rem.toFixed(0)}% left${progress ? ' · ' + windowTimeHint(progress) : ''}` : '';
     const html = `
       <div class="mini-window">
         <div class="mini-head">
@@ -1486,11 +1485,11 @@ function renderCompactDeepSeekRow(ds: DeepSeekQuota | undefined): string {
   );
   const top = balances[0];
   let valHtml = `<span class="mini-muted">${escapeHtml(ds?.status || '...')}</span>`;
-  let tip = 'DeepSeek API 余额';
+  let tip = 'DeepSeek API balance';
   if (ok && top) {
     const symbol = top.currency === 'CNY' ? '¥' : top.currency === 'USD' ? '$' : '';
     valHtml = `<strong class="accent-deepseek">${symbol}${escapeHtml(top.total_balance)}</strong><span class="mini-reset">${escapeHtml(top.currency)}</span>`;
-    tip = `总额 ${symbol}${top.total_balance} ${top.currency}（充值 ${symbol}${top.topped_up_balance ?? '0'} / 赠金 ${symbol}${top.granted_balance ?? '0'}）`;
+    tip = `Total ${symbol}${top.total_balance} ${top.currency} (topped up ${symbol}${top.topped_up_balance ?? '0'} / granted ${symbol}${top.granted_balance ?? '0'})`;
   }
 
   return `
@@ -1522,20 +1521,20 @@ function renderCompactTasks(
   for (const task of tasks) grouped[taskBoardColumn(task)].push(task);
 
   const filters = [
-    { key: 'running', label: '运行', title: boardColumns.running, items: grouped.running },
+    { key: 'running', label: 'Run', title: boardColumns.running, items: grouped.running },
     {
       key: 'todo',
-      label: '待办',
+      label: 'Todo',
       title: `${boardColumns.needs_decision} + ${boardColumns.to_review}`,
       items: [...grouped.needs_decision, ...grouped.to_review],
     },
-    { key: 'done', label: '已签', title: boardColumns.done, items: grouped.done },
+    { key: 'done', label: 'Done', title: boardColumns.done, items: grouped.done },
   ] as const;
 
   let rows: string;
   if (compactBoardFilter === 'all') {
     rows = !tasks.length
-      ? `<div class="empty-tasks empty-tasks-sm">暂无派单任务</div>`
+      ? `<div class="empty-tasks empty-tasks-sm">No tasks yet</div>`
       : (Object.entries(boardColumns) as [keyof typeof boardColumns, string][])
           .map(([key, title]) => {
             const items = grouped[key];
@@ -1556,7 +1555,7 @@ function renderCompactTasks(
     const active = filters.find((f) => f.key === compactBoardFilter)!;
     rows = active.items.length
       ? `<div class="task-list">${active.items.map(renderCompactBoardCard).join('')}</div>`
-      : `<div class="empty-tasks empty-tasks-sm">暂无 ${escapeHtml(active.title)} 任务</div>`;
+      : `<div class="empty-tasks empty-tasks-sm">No ${escapeHtml(active.title)} tasks</div>`;
   }
 
   return `
@@ -1566,7 +1565,7 @@ function renderCompactTasks(
         ${
           panelTab === 'tasks'
             ? `<div class="filter-group">
-                <button class="filter-btn filter-btn-xs ${compactBoardFilter === 'all' ? 'active' : ''}" data-compact-board="all" title="All">全 <span class="filter-count">${tasks.length}</span></button>
+                <button class="filter-btn filter-btn-xs ${compactBoardFilter === 'all' ? 'active' : ''}" data-compact-board="all" title="All">All <span class="filter-count">${tasks.length}</span></button>
                 ${filters
                   .map(
                     ({ key, label, title, items }) =>
@@ -1594,7 +1593,7 @@ function renderProviderList(entries: [{ status?: string } | undefined, () => str
   const visible = entries.filter(([info]) => !isProviderHidden(info));
   return visible.length
     ? visible.map(([, renderEntry]) => renderEntry()).join('')
-    : '<div class="card-note">未检测到已登录的 CLI 或 API Key，请先登录后点击刷新。</div>';
+    : '<div class="card-note">No signed-in CLI or API key detected. Sign in, then click Refresh.</div>';
 }
 
 function renderCompactBody(
@@ -1631,48 +1630,48 @@ function renderCostReviewSection(d: Partial<TaskDetail>): string {
 
   const boxes: string[] = [];
   if (d.elapsed_seconds != null) {
-    const sub = cs?.turns_or_steps ? `共 ${cs.turns_or_steps} 步/轮` : `第 ${d.rounds || 1} 轮`;
+    const sub = cs?.turns_or_steps ? `Steps/turns: ${cs.turns_or_steps}` : `Round ${d.rounds || 1}`;
     boxes.push(
-      `<div class="cost-box"><div class="cost-k">执行耗时</div><div class="cost-v">${escapeHtml(String(d.elapsed_seconds))}s</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
+      `<div class="cost-box"><div class="cost-k">Duration</div><div class="cost-v">${escapeHtml(String(d.elapsed_seconds))}s</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
     );
   }
   if (cs && (cs.input_tokens || 0) > 0) {
     const sub =
       cs.cache_hit_percent != null
-        ? `缓存命中 ${cs.cache_hit_percent.toFixed(1)}%`
+        ? `Cache hit ${cs.cache_hit_percent.toFixed(1)}%`
         : cs.cache_read_tokens
-          ? `缓存 ${formatTokens(cs.cache_read_tokens)}`
-          : '无缓存命中';
+          ? `Cached ${formatTokens(cs.cache_read_tokens)}`
+          : 'No cache hits';
     boxes.push(
-      `<div class="cost-box"><div class="cost-k">输入 Token</div><div class="cost-v">${formatTokens(cs.input_tokens)}</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
+      `<div class="cost-box"><div class="cost-k">Input tokens</div><div class="cost-v">${formatTokens(cs.input_tokens)}</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
     );
   }
   if (cs && (cs.output_tokens || 0) > 0) {
-    const sub = cs.thinking_tokens ? `含思考 ${formatTokens(cs.thinking_tokens)}` : '正文与工具输出';
+    const sub = cs.thinking_tokens ? `Thinking ${formatTokens(cs.thinking_tokens)}` : 'Text and tool output';
     boxes.push(
-      `<div class="cost-box"><div class="cost-k">输出 Token</div><div class="cost-v">${formatTokens(cs.output_tokens)}</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
+      `<div class="cost-box"><div class="cost-k">Output tokens</div><div class="cost-v">${formatTokens(cs.output_tokens)}</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
     );
   }
   if (cs?.cost_usd != null) {
     const sub =
-      cs.five_hour_delta_percent != null ? `5h 窗口 -${cs.five_hour_delta_percent.toFixed(1)}%` : 'CLI 上报费用';
+      cs.five_hour_delta_percent != null ? `5h window -${cs.five_hour_delta_percent.toFixed(1)}%` : 'Reported by CLI';
     boxes.push(
-      `<div class="cost-box"><div class="cost-k">任务费用</div><div class="cost-v accent-claude">$${cs.cost_usd.toFixed(3)}</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
+      `<div class="cost-box"><div class="cost-k">Task cost</div><div class="cost-v accent-claude">$${cs.cost_usd.toFixed(3)}</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
     );
   } else if (cs?.estimated_cny != null) {
     boxes.push(
-      `<div class="cost-box"><div class="cost-k">估算费用</div><div class="cost-v accent-deepseek">~¥${cs.estimated_cny.toFixed(3)}</div><div class="cost-sub">按官方标准价估算</div></div>`,
+      `<div class="cost-box"><div class="cost-k">Est. cost</div><div class="cost-v accent-deepseek">~¥${cs.estimated_cny.toFixed(3)}</div><div class="cost-sub">At official list price</div></div>`,
     );
   } else if (cs?.five_hour_delta_percent != null) {
     boxes.push(
-      `<div class="cost-box"><div class="cost-k">5h 额度消耗</div><div class="cost-v">-${cs.five_hour_delta_percent.toFixed(1)}%</div><div class="cost-sub">任务前后差值</div></div>`,
+      `<div class="cost-box"><div class="cost-k">5h quota used</div><div class="cost-v">-${cs.five_hour_delta_percent.toFixed(1)}%</div><div class="cost-sub">Before/after delta</div></div>`,
     );
   }
 
   if (boxes.length === 0) return '';
   return `
     <section class="detail-section">
-      <div class="detail-sec-head"><h4>消耗复盘</h4></div>
+      <div class="detail-sec-head"><h4>Usage review</h4></div>
       <div class="cost-grid">${boxes.join('')}</div>
     </section>
   `;
@@ -1683,18 +1682,18 @@ function renderTaskActions(task?: TaskItem): string {
   const saving = task && ackInFlight.has(task.task_id);
   return `
     <div class="detail-chips">
-      <button id="btn-task-diff" class="btn-ghost btn-sm" ${diffState.loading ? 'disabled' : ''}>${diffState.loading ? '正在读取 Diff…' : '查看 Diff'}</button>
+      <button id="btn-task-diff" class="btn-ghost btn-sm" ${diffState.loading ? 'disabled' : ''}>${diffState.loading ? 'Loading diff…' : 'View diff'}</button>
       ${task && task.status !== 'running' ? `
-        ${task.acked ? '<span class="badge badge-ok">已签收</span>' : ''}
-        <button id="btn-task-ack" class="btn-ghost btn-sm" ${saving ? 'disabled' : ''}>${saving ? '保存中…' : task.acked ? '取消签收' : taskBoardColumn(task) === 'needs_decision' ? decisionAckLabel : '签收'}</button>
+        ${task.acked ? '<span class="badge badge-ok">Signed off</span>' : ''}
+        <button id="btn-task-ack" class="btn-ghost btn-sm" ${saving ? 'disabled' : ''}>${saving ? 'Saving…' : task.acked ? 'Undo sign-off' : taskBoardColumn(task) === 'needs_decision' ? decisionAckLabel : 'Sign off'}</button>
       ` : ''}
     </div>
     ${task ? renderAckNote(task) : ''}
     ${ackError ? `<div class="banner banner-danger" role="alert">${escapeHtml(ackError)}</div>` : ''}
     ${diffState.error ? `<div class="banner" role="alert">${escapeHtml(diffState.error)}</div>` : ''}
     ${diff ? `<section class="detail-section">
-      <div class="detail-sec-head"><h4>工作区变更 · ${escapeHtml(diff.changed_file_count)} 个文件（含 ${escapeHtml(diff.untracked_count)} 个未跟踪）</h4></div>
-      <pre class="detail-pre">${escapeHtml(diff.diff_stat || '暂无 Diff 统计')}</pre>
+      <div class="detail-sec-head"><h4>Workspace changes · files: ${escapeHtml(diff.changed_file_count)} (untracked: ${escapeHtml(diff.untracked_count)})</h4></div>
+      <pre class="detail-pre">${escapeHtml(diff.diff_stat || 'No diff stats')}</pre>
     </section>` : ''}
   `;
 }
@@ -1718,17 +1717,17 @@ function renderTaskDetailOverlay(): string {
 
   const metaChips: string[] = [];
   if (worker) metaChips.push(worker.toUpperCase());
-  metaChips.push(`第 ${d.rounds || 1} 轮`);
+  metaChips.push(`Round ${d.rounds || 1}`);
   if (d.model) {
     const mFrom = d.quota_guard?.model_downgraded_from;
-    metaChips.push(mFrom && mFrom !== d.model ? `模型: ${d.model} (降自 ${mFrom})` : `模型: ${d.model}`);
+    metaChips.push(mFrom && mFrom !== d.model ? `Model: ${d.model} (from ${mFrom})` : `Model: ${d.model}`);
   }
   if (d.reasoning_effort) {
     const eFrom = d.quota_guard?.downgraded_from;
-    metaChips.push(eFrom && eFrom !== d.reasoning_effort ? `强度: ${d.reasoning_effort} (降自 ${eFrom})` : `强度: ${d.reasoning_effort}`);
+    metaChips.push(eFrom && eFrom !== d.reasoning_effort ? `Effort: ${d.reasoning_effort} (from ${eFrom})` : `Effort: ${d.reasoning_effort}`);
   }
-  if (d.sandbox_mode) metaChips.push(`权限: ${d.sandbox_mode}`);
-  if (d.elapsed_seconds != null) metaChips.push(`耗时 ${d.elapsed_seconds}s`);
+  if (d.sandbox_mode) metaChips.push(`Sandbox: ${d.sandbox_mode}`);
+  if (d.elapsed_seconds != null) metaChips.push(`Time ${d.elapsed_seconds}s`);
   const usageChips = formatUsageSummary(d.usage);
 
   const outputText = (d.output || '').trim();
@@ -1745,7 +1744,7 @@ function renderTaskDetailOverlay(): string {
       <div class="detail-drawer" role="dialog" aria-modal="true">
         <header class="detail-head">
           <div class="detail-head-left">
-            <button id="btn-detail-close" class="btn-ghost btn-sm" title="返回列表">← 返回</button>
+            <button id="btn-detail-close" class="btn-ghost btn-sm" title="Back to list">← Back</button>
             ${avatarHtml}
             <div class="detail-title-wrap">
               <h2 class="detail-title" title="${escapeHtml(d.label || selectedTaskId)}">${escapeHtml(d.label || selectedTaskId)}</h2>
@@ -1754,8 +1753,8 @@ function renderTaskDetailOverlay(): string {
           </div>
           <div class="detail-head-right">
             ${statusBadge}
-            ${isRunning ? `<button class="btn-cancel" data-cancel-id="${escapeHtml(selectedTaskId)}">终止</button>` : ''}
-            <button id="btn-detail-refresh" class="btn-ghost btn-sm" ${detailLoading ? 'disabled' : ''} title="刷新详情">
+            ${isRunning ? `<button class="btn-cancel" data-cancel-id="${escapeHtml(selectedTaskId)}">Terminate</button>` : ''}
+            <button id="btn-detail-refresh" class="btn-ghost btn-sm" ${detailLoading ? 'disabled' : ''} title="Refresh details">
               ${detailLoading ? '…' : '↻'}
             </button>
           </div>
@@ -1780,7 +1779,7 @@ function renderTaskDetailOverlay(): string {
 
           ${
             d.working_dir
-              ? `<div class="detail-kv"><span class="detail-k">工作目录</span><code class="detail-v">${escapeHtml(d.working_dir)}</code></div>`
+              ? `<div class="detail-kv"><span class="detail-k">Working dir</span><code class="detail-v">${escapeHtml(d.working_dir)}</code></div>`
               : ''
           }
 
@@ -1788,7 +1787,7 @@ function renderTaskDetailOverlay(): string {
             d.error
               ? `
                 <section class="detail-section detail-section-err">
-                  <div class="detail-sec-head"><h4>报错信息</h4></div>
+                  <div class="detail-sec-head"><h4>Error</h4></div>
                   <pre class="detail-pre detail-pre-err">${escapeHtml(d.error)}</pre>
                 </section>
               `
@@ -1797,24 +1796,24 @@ function renderTaskDetailOverlay(): string {
 
           <section class="detail-section">
             <div class="detail-sec-head">
-              <h4>最终返回结果</h4>
+              <h4>Final output</h4>
               ${
                 outputText
                   ? `<div class="detail-sec-actions">
-                      <button id="btn-toggle-raw-out" class="btn-ghost btn-xs">${showRawOutput ? '富文本视图' : '查看原文'}</button>
-                      <button id="btn-copy-output" class="btn-ghost btn-xs">${escapeHtml(copyFeedback || '复制结果')}</button>
+                      <button id="btn-toggle-raw-out" class="btn-ghost btn-xs">${showRawOutput ? 'Rich view' : 'View source'}</button>
+                      <button id="btn-copy-output" class="btn-ghost btn-xs">${escapeHtml(copyFeedback || 'Copy result')}</button>
                     </div>`
                   : ''
               }
             </div>
             ${
               detailLoading && !selectedTaskDetail
-                ? `<div class="detail-empty">正在加载完整返回内容...</div>`
+                ? `<div class="detail-empty">Loading full output...</div>`
                 : outputText
                   ? showRawOutput
                     ? `<pre class="detail-pre detail-output">${escapeHtml(outputText)}</pre>`
                     : `<div class="detail-md">${renderMarkdown(outputText)}</div>`
-                  : `<div class="detail-empty">${isRunning ? '任务正在执行中，完成后会在此展示最终总结与返回结果。下方可查看实时执行轨迹。' : '该任务暂无文本返回内容。'}</div>`
+                  : `<div class="detail-empty">${isRunning ? 'Task is running. The final summary and output appear here when it finishes; the live trace is below.' : 'This task returned no text output.'}</div>`
             }
           </section>
 
@@ -1822,7 +1821,7 @@ function renderTaskDetailOverlay(): string {
             files.length > 0
               ? `
                 <section class="detail-section">
-                  <div class="detail-sec-head"><h4>涉及文件 (${files.length})</h4></div>
+                  <div class="detail-sec-head"><h4>Files touched (${files.length})</h4></div>
                   <ul class="detail-file-list">
                     ${files.map((f) => `<li><code>${escapeHtml(f)}</code></li>`).join('')}
                   </ul>
@@ -1833,8 +1832,8 @@ function renderTaskDetailOverlay(): string {
 
           <section class="detail-section">
             <div class="detail-sec-head">
-              <h4>执行轨迹 (${logsToDisplay.length})</h4>
-              <button id="btn-toggle-raw" class="btn-ghost btn-xs">${showRawLogs ? '切回易读视图' : '查看原始 JSON'}</button>
+              <h4>Execution trace (${logsToDisplay.length})</h4>
+              <button id="btn-toggle-raw" class="btn-ghost btn-xs">${showRawLogs ? 'Readable view' : 'Raw JSON'}</button>
             </div>
             ${
               logsToDisplay.length > 0
@@ -1846,7 +1845,7 @@ function renderTaskDetailOverlay(): string {
                       )
                       .join('')}
                   </div>`
-                : `<div class="detail-empty">暂无执行日志</div>`
+                : `<div class="detail-empty">No execution logs</div>`
             }
           </section>
 
@@ -1854,7 +1853,7 @@ function renderTaskDetailOverlay(): string {
             d.prompt
               ? `
                 <details class="detail-fold">
-                  <summary>查看派单提示词（Prompt）</summary>
+                  <summary>View dispatch prompt</summary>
                   <pre class="detail-pre detail-prompt">${escapeHtml(d.prompt)}</pre>
                 </details>
               `
@@ -1865,7 +1864,7 @@ function renderTaskDetailOverlay(): string {
             d.last_feedback
               ? `
                 <details class="detail-fold">
-                  <summary>查看最近一轮返工意见（Feedback）</summary>
+                  <summary>View latest revision feedback</summary>
                   <pre class="detail-pre detail-prompt">${escapeHtml(d.last_feedback)}</pre>
                 </details>
               `
@@ -1892,21 +1891,21 @@ function render(): void {
   const updatedText = quotas.updated_at
     ? new Date(quotas.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     : '--:--:--';
-  const cacheTag = quotas.cached ? `（缓存 ${Math.round(quotas.cache_age_seconds || 0)}s）` : '（实时）';
+  const cacheTag = quotas.cached ? `(cached ${Math.round(quotas.cache_age_seconds || 0)}s)` : '(live)';
   const note = bannerNote || quotas.cooldown_note || '';
-  const toggleLabel = compact ? '展开完整' : '极简模式';
+  const toggleLabel = compact ? 'Full view' : 'Compact';
 
   const mainHtml = compact
     ? `
       <div class="shell shell-compact">
         <header class="topbar topbar-compact">
           <div class="compact-title-wrap">
-            <h1>5h 剩余监控</h1>
+            <h1>5h Quota Left</h1>
             <span class="subtitle">${escapeHtml(updatedText)}</span>
           </div>
           <div class="top-actions">
             <button id="btn-mode" class="btn-ghost">${toggleLabel}</button>
-            <button id="btn-refresh" class="btn-primary btn-sm" ${isRefreshing ? 'disabled' : ''} title="强制刷新额度">
+            <button id="btn-refresh" class="btn-primary btn-sm" ${isRefreshing ? 'disabled' : ''} title="Force quota refresh">
               ${isRefreshing ? '…' : '↻'}
             </button>
           </div>
@@ -1920,12 +1919,12 @@ function render(): void {
         <header class="topbar">
           <div>
             <h1>Multi-Agent Monitor</h1>
-            <div class="subtitle">最后更新 ${escapeHtml(updatedText)} ${escapeHtml(cacheTag)} · 刷新不耗 Gemini Token</div>
+            <div class="subtitle">Updated ${escapeHtml(updatedText)} ${escapeHtml(cacheTag)} · Refresh uses no Gemini tokens</div>
           </div>
           <div class="top-actions">
             <button id="btn-mode" class="btn-ghost">${toggleLabel}</button>
             <button id="btn-refresh" class="btn-primary" ${isRefreshing ? 'disabled' : ''}>
-              ${isRefreshing ? '刷新中...' : '↻ 刷新额度'}
+              ${isRefreshing ? 'Refreshing...' : '↻ Refresh quota'}
             </button>
           </div>
         </header>
@@ -2020,7 +2019,7 @@ function render(): void {
       const tid = btn.dataset.cancelId;
       if (!tid) return;
       btn.disabled = true;
-      btn.textContent = '终止中...';
+      btn.textContent = 'Stopping...';
       try {
         await app.callServerTool({ name: 'monitor_cancel_task', arguments: { task_id: tid } });
         await fetchSnapshot(false);
@@ -2028,7 +2027,7 @@ function render(): void {
           await loadTaskDetail(tid);
         }
       } catch (err) {
-        bannerNote = `取消任务失败: ${String(err)}`;
+        bannerNote = `Failed to cancel task:${String(err)}`;
         render();
       }
     });
@@ -2103,9 +2102,9 @@ function render(): void {
     copyBtn.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(text);
-        copyFeedback = '已复制';
+        copyFeedback = 'Copied';
       } catch {
-        copyFeedback = '复制失败';
+        copyFeedback = 'Copy failed';
       }
       render();
       window.setTimeout(() => {
@@ -2129,15 +2128,15 @@ async function loadTaskDiff(taskId: string): Promise<void> {
     const diff = res.structuredContent as unknown as TaskDiff | undefined;
     const message = res.content?.find((item) => item.type === 'text')?.text;
     if (diff?.timed_out) {
-      diffState = { error: `读取 Diff 超时，请重试。${diff.error || ''}` };
+      diffState = { error: `Diff read timed out. Please retry. ${diff.error || ''}` };
     } else if (res.isError || diff?.error || !diff || diff.task_id !== taskId) {
-      diffState = { error: diff?.error || message || '未能读取 Diff。' };
+      diffState = { error: diff?.error || message || 'Could not read the diff.' };
     } else {
       diffState = { result: diff };
     }
   } catch (err) {
     if (diffState !== request) return;
-    diffState = { error: `读取 Diff 失败：${String(err)}` };
+    diffState = { error: `Failed to read diff:${String(err)}` };
   }
   render();
 }
@@ -2153,7 +2152,7 @@ async function toggleTaskAck(task: TaskItem): Promise<void> {
     const res = await app.callServerTool({ name: 'monitor_ack_task', arguments: { task_id: taskId, round: task.rounds || 1, acked } });
     const result = res.structuredContent;
     if (res.isError || result?.task_id !== taskId || result.acked !== acked) {
-      throw new Error(res.content?.find((item) => item.type === 'text')?.text || '未收到签收确认');
+      throw new Error(res.content?.find((item) => item.type === 'text')?.text || 'No sign-off confirmation received');
     }
     const current = latestSnapshot?.tasks?.find((t) => t.task_id === taskId);
     const fields = { acked, acked_round: result.acked_round, ack_note: result.ack_note };
@@ -2161,7 +2160,7 @@ async function toggleTaskAck(task: TaskItem): Promise<void> {
       if (item?.task_id === taskId && (item.rounds || 1) === (task.rounds || 1)) Object.assign(item, fields);
     }
   } catch (err) {
-    const message = `更新签收状态失败：${String(err)}`;
+    const message = `Failed to update sign-off:${String(err)}`;
     if (selectedTaskId === taskId) ackError = message;
     else bannerNote = message;
   } finally {
@@ -2210,15 +2209,15 @@ async function loadTaskDetail(taskId: string): Promise<void> {
     if (sc) {
       selectedTaskDetail = sc;
     } else if ((res as { isError?: boolean }).isError) {
-      detailError = '未能读取该任务的详细记录。';
+      detailError = 'Could not read the task record.';
     }
   } catch (err) {
     if (selectedTaskId !== taskId) return;
     const msg = String(err);
     if (msg.includes('Unknown tool') || msg.includes('-32602')) {
-      detailError = '当前 MCP 进程尚未重启，暂显示摘要。请在 MCP Servers 中重启 multi-agent-dispatcher 后即可查看完整返回结果与全部日志。';
+      detailError = 'The MCP process has not restarted yet, so only a summary is shown. Restart multi-agent-dispatcher in MCP Servers to see the full output and all logs.';
     } else {
-      detailError = `加载详情失败: ${msg}`;
+      detailError = `Failed to load details:${msg}`;
     }
   } finally {
     detailLoading = false;
@@ -2256,11 +2255,11 @@ async function loadBenchmarkDetail(benchmarkId: string): Promise<void> {
     if (sc) {
       selectedBenchmarkDetail = sc;
     } else if ((res as { isError?: boolean }).isError) {
-      benchDetailError = '未能读取该盲测记录。';
+      benchDetailError = 'Could not read the benchmark record.';
     }
   } catch (err) {
     if (selectedBenchmarkId !== benchmarkId) return;
-    benchDetailError = `加载盲测详情失败: ${String(err)}`;
+    benchDetailError = `Failed to load benchmark details:${String(err)}`;
   } finally {
     benchDetailLoading = false;
     render();
@@ -2283,7 +2282,7 @@ async function fetchSnapshot(forceRefresh: boolean): Promise<void> {
       bannerNote = sc.quotas?.cooldown_note || '';
     }
   } catch (err) {
-    bannerNote = `刷新失败: ${String(err)}`;
+    bannerNote = `Refresh failed:${String(err)}`;
   } finally {
     isRefreshing = false;
     render();

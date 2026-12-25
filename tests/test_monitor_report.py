@@ -40,10 +40,10 @@ class AcceptanceTests(unittest.TestCase):
         self.assertTrue(view["output_truncated"])
         self.assertEqual(view["status"], "completed")
         self.assertEqual(view["ac_gate"]["missing"], [3])
-        self.assertIn("未执行 [AC-2] second", view["hint"])
+        self.assertIn("Not run [AC-2] second", view["hint"])
         self.assertNotIn("dummy", view["hint"])
         self.assertNotIn("已验证", view["hint"])
-        excerpt = view["hint"].split("[AC-3] ")[1].split(" 未执行")[0]
+        excerpt = view["hint"].split("[AC-3] ")[1].split(" Not run")[0]
         self.assertIn("[REDACTED:env]", excerpt)
         self.assertLessEqual(len(excerpt), 80)
         task["status"] = "running"
@@ -241,7 +241,7 @@ class MonitorTaskToolsTests(unittest.TestCase):
 
     def test_monitor_bundle_ack_controls(self):
         html = (Path(__file__).resolve().parents[1] / "ui/dist/monitor.html").read_text(encoding="utf-8")
-        for marker in ("裁决完毕并签收", "data-ack-id", "monitor_ack_task", "acked_round", "ack_note"):
+        for marker in ("Resolve & sign off", "data-ack-id", "monitor_ack_task", "acked_round", "ack_note"):
             self.assertIn(marker, html)
         self.assertRegex(html, r'monitor_ack_task".{0,80}round:\w+\.rounds\|\|1')
 

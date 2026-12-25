@@ -93,7 +93,7 @@ _TYPE_KEYWORDS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ),
 )
 
-# Use ASCII word boundaries so CJK-adjacent English (e.g. "请fix登录超时", "分析error日志") still matches,
+# Use ASCII word boundaries so CJK-adjacent English still matches,
 # while substrings inside larger ASCII words (e.g. "prefix") do not.
 _EN_KEYWORD_PATTERNS: tuple[tuple[str, tuple[str, ...], re.Pattern[str]], ...] = tuple(
     (

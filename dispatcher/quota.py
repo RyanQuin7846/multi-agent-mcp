@@ -386,12 +386,12 @@ def evaluate_worker_quota(
                 and (not isinstance(fh_rem, (int, float)) or fh_rem >= warn_pct)
                 and (not isinstance(wk_rem, (int, float)) or wk_rem >= warn_pct_7d)
             ):
-                alternatives.append(f"{alt} (5h 剩 {fh_rem:.0f}%)" if isinstance(fh_rem, (int, float)) else f"{alt} (周剩 {wk_rem:.0f}%)")
+                alternatives.append(f"{alt} (5h: {fh_rem:.0f}% left)" if isinstance(fh_rem, (int, float)) else f"{alt} (weekly: {wk_rem:.0f}% left)")
         elif alt == "deepseek" and alt_info.get("is_available"):
             bal, cur = _pick_deepseek_primary_balance(alt_info)
             if bal is None or bal >= ds_warn:
                 sym = "¥" if cur == "CNY" else ("$" if cur == "USD" else "")
-                alternatives.append(f"deepseek (余额 {sym}{bal:.2f})" if bal is not None else "deepseek (余额充足)")
+                alternatives.append(f"deepseek (balance: {sym}{bal:.2f})" if bal is not None else "deepseek (sufficient balance)")
 
     level = "ok"
     reason_prefix = ""
@@ -430,10 +430,10 @@ def evaluate_worker_quota(
         warn_t, crit_t = (warn_pct_7d, crit_pct_7d) if min_win == "7d" else (warn_pct, crit_pct)
         if sev == 2:
             level = "critical"
-            reason_prefix = f"{w} {min_win} 额度紧张（仅剩 {min_rem:.1f}% ≤ {crit_t:.0f}%）"
+            reason_prefix = f"{w} {min_win} quota is critical ({min_rem:.1f}% remaining ≤ {crit_t:.0f}%)"
         elif sev == 1:
             level = "warning"
-            reason_prefix = f"{w} {min_win} 额度偏低（剩余 {min_rem:.1f}% < {warn_t:.0f}%）"
+            reason_prefix = f"{w} {min_win} quota is low ({min_rem:.1f}% remaining < {warn_t:.0f}%)"
     elif w == "deepseek":
         bal, cur = _pick_deepseek_primary_balance(info)
         result["balance"] = bal
@@ -441,10 +441,10 @@ def evaluate_worker_quota(
         sym = "¥" if cur == "CNY" else ("$" if cur == "USD" else "")
         if not info.get("is_available") or (bal is not None and bal <= ds_crit):
             level = "critical"
-            reason_prefix = f"deepseek 余额紧张（剩余 {sym}{bal:.2f}）" if bal is not None else "deepseek 余额不足"
+            reason_prefix = f"deepseek balance is critical ({sym}{bal:.2f} left)" if bal is not None else "Insufficient deepseek balance"
         elif bal is not None and bal < ds_warn:
             level = "warning"
-            reason_prefix = f"deepseek 余额偏低（剩余 {sym}{bal:.2f} < {sym}{ds_warn:.0f}）"
+            reason_prefix = f"deepseek balance is low ({sym}{bal:.2f} left < {sym}{ds_warn:.0f})"
 
     if level == "ok":
         result["level"] = "ok"
@@ -465,27 +465,27 @@ def evaluate_worker_quota(
             result["model_downgraded"] = True
             result["model_downgraded_from"] = baseline_model
             result["auto_downgraded"] = True
-            actions.append(f"模型已从 {baseline_model} 自动降级为 {next_model}")
+            actions.append(f"automatically downgraded the model from {baseline_model} to {next_model}")
         if downgraded_effort and downgraded_effort != baseline_effort:
             result["effective_effort"] = downgraded_effort
             result["downgraded_from"] = baseline_effort
             result["auto_downgraded"] = True
-            actions.append(f"推理强度已从 {baseline_effort} 降档为 {downgraded_effort}")
-        action_note = "，".join(actions) if actions else "当前已处于最低档位"
+            actions.append(f"reduced reasoning effort from {baseline_effort} to {downgraded_effort}")
+        action_note = ", ".join(actions) if actions else "already at the lowest settings"
     else:
         sugg_parts: list[str] = []
         if next_model and next_model != baseline_model:
-            sugg_parts.append(f"模型 {baseline_model} -> {next_model}")
+            sugg_parts.append(f"model {baseline_model} -> {next_model}")
         if downgraded_effort and downgraded_effort != baseline_effort:
-            sugg_parts.append(f"强度 {baseline_effort} -> {downgraded_effort}")
+            sugg_parts.append(f"reasoning effort {baseline_effort} -> {downgraded_effort}")
         action_note = (
-            f"建议降级（{'，'.join(sugg_parts)}；本次因 auto_downgrade=false 保持原配置）"
+            f"recommended downgrade ({', '.join(sugg_parts)}). Settings unchanged because auto_downgrade=false"
             if sugg_parts
-            else "当前已处于最低档位"
+            else "already at the lowest settings"
         )
 
-    alt_note = f"；可考虑分流给：{' / '.join(alternatives)}" if alternatives else ""
-    result["message"] = f"{reason_prefix}，{action_note}{alt_note}。"
+    alt_note = f". Consider routing work to {' / '.join(alternatives)}" if alternatives else ""
+    result["message"] = f"{reason_prefix}: {action_note}{alt_note}."
     return result
 
 
@@ -888,7 +888,7 @@ def fetch_claude_quota(timeout_seconds: int = 10) -> dict[str, Any]:
             "weekly": None,
             "local_usage": local_stats,
             **({} if status == "local_only" else {"error": "Claude CLI not found." if status == "unavailable" else "Claude not logged in."}),
-            "note": "未在 ~/.claude/.credentials.json 找到 OAuth Token，仅展示本地 5h/7d Token 统计。",
+            "note": "No OAuth token found in ~/.claude/.credentials.json. Showing only local 5h/7d token counts.",
             "fetched_at": _now_iso(),
         }
 
@@ -932,7 +932,7 @@ def fetch_claude_quota(timeout_seconds: int = 10) -> dict[str, Any]:
         if exc.code == 429:
             err_msg = "HTTP 429 (rate limited; using cached/local view)"
         elif exc.code == 401:
-            err_msg = "HTTP 401（短期 Token 已过期，自动续期未生效，请在终端运行 claude 登录后刷新）"
+            err_msg = "HTTP 401 (the short-lived token expired and automatic renewal failed). Run claude in a terminal to sign in, then refresh."
         return {
             "status": "local_only",
             "source": "local_logs_fallback",
@@ -1022,7 +1022,7 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
         return {
             "status": "unavailable",
             "source": "agy usage --json",
-            "error": "未找到 agy CLI。请运行 `irm https://antigravity.google/cli/install.ps1 | iex` 安装或在 mcp_config.json 设置 AGY_BIN。",
+            "error": "agy CLI not found. Install it with `irm https://antigravity.google/cli/install.ps1 | iex` or set AGY_BIN in mcp_config.json.",
         }
 
     cmd = _build_windows_safe_cmd([binary, "usage", "--json"])
@@ -1299,7 +1299,7 @@ class QuotaService:
                 ):
                     fresh = {
                         **prev_w,
-                        "stale_note": f"沿用上次成功缓存（本次请求：{fresh.get('error', 'rate limited')}）",
+                        "stale_note": f"Using the last successful cached result (latest request: {fresh.get('error', 'rate limited')})",
                         "local_usage": fresh.get("local_usage"),
                     }
                 base[w] = fresh
@@ -1372,7 +1372,7 @@ class QuotaService:
                             **self._cache,
                             "cached": True,
                             "cache_age_seconds": round(age, 1),
-                            "cooldown_note": f"为防止触发官方频率限制，请 {int(self.min_force_interval - age) + 1}s 后再强制刷新。",
+                            "cooldown_note": f"To avoid rate limits, wait {int(self.min_force_interval - age) + 1}s before forcing another refresh.",
                         }
                 if self._inflight is not None:
                     wait_event = self._inflight
@@ -1430,7 +1430,7 @@ class QuotaService:
                 ):
                     claude_data = {
                         **prev_claude,
-                        "stale_note": f"沿用上次成功缓存（本次请求：{claude_data.get('error', 'rate limited')}）",
+                        "stale_note": f"Using the last successful cached result (latest request: {claude_data.get('error', 'rate limited')})",
                         "local_usage": claude_data.get("local_usage"),
                     }
 

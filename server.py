@@ -67,19 +67,19 @@ def _humanize_log_line(line: str) -> str:
             if parsed is not None:
                 ev_type = parsed.get("type")
                 if ev_type == "thread.started":
-                    return "会话已建立"
+                    return "Session started"
                 if ev_type == "turn.started":
-                    return "开始思考与执行"
+                    return "Thinking & executing"
                 if ev_type == "turn.completed":
                     u = parsed.get("usage") or {}
                     in_tok = u.get("input_tokens")
                     out_tok = u.get("output_tokens")
                     parts = []
                     if in_tok is not None:
-                        parts.append(f"输入 {int(in_tok):,}")
+                        parts.append(f"Input {int(in_tok):,}")
                     if out_tok is not None:
-                        parts.append(f"输出 {int(out_tok):,}")
-                    return f"本轮完成（{' · '.join(parts)} tok）" if parts else "本轮完成"
+                        parts.append(f"Output {int(out_tok):,}")
+                    return f"Turn completed ({' · '.join(parts)} tok)" if parts else "Turn completed"
                 if ev_type in ("item.completed", "item.started"):
                     item = parsed.get("item") or {}
                     itype = item.get("type")
@@ -88,21 +88,21 @@ def _humanize_log_line(line: str) -> str:
                         return f"💬 {txt[:160]}"
                     if itype == "command_execution" and item.get("command"):
                         cmd = " ".join(str(item["command"]).split())
-                        return f"⚙️ 执行命令: {cmd[:140]}"
+                        return f"⚙️ Running command: {cmd[:140]}"
                     if itype == "reasoning":
-                        return "💭 推理分析中..."
+                        return "💭 Reasoning..."
                     if itype == "file_change":
-                        return "📝 修改文件"
+                        return "📝 Editing file"
                 if "duration_api_ms" in parsed or "total_cost_usd" in parsed:
                     parts = []
                     if parsed.get("duration_api_ms") is not None:
                         parts.append(f"API {round(float(parsed['duration_api_ms']) / 1000, 1)}s")
                     u = parsed.get("usage") or {}
                     if u.get("output_tokens") is not None:
-                        parts.append(f"输出 {int(u['output_tokens']):,} tok")
+                        parts.append(f"Output {int(u['output_tokens']):,} tok")
                     if parsed.get("total_cost_usd") is not None:
                         parts.append(f"${float(parsed['total_cost_usd']):.2f}")
-                    return f"执行完成（{' · '.join(parts)}）" if parts else "执行完成"
+                    return f"Completed ({' · '.join(parts)})" if parts else "Completed"
 
             # Fallback regex extraction for truncated JSON log lines
             m_text = re.search(r'"type"\s*:\s*"agent_message".*?"text"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
@@ -118,7 +118,7 @@ def _humanize_log_line(line: str) -> str:
                     cmd = json.loads(f'"{m_cmd.group(1)}"')
                 except json.JSONDecodeError:
                     cmd = m_cmd.group(1)
-                return f"⚙️ 执行命令: {' '.join(cmd.split())[:140]}"
+                return f"⚙️ Running command: {' '.join(cmd.split())[:140]}"
             if '"duration_api_ms"' in raw or '"total_cost_usd"' in raw:
                 parts = []
                 m_ms = re.search(r'"duration_api_ms"\s*:\s*(\d+)', raw)
@@ -126,21 +126,21 @@ def _humanize_log_line(line: str) -> str:
                     parts.append(f"API {round(int(m_ms.group(1)) / 1000, 1)}s")
                 m_out = re.search(r'"output_tokens"\s*:\s*(\d+)', raw)
                 if m_out:
-                    parts.append(f"输出 {int(m_out.group(1)):,} tok")
+                    parts.append(f"Output {int(m_out.group(1)):,} tok")
                 m_cost = re.search(r'"total_cost_usd"\s*:\s*([0-9.]+)', raw)
                 if m_cost:
                     parts.append(f"${float(m_cost.group(1)):.2f}")
-                return f"执行完成（{' · '.join(parts)}）" if parts else "执行完成"
+                return f"Completed ({' · '.join(parts)})" if parts else "Completed"
             if '"turn.completed"' in raw:
-                return "本轮执行完成"
+                return "Turn completed"
 
     if s.startswith("[gemini]"):
-        summary = s[8:].strip().replace("launching ", "启动 ", 1).replace("done ", "结束 ", 1)
+        summary = s[8:].strip()
         return f"Gemini · {summary[:160]}"
     if s.startswith("[err]"):
         return f"⚠️ {s[5:].strip()[:160]}"
     if s.startswith("[quota]"):
-        return f"⚡ 额度保护: {s[7:].strip()[:180]}"
+        return f"⚡ Quota protection: {s[7:].strip()[:180]}"
     return s[:180]
 
 
@@ -579,7 +579,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
 
     _register_std_tool(
         name="ack_task",
-        description="仅在用户明确拍板放行或签收后调用。round 必须为当前轮次，acked=false 取消签收。",
+        description="Call only after the user explicitly approves or accepts the work. Use the current round. Set acked=false to revoke acceptance.",
         input_schema=ack_schema,
         handler=_handle_ack_task,
     )
@@ -966,7 +966,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
                 "task_label": {
                     "type": "string",
-                    "description": "Title 'MMDD｜类型｜主题' (类型: 功能/设计/修复/优化/发布/探索/文档/研究; 主题 4-14字). See SKILL.md.",
+                    "description": "Title 'MMDD｜类型｜主题' (type: 功能/设计/修复/优化/发布/探索/文档/研究, topic: 4-14 characters). See SKILL.md.",
                 },
                 "wait_seconds": {
                     "type": "integer",

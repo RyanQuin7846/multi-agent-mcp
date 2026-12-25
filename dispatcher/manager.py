@@ -283,14 +283,14 @@ class DispatchManager:
             recovered_msg: str | None = None
             if was_degraded and point is not None:
                 target_parts = [p for p in (baseline_model, requested_effort) if p]
-                target_label = " / ".join(target_parts) if target_parts else "默认配置"
+                target_label = " / ".join(target_parts) if target_parts else "default settings"
                 if isinstance(point.get("five_hour_remaining"), (int, float)):
                     recovered_msg = (
-                        f"{worker} 5h 额度已恢复（剩 {point['five_hour_remaining']:.1f}%），"
-                        f"已自动切回期望配置（{target_label}）。"
+                        f"{worker} 5h quota recovered ({point['five_hour_remaining']:.1f}% remaining). "
+                        f"Automatically restored the requested settings ({target_label})."
                     )
                 elif point.get("balance") is not None:
-                    recovered_msg = f"{worker} 余额已恢复充足，已自动切回期望配置（{target_label}）。"
+                    recovered_msg = f"{worker} balance recovered. Automatically restored the requested settings ({target_label})."
             return baseline_model, requested_effort, None, point, recovered_msg
 
         if not auto_downgrade and guard.get("level") in ("warning", "critical"):
@@ -481,11 +481,11 @@ class DispatchManager:
         if w not in VALID_WORKERS:
             raise ValueError(f"Unsupported worker '{worker}'. Must be one of: {sorted(VALID_WORKERS)}")
         if model is not None and (not isinstance(model, str) or not model.strip() or ":" in model):
-            raise ValueError("model 不能为空或包含冒号，请传入 model 和独立的 reasoning_effort。")
+            raise ValueError("model must be nonempty and contain no colon. Pass model and reasoning_effort separately.")
         if not isinstance(requires_shell, bool):
             raise ValueError("requires_shell must be a boolean.")
         if w == "deepseek" and requires_shell:
-            raise ValueError("DeepSeek 派单按无 shell 工具处理，requires_shell=True 请改用其他 worker。")
+            raise ValueError("DeepSeek tasks have no shell access. Choose another worker for requires_shell=True.")
         if not is_worker_enabled(w):
             return {"error": worker_disabled_error(w)}
         if role is not None:
@@ -538,13 +538,13 @@ class DispatchManager:
         warnings: list[str] = []
         if w == "deepseek":
             if norm_model and "v4-pro" in norm_model.lower():
-                warnings.append("DeepSeek v4-pro 请确认模型可用性及配额。")
+                warnings.append("Check model availability and quota for DeepSeek v4-pro.")
             if _SHELL_REQUEST.search(prompt):
-                warnings.append("任务可能需要执行命令或测试，DeepSeek 派单按无 shell 工具处理。")
+                warnings.append("This task may require running commands or tests. DeepSeek tasks have no shell access.")
         if sandbox_mode == "full-access" and any(
             _ORIGINAL_PATH.search(str(path).replace("\\", "/")) for path in [*validated_refs, *validated_files]
         ):
-            warnings.append("full-access 涉及核心原稿，提示词只读非硬隔离，建议改用副本。")
+            warnings.append("full-access exposes original source files. Read-only prompt instructions cannot enforce isolation. Use a copy.")
 
         effective_model, effective_effort, quota_guard, quota_before, quota_recovered = self._apply_quota_guard(
             worker=w,
@@ -1388,7 +1388,7 @@ class DispatchManager:
         gate = parse_ac_gate(task.get("output"), acceptance)
         if gate:
             view["ac_gate"] = gate
-            for field, label in (("missing", "缺少引用"), ("unexecuted", "未执行")):
+            for field, label in (("missing", "Missing reference"), ("unexecuted", "Not run")):
                 for n in gate[field]:
                     excerpt = _redact_credentials(acceptance[n - 1]).replace("已验证", "…")[:80]
                     extra_hints.append(f"{label} [AC-{n}] {excerpt}")

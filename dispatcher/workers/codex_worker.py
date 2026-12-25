@@ -73,7 +73,7 @@ def check_codex_health() -> dict[str, Any]:
             "version": None,
             "default_model": default_model,
             "default_effort": default_effort,
-            "hint": "未找到 codex CLI。请先运行 `npm i -g @openai/codex` 安装，并执行 `codex login` 完成订阅登录；如已在自定义路径，请在 mcp_config.json 设置 CODEX_BIN。",
+            "hint": "Codex CLI not found. Run `npm i -g @openai/codex`, then `codex login` to sign in with your subscription. For a custom path, set CODEX_BIN in mcp_config.json.",
         }
     try:
         cmd = ["cmd.exe", "/c", binary, "--version"] if (os.name == "nt" and binary.lower().endswith((".cmd", ".bat"))) else [binary, "--version"]
@@ -277,7 +277,7 @@ def run_codex_task(
         return WorkerResult(
             ok=False,
             output="",
-            error="OpenAI Codex CLI (`codex`) 未安装或不在 PATH 中，请先安装并运行 `codex login` 完成订阅登录，或配置 CODEX_BIN。",
+            error="OpenAI Codex CLI (`codex`) is missing or not on PATH. Install it and run `codex login` to sign in with your subscription, or set CODEX_BIN.",
             raw_exit_code=127,
         )
 

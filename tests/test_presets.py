@@ -38,7 +38,7 @@ class TestPresets(unittest.TestCase):
             self.assertEqual((preset["model"], preset["reasoning_effort"]),
                              presets.resolve_tier(*values[:2]))
         self.assertIn(".agent/reports/", self.defaults["architect"]["preamble"])
-        for phrase in ("默认实现有缺陷", "file:line", "命令输出", "GUESS"):
+        for phrase in ("Assume the implementation has defects", "file:line", "command output", "GUESS"):
             self.assertIn(phrase, self.defaults["reviewer"]["preamble"])
 
     def test_quota_ladders(self):

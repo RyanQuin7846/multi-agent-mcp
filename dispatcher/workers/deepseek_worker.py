@@ -78,17 +78,17 @@ def _validate_worker_report(text: str) -> list[str]:
     """Return format violations in the final report."""
     stripped = text.strip()
     if not stripped:
-        return ["汇报为空"]
+        return ["Empty report"]
 
     lines = text.splitlines()
     violations = []
     if not lines[0].startswith(("结论:", "结论：")):
-        violations.append("首行未直接以结论:开头")
+        violations.append("The first line must start with '结论:'")
     for field in ("结论", "状态", "做了什么", "改动文件", "验收证据", "遗留问题", "待裁决"):
         if not any(line.startswith((f"{field}:", f"{field}：")) for line in lines):
-            violations.append(f"缺少行首字段 {field}:")
+            violations.append(f"Missing field at the start of a line: {field}:")
     if len(stripped.splitlines()) > 25:
-        violations.append("超过25行")
+        violations.append("Report exceeds 25 lines")
     return violations
 
 
@@ -204,7 +204,7 @@ def check_deepseek_health() -> dict[str, Any]:
             "default_model": default_model,
             "reasoner_model": reasoner_model,
             "default_effort": default_effort,
-            "hint": "未检测到环境变量 DEEPSEEK_API_KEY。请在 mcp_config.json 的 env 字段中配置 DEEPSEEK_API_KEY。",
+            "hint": "DEEPSEEK_API_KEY is unset. Set it in the env section of mcp_config.json.",
         }
     return {
         "available": True,
@@ -860,7 +860,7 @@ def run_deepseek_task(
             ok=False,
             output="",
             session_id=session_id,
-            error="缺少 DEEPSEEK_API_KEY 环境变量，请在 mcp_config.json 中配置。",
+            error="Missing DEEPSEEK_API_KEY environment variable. Set it in mcp_config.json.",
             raw_exit_code=1,
         )
 
@@ -872,8 +872,12 @@ def run_deepseek_task(
     # The built-in blind judge has its own JSON contract in dispatcher/benchmark.py.
     is_blind_judge = (
         sandbox_mode == "read-only"
-        and prompt.startswith("你是一位严格、客观的匿名盲测评委（Blind Evaluator）。\n")
-        and "请只输出一个合法 JSON 对象" in prompt
+        and (
+            (prompt.startswith("You are a strict, impartial blind evaluator.\n")
+             and "Return only one valid JSON object" in prompt)
+            or (prompt.startswith("你是一位严格、客观的匿名盲测评委（Blind Evaluator）。\n")
+                and "请只输出一个合法 JSON 对象" in prompt)
+        )
     )
     format_gate = not is_blind_judge and os.environ.get("DEEPSEEK_FORMAT_GATE", "1").strip() != "0"
     resolved_ref_dirs: list[Path] = []
@@ -1097,9 +1101,9 @@ def run_deepseek_task(
                 nudge = {
                     "role": "user",
                     "content": (
-                        f"格式问题：{'、'.join(violations)}。"
-                        "请保持原事实不变，首字符从结论:开始，补齐7字段且总计不超过25行。"
-                        "只输出汇报，不调用工具。"
+                        f"Format issues: {', '.join(violations)}. "
+                        "Preserve the facts. Start directly with '结论:' and include all seven fields in at most 25 lines. "
+                        "Return only the report. Do not call tools."
                     ),
                 }
                 rewrite_payload = {**payload, "messages": [*messages, nudge], "tool_choice": "none"}

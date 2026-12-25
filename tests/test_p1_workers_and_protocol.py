@@ -779,11 +779,11 @@ class DeepSeekLoopTests(TempCase):
 
     def test_report_violations_trigger_one_same_thread_text_rewrite(self):
         cases = (
-            (self.REPORT.replace("待裁决: 无", "前文中的待裁决: 无"), "缺少行首字段 待裁决:"),
-            ("汇报如下\n" + self.REPORT, "首行未直接以结论:开头"),
-            ("\n" + self.REPORT, "首行未直接以结论:开头"),
-            (self.REPORT + "\n补充" * 19, "超过25行"),
-            ("", "汇报为空"),
+            (self.REPORT.replace("待裁决: 无", "前文中的待裁决: 无"), "Missing field at the start of a line: 待裁决:"),
+            ("汇报如下\n" + self.REPORT, "The first line must start with '结论:'"),
+            ("\n" + self.REPORT, "The first line must start with '结论:'"),
+            (self.REPORT + "\n补充" * 19, "Report exceeds 25 lines"),
+            ("", "Empty report"),
         )
         for original, violation in cases:
             with self.subTest(violation=violation, original=original):

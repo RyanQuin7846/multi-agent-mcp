@@ -387,4 +387,4 @@ class GeminiIntegrationTests(unittest.TestCase):
         self.assertIsNone(cost["estimated_cny"])
         self.assertIsNone(cost["est_cny"])
         self.assertEqual(server._humanize_log_line("[gemini] done (exit=0, ok=True)"),
-                         "Gemini · 结束 (exit=0, ok=True)")
+                         "Gemini · done (exit=0, ok=True)")

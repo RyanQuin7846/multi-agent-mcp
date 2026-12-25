@@ -1,15 +1,15 @@
-# 仓库协作规则
+# Repository Collaboration Rules
 
-- 在仓库根目录运行测试：`python -m unittest discover -s tests -p "test_*.py"`；单文件示例：`python -m unittest tests.test_magent_cli -v`。Windows 发布验证使用 `python scripts/verify_release.py`。
-- Windows 上优先从 `agent_doctor` 的 `python_executable` 获取可执行文件路径；在 PowerShell 中用 `& "<python_executable>" -m unittest ...` 或 `& "<python_executable>" scripts/verify_release.py`，不要猜测 `python` / `py`。
-- 写入限于任务授权范围；文件或目录及其 worktree 明确唯一写者，其他参与者只读或汇报增量。Team Lead 维护共享白板，记录当前状态和下一步，历史通过 `magent board append` 追加。
-- 派单写明基线提交、工作目录 / worktree、允许修改范围及唯一写者、客观验收命令。
-- 签收时核对实际执行命令的退出码和关键输出，并检查实际 worktree diff 与授权范围；同线程返工附问题 ID、失败证据和复验命令。
-- 架构边界：multi-agent-mcp 仅作人在回路的同步/会话级 MCP 派单器，不监听常驻端口、不自带后台事件调度器；需定时或外部事件触发时，由外部系统把 magent CLI 当命令调用。
+- Run tests from the repository root: `python -m unittest discover -s tests -p "test_*.py"`; single-file example: `python -m unittest tests.test_magent_cli -v`. Use `python scripts/verify_release.py` for Windows release verification.
+- On Windows, prefer the executable path from `python_executable` reported by `agent_doctor`; in PowerShell run `& "<python_executable>" -m unittest ...` or `& "<python_executable>" scripts/verify_release.py`. Do not guess `python` / `py`.
+- Writes are limited to the task's authorized scope. Each file or directory (and its worktree) has one explicit sole writer; other participants only read or report deltas. The Team Lead maintains the shared board with current status and next step; history is appended via `magent board append`.
+- Every dispatch states the baseline commit, working directory / worktree, permitted write scope with its sole writer, and objective acceptance commands.
+- At sign-off, check the exit codes and key output of the commands actually executed, and check the actual worktree diff against the authorized scope. Same-thread rework includes issue IDs, failure evidence, and re-verification commands.
+- Architecture boundary: multi-agent-mcp is only a human-in-the-loop, synchronous / session-level MCP dispatcher. It does not listen on persistent ports and has no built-in background event scheduler. For timed or external-event triggers, an external system invokes the magent CLI as a command.
 
-## 汇报八股文（Worker / Lead 统一格式，三方会议 1220 收敛）
+## Report Format (unified for Worker / Lead; converged at the three-party meeting, 1220)
 
-Worker 完工/返工汇报：固定字段、固定顺序、总长 ≤25 行；空字段写「无」，缺字段视为不合规、签收打回。（v2：三方会议 1220 收敛 + R1/R2 复核落地）
+Worker completion / rework reports: fixed fields, fixed order, ≤25 lines total; write 「无」 in empty fields; a missing field is non-compliant and is rejected at sign-off. (v2: three-party meeting 1220 convergence + R1/R2 review applied)
 
 ```text
 结论: （≤40 字一句话：结果 + 是否可签收；须与状态一致）
@@ -24,27 +24,27 @@ Worker 完工/返工汇报：固定字段、固定顺序、总长 ≤25 行；�
 待裁决: 无 | （≤2 条：选项 A/B | 推荐:<X> | 理由≤20字 | 决策人）
 ```
 
-- 结论放首行且与状态一致（✅=可签收；⚠️/❌ 在结论写明缺什么）；Lead 只读前两行即可决策。
-- 基线抄自派单「基线提交」前 7 位，禁止推断/编造；派单未写明写 `基线:无`。
-- 范围核对用 `git status --porcelain`（diff 会漏检 untracked 越界文件）；仓库既存脏路径写 `非本次:`；越界非空 → 禁止 ✅；未实跑不得写「无改动」。
-- 判定口径：✅=全部验收命令实跑通过且遗留为无；有任一「未执行」或部分通过 → 必须 ⚠️，禁止 ✅；失败命令必须列出；「应该通过」而无当轮命令 = 未验证。
-- 遗留问题分级：[阻塞]=未解决不得签收；[风险]=可签收但有后果；[提示]=仅告知；下一步必带责任人。
-- 待裁决必带「推荐:<X>」+ 决策人；缺失即不合规。写结果带数字或对照例（如「12 用例全绿」而非「基本通过」）。
-- 脱敏：汇报与日志禁密钥/凭证/token 原文，只写路径 + 环境变量名。
-- 最终回复只含汇报正文：首字符必须是 `结论:`；禁止开场白、自我说明、客套收尾（「已完成…」「以下是汇报全文：」等属防御性铺垫，签收即打回）。派单 prompt 若要求粘贴全文，同样受此约束。
-- `[AC-n]` 验收编号（已正式启用）：派单传入 `acceptance` 时，服务端生成 `[AC-1]`..`[AC-n]` 清单附于派单 prompt 尾部；Worker 汇报须逐条引用编号，每条附 `exit <码>` 或写「未执行」及原因。服务端 `ac_gate` 仅做格式完备性提醒（编号是否全部被引用、是否附 exit 码或「未执行」），不代表命令已真实通过，不替代 Lead 实跑核验。未传 `acceptance` 时不评价编号，勿自造 AC 标签。示例见 `skill/multi-agent-orchestrator/references/meeting_room_templates.md` §3。
-- 返工汇报：仍以结论行开头，其后逐 ID 写处置：`R-01 ACCEPT(证据) | R-02 PARTIAL(…) | R-03 REJECT(证据)`。
-- 过程叙事与长日志写进 `.agent/reports/`，汇报只留指针路径。
-- 禁止：过程叙事（"我先…然后…"）、防御性铺垫、把失败藏进 ✅、悄悄换口径/越范围、多级标题/表格、密钥原文。
+- The conclusion goes on the first line and matches the status (✅ = can be signed off; for ⚠️/❌ say in the conclusion what is missing); the Lead can decide from the first two lines alone.
+- The baseline is copied from the first 7 characters of the dispatch's baseline commit; never infer or invent it. If the dispatch gives none, write `基线:无`.
+- Check scope with `git status --porcelain` (diff misses untracked out-of-scope files); mark pre-existing dirty paths in the repo as `非本次:`; a non-empty `越界` forbids ✅; without actually running the check, never write 「无改动」.
+- Verdict criteria: ✅ = every acceptance command actually ran and passed and there are no open issues. Any 「未执行」 or partial pass → must be ⚠️, ✅ forbidden. Failed commands must be listed. "Should pass" without a command run in this round = unverified.
+- Open-issue levels: [阻塞] = must not be signed off until resolved; [风险] = can be signed off but has consequences; [提示] = informational only. The next step always names an owner.
+- Every pending decision carries 「推荐:<X>」 + a decision maker; otherwise it is non-compliant. State results with numbers or comparisons (e.g. "all 12 cases pass", not "basically passes").
+- Redaction: no raw keys / credentials / tokens in reports or logs; write only paths + environment variable names.
+- The final reply contains only the report body: the first characters must be `结论:`. No preamble, self-description, or polite sign-off (lines such as 「已完成…」 or 「以下是汇报全文：」 are defensive filler and are rejected at sign-off). This also applies when the dispatch prompt asks for the full text to be pasted.
+- `[AC-n]` acceptance numbering (officially enabled): when a dispatch passes `acceptance`, the server generates an `[AC-1]`..`[AC-n]` checklist and appends it to the end of the dispatch prompt. Worker reports must cite every number, each with `exit <码>` or 「未执行」 and the reason. The server's `ac_gate` only checks format completeness (whether every number is cited and carries an exit code or 「未执行」); it does not mean the commands really passed and does not replace the Lead's own verification runs. Without `acceptance`, numbering is not evaluated; do not invent AC labels. Example: `skill/multi-agent-orchestrator/references/meeting_room_templates.md` §3.
+- Rework reports still start with the conclusion line, followed by a disposition per ID: `R-01 ACCEPT(证据) | R-02 PARTIAL(…) | R-03 REJECT(证据)`.
+- Put process narrative and long logs in `.agent/reports/`; the report keeps only the path pointer.
+- Forbidden: process narrative ("I first… then…"), defensive filler, hiding failures under ✅, silently changing criteria or exceeding scope, multi-level headings / tables, raw secrets.
 
-Lead 白板行（`magent board append`，单行 ≤200 字符，owner 唯一写法 `TeamLead`）：
+Lead board line (`magent board append`, single line ≤200 characters; the only owner spelling is `TeamLead`):
 
 ```text
 <任务简称><状态> | 做:<结果+路径> | 证:<命令→exit/通过数> | 签收:<Lead 复核或「待核」> | 留:<未解决或无> | 下一步:<责任人+动作；待裁决写裁决人+决策>
 ```
 
-正文不再写 `[角色]`/`[时间]`（CLI 自动加）；白板行与 Worker 汇报状态口径必须一致。
+Do not write `[角色]`/`[时间]` in the body (the CLI adds them); the board line and the Worker report must agree on status.
 
-Lead 面向用户的交付（1220 三方会谈收敛）：收尾汇报（结论/状态/交付/验证/遗留+待办，全部两字标签对齐，≤12 行）、批次汇总（每任务 1 行，≤15 行）、裁决征询（问/选/荐/影响，≤8 行）套模板；日常问答不套，只要求首句即答案。
-触发：仅当回复关闭一个派单/批次或需用户决策才套模板；拿不准不套；用户追问一律按日常问答。
-全文与对照例见 `skill/multi-agent-orchestrator/references/meeting_room_templates.md` §4.4；三处（Worker 汇报/白板/用户回复）状态口径必须一致。
+Lead deliveries to the user (converged at the 1220 three-party talk): the closing report (`结论/状态/交付/验证/遗留` + `待办`, all two-character labels aligned, ≤12 lines), batch summary (1 line per task, ≤15 lines), and decision request (`问/选/荐/影响`, ≤8 lines) use templates. Everyday Q&A does not; it only needs the answer in the first sentence.
+Trigger: use a template only when the reply closes a dispatch / batch or needs a user decision; when unsure, don't; treat every user follow-up as everyday Q&A.
+Full text and examples: `skill/multi-agent-orchestrator/references/meeting_room_templates.md` §4.4. Status wording must be consistent across all three (Worker report / board / user reply).

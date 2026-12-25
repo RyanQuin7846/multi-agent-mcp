@@ -13,19 +13,19 @@ from .credentials import _redact_credentials
 BUILTIN_PRESETS = {
     "architect": {
         "worker": "claude", "tier": "S3", "sandbox_mode": "workspace-write",
-        "preamble": "设计方案，按约定将报告写入 .agent/reports/（提示词约定，非程序强制）。",
+        "preamble": "Design a solution and write the report to .agent/reports/ by convention. The software does not enforce this.",
     },
     "implementer": {
         "worker": "codex", "tier": "S2", "sandbox_mode": "workspace-write",
-        "preamble": "按授权范围实现改动，运行验收命令并报告结果。",
+        "preamble": "Implement the authorized changes, run the acceptance commands, and report the results.",
     },
     "reviewer": {
         "worker": "claude", "tier": "S2", "sandbox_mode": "read-only",
-        "preamble": "建议与 implementer 使用不同来源的执行器。默认实现有缺陷；只报可举证（file:line 或命令输出）问题；无证据标 GUESS。",
+        "preamble": "Prefer a different worker provider from the implementer. Assume the implementation has defects. Support findings with file:line references or command output. Label unsupported claims GUESS.",
     },
     "scout": {
         "worker": "deepseek", "tier": "S1", "sandbox_mode": "read-only",
-        "preamble": "只读检索，汇报相关路径和证据。",
+        "preamble": "Search in read-only mode and report relevant paths and evidence.",
     },
 }
 

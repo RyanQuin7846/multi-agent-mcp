@@ -43,7 +43,7 @@ def check_claude_health() -> dict[str, Any]:
             "version": None,
             "default_model": default_model,
             "default_effort": default_effort,
-            "hint": "未找到 claude CLI。请先安装 Claude Code CLI（如 npm i -g @anthropic-ai/claude-code 或官方安装器）并运行 `claude` 完成订阅登录；如已在自定义路径，请在 mcp_config.json 设置 CLAUDE_BIN。",
+            "hint": "Claude CLI not found. Install Claude Code with `npm i -g @anthropic-ai/claude-code` or the official installer, then run `claude` to sign in with your subscription. For a custom path, set CLAUDE_BIN in mcp_config.json.",
         }
     try:
         cmd = ["cmd.exe", "/c", binary, "--version"] if (os.name == "nt" and binary.lower().endswith((".cmd", ".bat"))) else [binary, "--version"]
@@ -177,7 +177,7 @@ def run_claude_task(
         return WorkerResult(
             ok=False,
             output="",
-            error="Claude Code CLI (`claude`) 未安装或不在 PATH 中，请先安装并完成订阅登录，或配置 CLAUDE_BIN。",
+            error="Claude Code CLI (`claude`) is missing or not on PATH. Install it and sign in with your subscription, or set CLAUDE_BIN.",
             raw_exit_code=127,
         )
 
