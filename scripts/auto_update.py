@@ -73,7 +73,7 @@ def run_auto_update(
     branch: str = DEFAULT_BRANCH,
     log_path: Path | None = None,
 ) -> tuple[int, str]:
-    """Safely fast-forward `repo_dir` on `branch` if working tree is clean.
+    """Safely fast-forward `repo_dir` on `branch` if tracked files are clean.
 
     Returns (exit_code, status_message). Non-fatal skips return exit code 0.
     """
@@ -99,8 +99,8 @@ def run_auto_update(
     if cur_branch != branch:
         return _finish(0, f"SKIP: current branch is '{cur_branch}' (expected '{branch}').")
 
-    # 2. Verify working tree is completely clean
-    status_res = _run_git(["status", "--porcelain"], repo_dir, timeout=15.0)
+    # 2. Ignore untracked files such as local .agent/ state
+    status_res = _run_git(["status", "--porcelain", "--untracked-files=no"], repo_dir, timeout=15.0)
     if status_res.returncode != 0:
         err = (status_res.stderr or status_res.stdout).strip()
         return _finish(1, f"ERROR: git status failed: {err}")

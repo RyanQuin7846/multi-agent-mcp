@@ -26,6 +26,8 @@ from .quota import (
     extract_worker_quota_point,
     resolve_worker_default_model,
 )
+from .i18n import get_report_locale
+from .report_format import get_report_format, revision_reminder
 from .report_parse import parse_ac_gate
 from .store import TaskStore, interprocess_lock
 from .usage import TIMEOUT_MARKER, merge_usage, normalize_usage, strip_lists, usage_is_empty
@@ -523,6 +525,10 @@ class DispatchManager:
         requires_shell: bool = False,
         depends_on: list[str] | None = None,
         allow_failed_deps: bool = False,
+        *,
+        inject_report_format: bool = True,
+        benchmark_id: str | None = None,
+        benchmark_role: str | None = None,
     ) -> dict[str, Any]:
         ceiling = None
         default_mode = "workspace-write"
@@ -628,7 +634,12 @@ class DispatchManager:
         )
         if depends_on:
             prompt = header + prompt
+        report_locale = get_report_locale()
         record = {
+            "report_locale": report_locale,
+            "inject_report_format": inject_report_format,
+            "benchmark_id": benchmark_id,
+            "benchmark_role": benchmark_role,
             **({"depends_on": list(depends_on)} if depends_on else {}),
             "created_at": dispatched_at,
             "updated_at": dispatched_at,
@@ -681,6 +692,9 @@ class DispatchManager:
             self.store.append_log(task_id, f"[quota] {quota_guard['message']}")
         elif quota_recovered:
             self.store.append_log(task_id, f"[quota] {quota_recovered}")
+        # Keep boilerplate out of stored prompts and monitor details.
+        if inject_report_format and w != "deepseek":
+            prompt += "\n\n" + get_report_format(report_locale)
         result = self._launch_round(
             task_id=task_id,
             round_no=1,
@@ -910,6 +924,8 @@ class DispatchManager:
         elif quota_recovered:
             self.store.append_log(task_id, f"[quota] {quota_recovered}")
 
+        if worker != "deepseek" and current.get("inject_report_format", True):
+            feedback += "\n\n" + revision_reminder(current.get("report_locale") or get_report_locale())
         result = self._launch_round(
             task_id=task_id,
             round_no=next_round,
@@ -1456,7 +1472,9 @@ class DispatchManager:
             view["ac_gate"] = gate
             for field, label in (("missing", "Missing reference"), ("unexecuted", "Not run")):
                 for n in gate[field]:
-                    excerpt = _redact_credentials(acceptance[n - 1]).replace("已验证", "…")[:80]
+                    excerpt = re.sub(
+                        r"已验证|verified|検証済み", "…", _redact_credentials(acceptance[n - 1]), flags=re.I
+                    )[:80]
                     extra_hints.append(f"{label} [AC-{n}] {excerpt}")
         max_output_chars = clamp_max_output_chars(max_output_chars)
         if not full_output and len(raw_out) > max_output_chars:

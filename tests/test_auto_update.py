@@ -54,6 +54,14 @@ class TestAutoUpdate(unittest.TestCase):
         log = (local / ".state" / "auto_update.log").read_text(encoding="utf-8")
         self.assertIn("UP_TO_DATE", log)
 
+    def test_untracked_agent_state_does_not_block_updates(self) -> None:
+        _, local = self._init_repo_pair()
+        (local / ".agent").mkdir()
+        (local / ".agent" / "state").write_text("local")
+        code, msg = auto_update.run_auto_update(local)
+        self.assertEqual(code, 0)
+        self.assertIn("UP_TO_DATE", msg)
+
     def test_skips_when_not_on_main_branch(self) -> None:
         _, local = self._init_repo_pair()
         _git(local, "checkout", "-b", "feat/work")

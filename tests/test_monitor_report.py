@@ -51,6 +51,21 @@ class AcceptanceTests(unittest.TestCase):
 
 
 class ReportParseTests(unittest.TestCase):
+    def test_markdown_headers(self):
+        for c, s, p in (("Conclusion", "Status", "Pending"), ("结论", "状态", "待裁决"), ("結論", "状態", "要判断")):
+            output = f"  - **{c}:** done\n* **{s}**：✅\n- {p}: A/B"
+            self.assertEqual(parse_report(output), {
+                "conclusion": "done", "status": "✅", "pending": "A/B", "conform": True,
+            })
+
+    def test_header_limit_does_not_limit_contract(self):
+        output = "\n" * 24 + "Conclusion: done\nStatus: ✅\nPending: A/B\n[AC-1] exit 0"
+        self.assertEqual(parse_report(output), {
+            "conclusion": "done", "status": "", "pending": None, "conform": False,
+        })
+        self.assertIsNone(parse_report("\n" + output))
+        self.assertEqual(parse_ac_gate(output, ["test"])["cited"], [1])
+
     def test_seven_fields(self):
         self.assertEqual(parse_report(REPORT), {
             "conclusion": "修复完成，可签收", "status": "✅", "pending": None, "conform": True,
@@ -239,6 +254,11 @@ class MonitorTaskToolsTests(unittest.TestCase):
                 self.assertIs(item["acked"], False)
                 self.assertIsNone(item["ack_note"])
 
+    def test_monitor_bundle_report_badge(self):
+        html = (Path(__file__).resolve().parents[1] / "ui/dist/monitor.html").read_text(encoding="utf-8")
+        for marker in ("report_conform", "Missing or invalid report conclusion or status", "output_preview"):
+            self.assertIn(marker, html)
+
     def test_monitor_bundle_ack_controls(self):
         html = (Path(__file__).resolve().parents[1] / "ui/dist/monitor.html").read_text(encoding="utf-8")
         for marker in ("Resolve & sign off", "data-ack-id", "monitor_ack_task", "acked_round", "ack_note"):
@@ -265,6 +285,16 @@ class MonitorReportTests(unittest.TestCase):
                               {"acked_round": 0, "rounds": 0}, {"acked_round": 1, "rounds": 2},
                               {"acked_round": 1})
         self.assertEqual([t["acked"] for t in tasks], [False] * 5 + [True])
+
+    def test_structured_metadata_and_unlinked_benchmark_child(self):
+        from datetime import datetime
+        task, = self.snapshot(
+            {"label": "Explain [盲测评委]", "benchmark_id": None, "role": "scout", "created_at": 1700000000},
+            {"label": "Anonymous", "benchmark_id": "bench_123"},
+        )
+        self.assertEqual(task["role"], "scout")
+        self.assertEqual(task["created_at"], 1700000000)
+        self.assertEqual(datetime.fromisoformat(task["created_at_iso"]).timestamp(), task["created_at"])
 
     def test_snapshot_preserves_task_status_and_handles_old_records(self):
         task, partial, *others = self.snapshot(

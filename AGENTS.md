@@ -25,6 +25,7 @@ Worker completion / rework reports: fixed fields, fixed order, ≤25 lines total
 待裁决: 无 | （≤2 条：选项 A/B | 推荐:<X> | 理由≤20字 | 决策人）
 ```
 
+- For writable tasks only, record any unrequested architecture, design or UX choices under `做了什么` as up to three `- 自主决策: <选择> | <理由> | <弃用备选>` sub-bullets. Escalations and scope changes belong in `待裁决`.
 - The conclusion goes on the first line and matches the status (✅ = can be signed off; for ⚠️/❌ say in the conclusion what is missing); the Lead can decide from the first two lines alone.
 - The baseline is copied from the first 7 characters of the dispatch's baseline commit; never infer or invent it. If the dispatch gives none, write `基线:无`.
 - Check scope with `git status --porcelain` (diff misses untracked out-of-scope files); mark pre-existing dirty paths in the repo as `非本次:`; a non-empty `越界` forbids ✅; without actually running the check, never write 「无改动」.

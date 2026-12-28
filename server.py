@@ -23,7 +23,8 @@ if str(ROOT_DIR) not in sys.path:
 from dispatcher import __version__
 from dispatcher.benchmark import BenchmarkManager
 from dispatcher.credentials import _redact_credentials, redact_log_lines
-from dispatcher.manager import MAX_CONTEXT_FILES, DispatchManager, clamp_limit, clamp_max_output_chars
+from dispatcher.i18n import get_locale, get_report_locale
+from dispatcher.manager import MAX_CONTEXT_FILES, DispatchManager, _format_iso_ts, clamp_limit, clamp_max_output_chars
 from dispatcher.mcp_protocol import StdioMCPServer, ToolResult
 from dispatcher.quota import QuotaService, _default_worker_effort, resolve_worker_default_model
 from dispatcher.report_parse import parse_ac_gate
@@ -522,11 +523,14 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     benchmark_task_ids.add(jtid)
 
         def _is_benchmark_subtask(t: dict[str, Any]) -> bool:
+            if t.get("benchmark_id"):
+                return True
+            # Older children only have a parent reference or a label marker.
             tid = t.get("task_id")
             if isinstance(tid, str) and tid in benchmark_task_ids:
                 return True
-            if t.get("benchmark_id"):
-                return True
+            if "benchmark_id" in t:
+                return False
             label = str(t.get("label") or "")
             return "[盲测候选" in label or "[盲测评委]" in label
 
@@ -553,6 +557,9 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 {
                     "task_id": t.get("task_id"),
                     "worker": t.get("worker"),
+                    "role": t.get("role"),
+                    "created_at": t.get("created_at"),
+                    "created_at_iso": _format_iso_ts(t.get("created_at")),
                     "label": t.get("label"),
                     "status": t.get("status"),
                     **_ack_fields(t),
@@ -581,6 +588,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             for b in all_benchmarks[:12]
         ]
         snap: dict[str, Any] = {
+            "locale": get_locale(),
+            "report_locale": get_report_locale(),
             "quotas": quotas,
             "tasks": tasks_view,
             "benchmarks": recent_benchmarks,
@@ -1043,7 +1052,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
                 "task_label": {
                     "type": "string",
-                    "description": "Title 'MMDD｜类型｜主题' (type: 功能/设计/修复/优化/发布/探索/文档/研究, topic: 4-14 characters). See SKILL.md.",
+                    "description": "Short plain title (up to 60 characters). Defaults to the first non-empty prompt line.",
                 },
                 "wait_seconds": {
                     "type": "integer",
@@ -1254,10 +1263,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 },
                 "title": {
                     "type": "string",
-                    "description": (
-                        "Optional benchmark title in 'MMDD｜类型｜主题' (or '类型｜主题') format; "
-                        "MMDD is auto-set from the dispatch date in the user's local timezone."
-                    ),
+                    "description": "Optional short plain benchmark title (up to 60 characters).",
                 },
                 "candidates": {
                     "type": "array",

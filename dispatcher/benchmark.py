@@ -24,7 +24,8 @@ from .manager import (
     VALID_WORKERS,
     clamp_max_output_chars,
 )
-from .naming import extract_topic, format_task_label
+from .i18n import get_report_locale, t
+from .naming import format_task_label
 from .quota import evaluate_worker_quota
 from .workers.base import is_worker_enabled, worker_disabled_error
 from .usage import summarize_tasks_telemetry
@@ -184,7 +185,9 @@ def _build_blind_judge_prompt(
     rubric: list[str],
     anonymized_entries: list[dict[str, Any]],
     nonce: str | None = None,
+    report_locale: str | None = None,
 ) -> str:
+    language = t("benchmark.language", report_locale or get_report_locale())
     nonce = nonce or secrets.token_hex(8)
     dim_lines = "\n".join(f"  - {dim} (0-10, up to one decimal place)" for dim in rubric)
     cand_blocks: list[str] = []
@@ -236,7 +239,7 @@ def _build_blind_judge_prompt(
         "1. Include every candidate in `evaluations`, using the exact labels above (`Candidate A`, `Candidate B`, etc.).\n"
         "2. Include every dimension listed above in `dimension_scores` with a numeric score from 0 to 10.\n"
         "3. Set `winner` to the label of the candidate with the highest overall score (e.g. `Candidate B`).\n"
-        "4. Write `strengths`, `weaknesses`, and `summary` in concise Chinese. Identify specific differences and shortcomings.\n"
+        f"4. Write `strengths`, `weaknesses`, and `summary` in concise {language}. Identify specific differences and shortcomings.\n"
     )
 
 
@@ -620,6 +623,7 @@ class BenchmarkManager:
         benchmark_id = f"bench_{uuid.uuid4().hex[:8]}"
         dispatched_at = time.time()
         raw_title = (title or f"{clean_cat} benchmark ({len(norm_candidates)} candidates)").strip()
+        report_locale = get_report_locale()
         clean_title = format_task_label(
             _redact_credentials(raw_title),
             prompt=prompt,
@@ -627,7 +631,6 @@ class BenchmarkManager:
             sandbox_mode="read-only",
             project_name=cwd.name,
         )
-        bench_topic = extract_topic(clean_title)
 
         self.store.create(
             benchmark_id,
@@ -670,7 +673,10 @@ class BenchmarkManager:
                         sandbox_mode=sandbox_mode,
                         model=cand["model"],
                         reasoning_effort=cand["reasoning_effort"],
-                        task_label=f"[盲测候选 {idx + 1}] {bench_topic}",
+                        task_label=t("benchmark.candidate_label", report_locale, number=idx + 1, title=clean_title),
+                        inject_report_format=False,
+                        benchmark_id=benchmark_id,
+                        benchmark_role="candidate",
                         wait_seconds=0,
                         timeout_seconds=timeout_seconds,
                         auto_downgrade=False,
@@ -751,6 +757,7 @@ class BenchmarkManager:
                     rubric=clean_rubric,
                     anonymized_entries=anonymized_entries,
                     nonce=secrets.token_hex(8),
+                    report_locale=report_locale,
                 )
                 judge_launch = self.dispatcher.dispatch_task(
                     worker=jw,
@@ -759,7 +766,10 @@ class BenchmarkManager:
                     sandbox_mode="read-only",
                     model=judge_model,
                     reasoning_effort=je,
-                    task_label=f"[盲测评委] {bench_topic}",
+                    task_label=t("benchmark.judge_label", report_locale, title=clean_title),
+                    inject_report_format=False,
+                    benchmark_id=benchmark_id,
+                    benchmark_role="judge",
                     wait_seconds=0,
                     timeout_seconds=min(timeout_seconds, 600),
                     auto_downgrade=False,

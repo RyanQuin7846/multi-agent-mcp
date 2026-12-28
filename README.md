@@ -83,6 +83,8 @@ DeepSeek uses its balance instead: `DEEPSEEK_WARN_CNY` (default 10) and `DEEPSEE
 | `MULTI_AGENT_PRESETS_FILE` | JSON file that overrides fields of the built-in role presets. |
 | `MULTI_AGENT_STATE_DIR` | Task state directory. The default is `.state` in the checkout. |
 | `MULTI_AGENT_COMPACT_MODE` | Set to `1` to shorten tool schemas and disable the monitor tools, including `open_monitor`. |
+| `MULTI_AGENT_LOCALE` | Default display language for Agent Monitor (`en`, `zh`, or `ja`; defaults to `en`). Also used for reports unless overridden below. |
+| `MULTI_AGENT_REPORT_LOCALE` | Report and blind-benchmark language (`en`, `zh`, or `ja`; defaults to `zh` when neither locale variable is set). Locked per task across revisions. |
 
 To install an Antigravity skill manually, copy its entire directory from [`skill/`](skill/) into `~/.gemini/config/skills/` so any bundled references are included.
 
@@ -175,19 +177,19 @@ Benchmarks never downgrade. They refuse to start at a critical quota unless you 
 
 ### Reports and acceptance checks
 
-[AGENTS.md](AGENTS.md) defines one report format for all workers: seven fields in a fixed order, at most 25 lines, starting with `结论:`.
+[AGENTS.md](AGENTS.md) defines one report format for all workers: seven fields in a fixed order, at most 25 lines, starting with `结论:` (or `Conclusion:` in English). `dispatch_task` automatically injects this compact template from [`dispatcher/report_format.py`](dispatcher/report_format.py) for `claude`, `codex`, and `gemini` (skipped for blind benchmarks to keep judge JSON clean, and for DeepSeek which already enforces it), and `revise_task` appends a one-line reminder keeping the task's original report language.
 
 | Field | Content |
 | --- | --- |
-| `结论` | One-line conclusion |
-| `状态` | Status, task ID, round, and baseline commit |
-| `做了什么` | What was done |
-| `改动文件` | Changed files |
-| `验收证据` | Commands run, exit codes, and scope check |
-| `遗留问题` | Open issues |
-| `待裁决` | Decisions needed |
+| `结论` / `Conclusion` / `結論` | One-line conclusion |
+| `状态` / `Status` / `状態` | Status, task ID, round, and baseline commit |
+| `做了什么` / `Changes` / `実施内容` | What was done (plus up to 3 optional `Autonomous decision` sub-bullets for writable tasks) |
+| `改动文件` / `Files` / `変更ファイル` | Changed files |
+| `验收证据` / `Verification` / `検証結果` | Commands run, exit codes, and scope check |
+| `遗留问题` / `Open issues` / `残課題` | Open issues |
+| `待裁决` / `Pending` / `要判断` | Decisions needed |
 
-Pass up to eight checks in `acceptance` to add a numbered `[AC-1]` to `[AC-n]` list to the prompt. `check_task` then returns `ac_gate`, which shows any number the report did not cite on the same line as `exit <code>` or `未执行` (not run).
+Pass up to eight checks in `acceptance` to add a numbered `[AC-1]` to `[AC-n]` list to the prompt. `check_task` then returns `ac_gate`, which shows any number the report did not cite on the same line as `exit <code>` or `未执行` / `Not run` / `未実行`. The parser also tolerates optional Markdown bold or bullet prefixes in the first 25 lines.
 
 > [!IMPORTANT]
 > `ac_gate` only checks the report's format. Exit codes are reported by the worker, so rerun the commands before you sign off.
@@ -204,7 +206,9 @@ Prompts, feedback, displayed logs, and board entries are filtered for private ke
 ### Agent Monitor
 
 - **Interface:** The design follows Apple's Human Interface Guidelines, with Liquid Glass effects on floating layers, light and dark themes, and support for reduced motion, reduced transparency, and higher contrast.
-- **Task board:** Tasks appear under Running, Needs Decision, To Review, and Done. The narrow side pane groups Needs Decision and To Review into one to-do filter.
+- **Languages:** Switch instantly between English (`EN`), Simplified Chinese (`中文`), and Japanese (`日本語`) from the header without losing open drawer state. Saved choice in `localStorage` takes precedence over `MULTI_AGENT_LOCALE` and the browser language.
+- **Task board:** Tasks appear under Running, Needs Decision, To Review, and Done. The narrow side pane groups Needs Decision and To Review into one to-do filter. Plain task titles are used directly without forced category prefixes; completed non-benchmark tasks missing a valid report header show a format badge.
+- **Live polling & elapsed timer:** The panel polls every 10s while tasks are running and every 15s when idle (pausing in hidden tabs and refreshing on return). Running tasks show a live elapsed timer counted from `created_at`, and the header shows `Live` only while tasks are active.
 - **One-click sign-off:** Cards in To Review and Needs Decision have a sign-off button. Task details also show a change summary for the working directory.
 - **Quota time marker:** A line on each 5-hour and 7-day bar shows how much of the window's time remains. If the quota bar ends before the line, you are using quota faster than time is passing.
 - **Colab compute units:** If the `colab` CLI is installed, the Gemini card shows the balance. An alert appears while a session is active or units are being spent. The monitor only reads this data and cannot stop a session.

@@ -1,3 +1,4 @@
+import { saveLocale, selectLocale, t as tr, type Message } from './i18n';
 import {
   App,
   applyDocumentTheme,
@@ -123,6 +124,10 @@ interface RuntimeHints {
 }
 
 interface TaskItem extends RuntimeHints {
+  role?: string | null;
+  created_at?: number | null;
+  created_at_iso?: string | null;
+  benchmark_id?: string | null;
   ac_gate?: AcGate | null;
   read_only_audit?: ReadOnlyAudit | null;
   task_id: string;
@@ -252,6 +257,8 @@ interface LeaderboardCategory {
 }
 
 interface MonitorSnapshot {
+  locale?: string;
+  report_locale?: string;
   gemini_worker?: { enabled: boolean };
   quotas?: {
     gemini?: GeminiQuota;
@@ -294,13 +301,15 @@ let compactBoardFilter: 'all' | 'running' | 'todo' | 'done' = 'all';
 let viewMode: 'auto' | 'compact' | 'full' = 'auto';
 let userToggledMode = false;
 let isRefreshing = false;
-let bannerNote = '';
+// Resolve transient notices at render time so an open drawer can change language.
+type Notice = () => string;
+let bannerNote: Notice | undefined;
 
 let selectedTaskId: string | null = null;
 let selectedTaskDetail: TaskDetail | null = null;
 let detailLoading = false;
 let detailRequest = 0;
-let detailError = '';
+let detailError: Notice | undefined;
 interface TaskDiff {
   task_id: string;
   changed_file_count: number;
@@ -312,17 +321,17 @@ interface TaskDiff {
   timed_out?: boolean;
   error?: string | null;
 }
-let diffState: { loading?: boolean; result?: TaskDiff; error?: string } = {};
+let diffState: { loading?: boolean; result?: TaskDiff; error?: Notice } = {};
 const ackInFlight = new Set<string>();
-let ackError = '';
+let ackError: Notice | undefined;
 let showRawLogs = false;
 let showRawOutput = false;
-let copyFeedback = '';
+let copyFeedback: Message | '' = '';
 
 let selectedBenchmarkId: string | null = null;
 let selectedBenchmarkDetail: BenchmarkDetail | null = null;
 let benchDetailLoading = false;
-let benchDetailError = '';
+let benchDetailError: Notice | undefined;
 
 function isCompactActive(): boolean {
   if (viewMode === 'compact') return true;
@@ -549,36 +558,36 @@ function formatTokens(n: number | undefined): string {
 }
 
 function formatResetCountdown(iso: string | null | undefined): string {
-  if (!iso) return 'Reset time unknown';
+  if (!iso) return tr('Reset time unknown');
   const target = Date.parse(iso);
   if (Number.isNaN(target)) return iso;
   const diffMs = target - Date.now();
-  if (diffMs <= 0) return 'Resetting soon';
+  if (diffMs <= 0) return tr('Resetting soon');
   const totalMin = Math.floor(diffMs / 60_000);
   const days = Math.floor(totalMin / 1440);
   const hours = Math.floor((totalMin % 1440) / 60);
   const mins = totalMin % 60;
-  if (days > 0) return `Resets in ${days}d ${hours}h`;
-  if (hours > 0) return `Resets in ${hours}h ${mins}m`;
-  return `Resets in ${Math.max(1, mins)}m`;
+  if (days > 0) return `${tr('Resets in')} ${days}d ${hours}h`;
+  if (hours > 0) return `${tr('Resets in')} ${hours}h ${mins}m`;
+  return `${tr('Resets in')} ${Math.max(1, mins)}m`;
 }
 
 function formatStatusLabel(status: string, compact: boolean): string {
   switch (status) {
     case 'running':
-      return 'Running';
+      return tr('Running');
     case 'judging':
-      return 'Judging';
+      return tr('Judging');
     case 'completed':
-      return compact ? 'Done' : 'Completed';
+      return compact ? tr('Done') : tr('Completed');
     case 'failed':
-      return 'Failed';
+      return tr('Failed');
     case 'cancelled':
-      return compact ? 'Cancel' : 'Cancelled';
+      return compact ? tr('Cancel') : tr('Cancelled');
     case 'interrupted':
-      return compact ? 'Halted' : 'Interrupted';
+      return compact ? tr('Halted') : tr('Interrupted');
     default:
-      return status || 'Unknown';
+      return status ? providerStatus(status) : tr('Unknown');
   }
 }
 
@@ -596,10 +605,20 @@ function renderStatusBadge(status: string, compact: boolean): string {
 function formatRelativeTime(epochSec: number | null | undefined): string {
   if (!epochSec) return '';
   const diff = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
-  if (diff < 60) return `${diff}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
+  if (diff < 60) return tr('{time} ago', { time: `${diff}s` });
+  if (diff < 3600) return tr('{time} ago', { time: `${Math.floor(diff / 60)}m` });
+  if (diff < 86400) return tr('{time} ago', { time: `${Math.floor(diff / 3600)}h` });
+  return tr('{time} ago', { time: `${Math.floor(diff / 86400)}d` });
+}
+
+function formatElapsedDuration(startEpochSec: number | null | undefined): string {
+  if (!startEpochSec) return '';
+  const secs = Math.max(0, Math.floor(Date.now() / 1000 - startEpochSec));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ${secs % 60}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m`;
 }
 
 function unescapeJsonFragment(raw: string): string {
@@ -620,14 +639,14 @@ function humanizeLogLine(line: string | null | undefined): string {
       try {
         const obj = JSON.parse(raw) as Record<string, unknown>;
         const evType = String(obj.type ?? '');
-        if (evType === 'thread.started') return 'Session started';
-        if (evType === 'turn.started') return 'Thinking & executing';
+        if (evType === 'thread.started') return tr('Session started');
+        if (evType === 'turn.started') return tr('Thinking & executing');
         if (evType === 'turn.completed') {
           const u = (obj.usage || {}) as Record<string, number>;
           const parts: string[] = [];
           if (u.input_tokens != null) parts.push(`in ${formatTokens(u.input_tokens)}`);
           if (u.output_tokens != null) parts.push(`out ${formatTokens(u.output_tokens)}`);
-          return parts.length ? `Turn completed (${parts.join(' · ')} tok)` : 'Turn completed';
+          return parts.length ? `${tr('Turn completed')} (${parts.join(' · ')} tok)` : tr('Turn completed');
         }
         if (evType === 'item.completed' || evType === 'item.started') {
           const item = (obj.item || {}) as Record<string, unknown>;
@@ -649,7 +668,7 @@ function humanizeLogLine(line: string | null | undefined): string {
           const u = (obj.usage || {}) as Record<string, number>;
           if (u.output_tokens != null) parts.push(`out ${formatTokens(u.output_tokens)} tok`);
           if (typeof obj.total_cost_usd === 'number') parts.push(`$${obj.total_cost_usd.toFixed(2)}`);
-          return parts.length ? `Completed (${parts.join(' · ')})` : 'Completed';
+          return parts.length ? `${tr('Completed')} (${parts.join(' · ')})` : tr('Completed');
         }
       } catch {
         // Fallback for truncated JSON lines
@@ -669,15 +688,15 @@ function humanizeLogLine(line: string | null | undefined): string {
           if (mOut) parts.push(`out ${formatTokens(Number(mOut[1]))} tok`);
           const mCost = raw.match(/"total_cost_usd"\s*:\s*([0-9.]+)/);
           if (mCost) parts.push(`$${Number(mCost[1]).toFixed(2)}`);
-          return parts.length ? `Completed (${parts.join(' · ')})` : 'Completed';
+          return parts.length ? `${tr('Completed')} (${parts.join(' · ')})` : tr('Completed');
         }
-        if (raw.includes('"turn.completed"')) return 'Turn completed';
+        if (raw.includes('"turn.completed"')) return tr('Turn completed');
       }
     }
   }
 
   if (s.startsWith('[err]')) return `⚠️ ${s.slice(5).trim().slice(0, 160)}`;
-  if (s.startsWith('[quota]')) return `⚡ Quota protection:${s.slice(7).trim().slice(0, 180)}`;
+  if (s.startsWith('[quota]')) return `⚡ ${tr('Quota protection')}:${s.slice(7).trim().slice(0, 180)}`;
   if (s.startsWith('[gemini]')) {
     const summary = s.slice(8).trim();
     return `Gemini · ${summary.slice(0, 160)}`;
@@ -731,7 +750,7 @@ function formatWindowElapsedLabel({ windowMs, elapsedMs }: WindowProgress): stri
   if (windowMs >= dayMs) {
     const totalDays = Math.ceil(windowMs / dayMs);
     const day = Math.min(totalDays, Math.floor(elapsedMs / dayMs) + 1);
-    return `Day ${day} of ${totalDays}`;
+    return tr('Day {day} of {total}', { day, total: totalDays });
   }
   function duration(ms: number): string {
     const minutes = Math.floor(ms / 60_000);
@@ -739,13 +758,24 @@ function formatWindowElapsedLabel({ windowMs, elapsedMs }: WindowProgress): stri
     if (minutes < 60) return `${minutes}m`;
     return `${Math.floor(minutes / 60)}h` + (minutes % 60 ? `${minutes % 60}m` : '');
   }
-  return `Elapsed ${duration(elapsedMs)} / ${duration(windowMs)}`;
+  return `${tr('Elapsed')} ${duration(elapsedMs)} / ${duration(windowMs)}`;
 }
 
 function windowTimeHint(progress: WindowProgress): string {
-  return `Time marker: ${progress.remainingTimePct.toFixed(0)}% time left (${formatWindowElapsedLabel(progress)})`;
+  return tr('Time marker: {pct}% time left ({elapsed})', { pct: progress.remainingTimePct.toFixed(0), elapsed: formatWindowElapsedLabel(progress) });
 }
 // @quota-time-end
+
+function quotaNotice(note: string): string {
+  const cooldown = note.match(/^To avoid rate limits, wait (\d+)s before forcing another refresh\.$/);
+  if (cooldown) return tr('To avoid rate limits, wait {n}s before forcing another refresh.', { n: cooldown[1] });
+  const stale = note.match(/^Using the last successful cached result \(latest request: (.*)\)$/);
+  return stale ? tr('Using the last successful cached result (latest request: {error})', { error: stale[1] }) : note;
+}
+
+function providerStatus(status: string): string {
+  return status === 'loading' || status === 'error' || status === 'unknown' || status === 'idle' || status === 'blocked' ? tr(status) : status;
+}
 
 function renderTimeMarker(theme: 'gemini' | 'codex' | 'claude', progress: WindowProgress | null): string {
   if (!progress) return '';
@@ -763,7 +793,7 @@ function renderWindowRow(
       <div class="quota-row">
         <div class="quota-row-head">
           <span class="quota-label">${escapeHtml(label)}</span>
-          <span class="quota-muted">No data</span>
+          <span class="quota-muted">${tr('No data')}</span>
         </div>
         <div class="bar-track"><div class="bar-fill tone-muted" style="width:0%"></div></div>
       </div>
@@ -775,17 +805,17 @@ function renderWindowRow(
   const fillClass = rem <= 10 ? 'tone-danger' : rem < 20 ? 'tone-warn' : `bar-${theme}`;
   const warnTag =
     rem <= 10
-      ? '<span class="quota-flag quota-flag-danger">Critical</span>'
+      ? `<span class="quota-flag quota-flag-danger">${tr('Critical')}</span>`
       : rem < 20
-        ? '<span class="quota-flag quota-flag-warn">Low</span>'
+        ? `<span class="quota-flag quota-flag-warn">${tr('Low')}</span>`
         : '';
   return `
     <div class="quota-row">
       <div class="quota-row-head">
         <span class="quota-label">${escapeHtml(label)}${warnTag}</span>
         <span class="quota-val">
-          <strong class="accent-${theme}">${rem.toFixed(0)}% left</strong>
-          <span class="quota-sub">(${used.toFixed(0)}% used)</span>
+          <strong class="accent-${theme}">${rem.toFixed(0)}% ${tr('left')}</strong>
+          <span class="quota-sub">(${used.toFixed(0)}% ${tr('used')})</span>
         </span>
       </div>
       <div class="bar-wrap">
@@ -811,17 +841,17 @@ function renderGeminiCard(
   const status = gemini?.status ?? 'loading';
   const ok = status === 'ok';
   const badge = ok
-    ? `<span class="badge badge-gemini">${enabled ? 'Lead + Worker' : 'Lead'}</span>`
-    : `<span class="badge badge-warn">${escapeHtml(status)}</span>`;
+    ? `<span class="badge badge-gemini">${enabled ? tr('Lead + Worker') : tr('Lead')}</span>`
+    : `<span class="badge badge-warn">${escapeHtml(providerStatus(status))}</span>`;
 
   let body = '';
   if (ok) {
     body = `
-      ${renderWindowRow('5h window', gemini?.five_hour, 'gemini', 300)}
-      ${renderWindowRow('7d quota', gemini?.weekly, 'gemini', 10080)}
+      ${renderWindowRow(tr('5h window'), gemini?.five_hour, 'gemini', 300)}
+      ${renderWindowRow(tr('7d quota'), gemini?.weekly, 'gemini', 10080)}
     `;
   } else {
-    body = `<div class="card-err">${escapeHtml(gemini?.error || 'Reading agy usage --json quota...')}</div>`;
+    body = `<div class="card-err">${escapeHtml(gemini?.error || tr('Reading agy usage --json quota...'))}</div>`;
   }
 
   return `
@@ -843,17 +873,17 @@ function renderCodexCard(codex: CodexQuota | undefined, defaults: Record<string,
   const status = codex?.status ?? 'loading';
   const ok = status === 'ok';
   const badge = ok
-    ? `<span class="badge badge-codex">${escapeHtml(codex?.plan_type || 'Connected')}</span>`
-    : `<span class="badge badge-warn">${escapeHtml(status)}</span>`;
+    ? `<span class="badge badge-codex">${escapeHtml(codex?.plan_type || tr('Connected'))}</span>`
+    : `<span class="badge badge-warn">${escapeHtml(providerStatus(status))}</span>`;
 
   let body = '';
   if (ok) {
     body = `
-      ${renderWindowRow('5h window', codex?.five_hour, 'codex', 300)}
-      ${renderWindowRow('7d quota', codex?.weekly, 'codex', 10080)}
+      ${renderWindowRow(tr('5h window'), codex?.five_hour, 'codex', 300)}
+      ${renderWindowRow(tr('7d quota'), codex?.weekly, 'codex', 10080)}
     `;
   } else {
-    body = `<div class="card-err">${escapeHtml(codex?.error || 'Reading codex app-server quota...')}</div>`;
+    body = `<div class="card-err">${escapeHtml(codex?.error || tr('Reading codex app-server quota...'))}</div>`;
   }
 
   return `
@@ -874,40 +904,40 @@ function renderClaudeCard(claude: ClaudeQuota | undefined, defaults: Record<stri
   const status = claude?.status ?? 'loading';
   const ok = status === 'ok';
   const badge = ok
-    ? `<span class="badge badge-claude">${escapeHtml(claude?.plan_type || 'Connected')}</span>`
+    ? `<span class="badge badge-claude">${escapeHtml(claude?.plan_type || tr('Connected'))}</span>`
     : status === 'local_only'
-      ? `<span class="badge badge-warn">Local stats</span>`
-      : `<span class="badge badge-warn">${escapeHtml(status)}</span>`;
+      ? `<span class="badge badge-warn">${tr('Local stats')}</span>`
+      : `<span class="badge badge-warn">${escapeHtml(providerStatus(status))}</span>`;
 
   let body = '';
   if (ok) {
     const subPills: string[] = [];
     if (claude?.weekly_sonnet) {
-      subPills.push(`Sonnet 7d ${(100 - claude.weekly_sonnet.used_percent).toFixed(0)}% left`);
+      subPills.push(`Sonnet 7d ${(100 - claude.weekly_sonnet.used_percent).toFixed(0)}% ${tr('left')}`);
     }
     if (claude?.weekly_opus) {
-      subPills.push(`Opus 7d ${(100 - claude.weekly_opus.used_percent).toFixed(0)}% left`);
+      subPills.push(`Opus 7d ${(100 - claude.weekly_opus.used_percent).toFixed(0)}% ${tr('left')}`);
     }
     body = `
-      ${renderWindowRow('5h session', claude?.five_hour, 'claude', 300)}
-      ${renderWindowRow('7d quota', claude?.weekly, 'claude', 10080)}
+      ${renderWindowRow(tr('5h session'), claude?.five_hour, 'claude', 300)}
+      ${renderWindowRow(tr('7d quota'), claude?.weekly, 'claude', 10080)}
       ${subPills.length ? `<div class="sub-pills">${subPills.map((p) => `<span class="pill pill-claude">${escapeHtml(p)}</span>`).join('')}</div>` : ''}
-      ${claude?.stale_note ? `<div class="card-note">${escapeHtml(claude.stale_note)}</div>` : ''}
+      ${claude?.stale_note ? `<div class="card-note">${escapeHtml(quotaNotice(claude.stale_note))}</div>` : ''}
     `;
   } else {
     const loc = claude?.local_usage;
     body = `
       <div class="local-stat-grid">
         <div class="stat-box">
-          <div class="stat-k">Local tokens, 5h</div>
+          <div class="stat-k">${tr('Local tokens, 5h')}</div>
           <div class="stat-v accent-claude">${formatTokens(loc?.five_hour_tokens)}</div>
         </div>
         <div class="stat-box">
-          <div class="stat-k">Local tokens, 7d</div>
+          <div class="stat-k">${tr('Local tokens, 7d')}</div>
           <div class="stat-v accent-claude">${formatTokens(loc?.weekly_tokens)}</div>
         </div>
       </div>
-      <div class="card-note">${escapeHtml(claude?.error || claude?.note || 'Reading Claude usage...')}</div>
+      <div class="card-note">${escapeHtml(claude?.error || claude?.note || tr('Reading Claude usage...'))}</div>
     `;
   }
 
@@ -930,9 +960,9 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
   const ok = status === 'ok';
   const badge = ok
     ? ds?.is_available
-      ? `<span class="badge badge-deepseek">Funded</span>`
-      : `<span class="badge badge-danger">Low balance</span>`
-    : `<span class="badge badge-warn">${escapeHtml(status)}</span>`;
+      ? `<span class="badge badge-deepseek">${tr('Funded')}</span>`
+      : `<span class="badge badge-danger">${tr('Low balance')}</span>`
+    : `<span class="badge badge-warn">${escapeHtml(providerStatus(status))}</span>`;
 
   let body = '';
   if (ok) {
@@ -940,7 +970,7 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
       (a, b) => Number(b.total_balance || 0) - Number(a.total_balance || 0),
     );
     if (balances.length === 0) {
-      body = `<div class="card-note">Account connected; no balance details yet.</div>`;
+      body = `<div class="card-note">${tr('Account connected; no balance details yet.')}</div>`;
     } else {
       body = balances
         .map((b, idx) => {
@@ -949,8 +979,8 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
             <div class="balance-hero ${idx === 0 ? 'balance-primary' : 'balance-secondary'}">
               <div class="balance-main ${idx === 0 ? 'accent-deepseek' : ''}">${symbol}${escapeHtml(b.total_balance)} <span class="balance-cur">${escapeHtml(b.currency)}</span></div>
               <div class="balance-split">
-                <span>Topped up: ${symbol}${escapeHtml(b.topped_up_balance ?? '0')}</span>
-                <span>Granted: ${symbol}${escapeHtml(b.granted_balance ?? '0')}</span>
+                <span>${tr('Topped up')}: ${symbol}${escapeHtml(b.topped_up_balance ?? '0')}</span>
+                <span>${tr('Granted')}: ${symbol}${escapeHtml(b.granted_balance ?? '0')}</span>
               </div>
             </div>
           `;
@@ -958,7 +988,7 @@ function renderDeepSeekCard(ds: DeepSeekQuota | undefined, defaults: Record<stri
         .join('');
     }
   } else {
-    body = `<div class="card-err">${escapeHtml(ds?.error || 'Reading DeepSeek balance...')}</div>`;
+    body = `<div class="card-err">${escapeHtml(ds?.error || tr('Reading DeepSeek balance...'))}</div>`;
   }
 
   return `
@@ -979,17 +1009,17 @@ function renderColabRow(colab: ColabUsage | undefined): string {
   if (!colab || isProviderHidden(colab)) return '';
   const ok = colab.status === 'ok';
   const burning = ok && !!colab.burning;
-  const flag = burning ? '<span class="quota-flag quota-flag-danger">Burning</span>' : '';
+  const flag = burning ? `<span class="quota-flag quota-flag-danger">${tr('Burning')}</span>` : '';
   const value = !ok
     ? '<span class="mini-muted">—</span>'
     : burning
       ? `<strong class="quota-flag-danger">${Number(colab.balance).toFixed(2)} CU</strong><span class="mini-reset">${Number(colab.usage_rate_per_hr).toFixed(2)}/hr</span>`
       : `<strong class="accent-gemini">${Number(colab.balance).toFixed(2)} CU</strong>`;
   const tip = !ok
-    ? colab.error || 'Failed to read colab usage'
+    ? colab.error || tr('Failed to read colab usage')
     : burning
-      ? `Consuming CU (active sessions: ${Number(colab.active_assignments)}); stop the session when done`
-      : 'Colab CU balance';
+      ? tr('Consuming CU (active sessions: {n}); stop the session when done', { n: Number(colab.active_assignments) })
+      : tr('Colab CU balance');
   return `
     <div class="mini-head" title="${escapeHtml(tip)}"${burning ? ' role="alert"' : ''}>
       <span class="mini-name">Colab${flag}</span>
@@ -1002,8 +1032,8 @@ function renderPanelTabSwitch(taskCount: number, benchCount: number, compact: bo
   const cls = compact ? 'tab-btn tab-btn-xs' : 'tab-btn';
   return `
     <div class="panel-tabs">
-      <button class="${cls} ${panelTab === 'tasks' ? 'active' : ''}" data-panel-tab="tasks">Tasks (${taskCount})</button>
-      <button class="${cls} ${panelTab === 'benchmarks' ? 'active' : ''}" data-panel-tab="benchmarks">Benchmarks (${benchCount})</button>
+      <button class="${cls} ${panelTab === 'tasks' ? 'active' : ''}" data-panel-tab="tasks">${tr('Tasks')} (${taskCount})</button>
+      <button class="${cls} ${panelTab === 'benchmarks' ? 'active' : ''}" data-panel-tab="benchmarks">${tr('Benchmarks')} (${benchCount})</button>
     </div>
   `;
 }
@@ -1026,7 +1056,7 @@ function renderBenchmarksPanel(
             <div class="bench-cat-card">
               <div class="bench-cat-head">
                 <span class="bench-cat-name">${escapeHtml(cat)}</span>
-                <span class="mini-muted">Rounds: ${info.rounds} · Top:<strong>${escapeHtml(info.top_profile || '-')}</strong></span>
+                <span class="mini-muted">${tr('Rounds')}: ${info.rounds} · ${tr('Top')}:<strong>${escapeHtml(info.top_profile || '-')}</strong></span>
               </div>
               <div class="bench-rank-list">
                 ${ranking
@@ -1035,7 +1065,7 @@ function renderBenchmarksPanel(
                     <div class="bench-rank-row">
                       <span class="bench-rank-pos">${idx === 0 ? '🏆' : `#${idx + 1}`}</span>
                       <span class="bench-rank-prof">${escapeHtml(r.profile)}</span>
-                      <span class="bench-rank-stat"><strong>${r.avg_score.toFixed(1)}</strong> pts · Win ${r.win_rate_percent.toFixed(0)}% (${r.wins}/${r.rounds})</span>
+                      <span class="bench-rank-stat"><strong>${r.avg_score.toFixed(1)}</strong> ${tr('pts · Win')} ${r.win_rate_percent.toFixed(0)}% (${r.wins}/${r.rounds})</span>
                     </div>`,
                   )
                   .join('')}
@@ -1046,7 +1076,7 @@ function renderBenchmarksPanel(
                       ${bestDims
                         .map(
                           ([dim, best]) =>
-                            `<span class="pill" title="Best at ${escapeHtml(dim)}">${escapeHtml(dim)}: <strong>${escapeHtml(best.profile)}</strong> (${best.avg_score.toFixed(1)})</span>`,
+                            `<span class="pill" title="${tr('Best at')} ${escapeHtml(dim)}">${escapeHtml(dim)}: <strong>${escapeHtml(best.profile)}</strong> (${best.avg_score.toFixed(1)})</span>`,
                         )
                         .join('')}
                     </div>`
@@ -1056,7 +1086,7 @@ function renderBenchmarksPanel(
           `;
         })
         .join('')
-    : `<div class="empty-tasks ${compact ? 'empty-tasks-sm' : ''}">No benchmark stats yet. Ask Gemini in chat to call <code>blind_benchmark</code> on a few real tasks; the capability matrix for each scenario builds up here.</div>`;
+    : `<div class="empty-tasks ${compact ? 'empty-tasks-sm' : ''}">${tr('No benchmark stats yet. Run blind_benchmark on real tasks to compare performance by scenario.')}</div>`;
 
   const listHtml = benchmarks.length
     ? benchmarks
@@ -1067,17 +1097,17 @@ function renderBenchmarksPanel(
           if (parsed.date) metaParts.push(parsed.date);
           const rel = formatRelativeTime(b.updated_at);
           if (rel) metaParts.push(rel);
-          if (b.candidate_count) metaParts.push(`Candidates: ${b.candidate_count}`);
+          if (b.candidate_count) metaParts.push(`${tr('Candidates')}: ${b.candidate_count}`);
           if (b.elapsed_seconds != null) metaParts.push(`${Math.round(b.elapsed_seconds)}s`);
           const summaryLine = b.error
             ? b.error
             : b.judge_summary
               ? b.judge_summary
               : b.winner_profile
-                ? `Winner: ${b.winner_profile}`
+                ? `${tr('Winner')}: ${b.winner_profile}`
                 : b.status === 'judging'
-                  ? 'Anonymous blind scoring...'
-                  : 'Candidates running...';
+                  ? tr('Anonymous blind scoring...')
+                  : tr('Candidates running...');
           const fullTitleTip = b.title ? `${b.title} (${b.benchmark_id})` : b.benchmark_id;
           const catBadge = b.category
             ? `<span class="type-pill">${escapeHtml(b.category)}</span>`
@@ -1093,7 +1123,7 @@ function renderBenchmarksPanel(
                 </div>
                 <div class="task-right" style="flex-wrap:wrap">
                   ${catBadge}
-                  ${b.winner_profile ? `<span class="badge badge-ok${compact ? ' badge-xs' : ''}" title="Round winner">🏆 ${escapeHtml(b.winner_profile)}</span>` : ''}
+                  ${b.winner_profile ? `<span class="badge badge-ok${compact ? ' badge-xs' : ''}" title="${tr('Round winner')}">🏆 ${escapeHtml(b.winner_profile)}</span>` : ''}
                   ${statusBadge}
                 </div>
               </div>
@@ -1109,7 +1139,7 @@ function renderBenchmarksPanel(
     ? `
       <details open style="margin-bottom:8px">
         <summary class="detail-sec-head" style="cursor:pointer;list-style:none;margin-bottom:6px">
-          <h4>Capability matrix</h4>
+          <h4>${tr('Capability matrix')}</h4>
           <span class="pill">${escapeHtml(catNames.length)}</span>
         </summary>
         <div style="${compact ? 'display:flex;flex-direction:column;gap:8px' : 'display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;align-items:start'}">${matrixHtml}</div>
@@ -1121,7 +1151,7 @@ function renderBenchmarksPanel(
     ? `
       <details open>
         <summary class="detail-sec-head" style="cursor:pointer;list-style:none;margin-bottom:6px">
-          <h4>Benchmark history</h4>
+          <h4>${tr('Benchmark history')}</h4>
           <span class="pill">${escapeHtml(benchmarks.length)}</span>
         </summary>
         <div class="task-list" style="${compact ? '' : 'display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;align-items:start'}">${listHtml}</div>
@@ -1154,11 +1184,11 @@ function renderBenchmarkDetailOverlay(): string {
           <table class="md-table">
             <thead>
               <tr>
-                <th>Identity</th>
-                <th>Alias</th>
-                <th>Overall</th>
+                <th>${tr('Identity')}</th>
+                <th>${tr('Alias')}</th>
+                <th>${tr('Overall')}</th>
                 ${rubric.map((dim) => `<th>${escapeHtml(dim)}</th>`).join('')}
-                <th>Time</th>
+                <th>${tr('Time')}</th>
               </tr>
             </thead>
             <tbody>
@@ -1185,7 +1215,7 @@ function renderBenchmarkDetailOverlay(): string {
           </table>
         </div>
       `
-      : `<div class="detail-empty">${benchDetailLoading ? 'Loading scores...' : 'No blind review results yet.'}</div>`;
+      : `<div class="detail-empty">${benchDetailLoading ? tr('Loading scores...') : tr('No blind review results yet.')}</div>`;
 
   const prosConsHtml = results.length
     ? results
@@ -1198,12 +1228,12 @@ function renderBenchmarkDetailOverlay(): string {
             </div>
             ${
               r.strengths && r.strengths.length
-                ? `<div class="bench-pros">✅ Strengths: ${escapeHtml(r.strengths.join('; '))}</div>`
+                ? `<div class="bench-pros">✅ ${tr('Strengths')}: ${escapeHtml(r.strengths.join('; '))}</div>`
                 : ''
             }
             ${
               r.weaknesses && r.weaknesses.length
-                ? `<div class="bench-cons">⚠️ Weaknesses: ${escapeHtml(r.weaknesses.join('; '))}</div>`
+                ? `<div class="bench-cons">⚠️ ${tr('Weaknesses')}: ${escapeHtml(r.weaknesses.join('; '))}</div>`
                 : ''
             }
           </div>
@@ -1218,14 +1248,14 @@ function renderBenchmarkDetailOverlay(): string {
           (c) => `
           <details class="detail-fold">
             <summary>
-              ${escapeHtml(c.profile)}${c.blind_label ? ` (was ${escapeHtml(c.blind_label)})` : ''} · ${escapeHtml(formatStatusLabel(c.status || '', false))}${c.elapsed_seconds != null ? ` · ${c.elapsed_seconds}s` : ''}
+              ${escapeHtml(c.profile)}${c.blind_label ? ` (${tr('Alias')} ${escapeHtml(c.blind_label)})` : ''} · ${escapeHtml(formatStatusLabel(c.status || '', false))}${c.elapsed_seconds != null ? ` · ${c.elapsed_seconds}s` : ''}
             </summary>
             ${
               c.error
                 ? `<pre class="detail-pre detail-pre-err">${escapeHtml(c.error)}</pre>`
                 : c.output
                   ? `<div class="detail-md">${renderMarkdown(c.output)}</div>`
-                  : `<div class="detail-empty">No output</div>`
+                  : `<div class="detail-empty">${tr('No output')}</div>`
             }
           </details>
         `,
@@ -1238,7 +1268,7 @@ function renderBenchmarkDetailOverlay(): string {
       <div class="detail-drawer" role="dialog" aria-modal="true">
         <header class="detail-head">
           <div class="detail-head-left">
-            <button id="btn-bench-close" class="btn-ghost btn-sm">← Back</button>
+            <button id="btn-bench-close" class="btn-ghost btn-sm">${tr('← Back')}</button>
             <div class="detail-title-wrap">
               <h2 class="detail-title">${escapeHtml(b.title || selectedBenchmarkId)}</h2>
               <div class="detail-sub">${escapeHtml(b.category || 'general')} · ${escapeHtml(selectedBenchmarkId)}</div>
@@ -1246,29 +1276,30 @@ function renderBenchmarkDetailOverlay(): string {
           </div>
           <div class="detail-head-right">
             ${statusBadge}
-            <button id="btn-bench-refresh" class="btn-ghost btn-sm" ${benchDetailLoading ? 'disabled' : ''}>${benchDetailLoading ? '…' : '↻'}</button>
+            ${languageSelector()}
+            <button aria-label="${tr('Refresh details')}" id="btn-bench-refresh" class="btn-ghost btn-sm" ${benchDetailLoading ? 'disabled' : ''}>${benchDetailLoading ? '…' : '↻'}</button>
           </div>
         </header>
         <div class="detail-body">
-          ${benchDetailError ? `<div class="banner banner-sm">${escapeHtml(benchDetailError)}</div>` : ''}
+          ${benchDetailError ? `<div class="banner banner-sm">${escapeHtml(benchDetailError())}</div>` : ''}
           ${b.error ? `<div class="banner banner-sm banner-danger">${escapeHtml(b.error)}</div>` : ''}
           ${
             b.winner_profile
-              ? `<div class="bench-winner-box">🏆 <strong>Winner: ${escapeHtml(b.winner_profile)}</strong>${b.winner_blind_label ? ` (alias ${escapeHtml(b.winner_blind_label)})` : ''}${b.judge_summary ? `<div class="bench-winner-sum">${escapeHtml(b.judge_summary)}</div>` : ''}</div>`
+              ? `<div class="bench-winner-box">🏆 <strong>${tr('Winner')}: ${escapeHtml(b.winner_profile)}</strong>${b.winner_blind_label ? ` (${tr('Alias')} ${escapeHtml(b.winner_blind_label)})` : ''}${b.judge_summary ? `<div class="bench-winner-sum">${escapeHtml(b.judge_summary)}</div>` : ''}</div>`
               : ''
           }
           <section class="detail-section">
             <div class="detail-sec-head">
-              <h4>Blind review scores</h4>
-              ${b.judge?.worker ? `<span class="mini-muted">Judge: ${escapeHtml(b.judge.worker)} (${escapeHtml(b.judge.reasoning_effort || 'high')})</span>` : ''}
+              <h4>${tr('Blind review scores')}</h4>
+              ${b.judge?.worker ? `<span class="mini-muted">${tr('Judge')}: ${escapeHtml(b.judge.worker)} (${escapeHtml(b.judge.reasoning_effort || 'high')})</span>` : ''}
             </div>
             ${scoreTableHtml}
             ${prosConsHtml ? `<div class="bench-eval-list">${prosConsHtml}</div>` : ''}
           </section>
-          ${candOutputsHtml ? `<section class="detail-section"><div class="detail-sec-head"><h4>Full candidate answers</h4></div>${candOutputsHtml}</section>` : ''}
+          ${candOutputsHtml ? `<section class="detail-section"><div class="detail-sec-head"><h4>${tr('Full candidate answers')}</h4></div>${candOutputsHtml}</section>` : ''}
           ${
             b.prompt
-              ? `<details class="detail-fold"><summary>View benchmark prompt</summary><pre class="detail-pre detail-prompt">${escapeHtml(b.prompt)}</pre></details>`
+              ? `<details class="detail-fold"><summary>${tr('View benchmark prompt')}</summary><pre class="detail-pre detail-prompt">${escapeHtml(b.prompt)}</pre></details>`
               : ''
           }
         </div>
@@ -1277,10 +1308,8 @@ function renderBenchmarkDetailOverlay(): string {
   `;
 }
 
-const pendingLabel = 'Needs decision';
 
-const decisionAckLabel = 'Resolve & sign off';
-
+// Legacy read compatibility only for saved titles with a type prefix.
 const LABEL_TYPES = '功能|设计|修复|优化|发布|探索|研究|文档';
 const FULL_LABEL_RE = new RegExp(`^(\\d{2})(\\d{2})\\s*[｜|]\\s*(${LABEL_TYPES})\\s*[｜|]\\s*(.+)$`);
 const SHORT_LABEL_RE = new RegExp(`^(${LABEL_TYPES})\\s*[｜|]\\s*(.+)$`);
@@ -1297,18 +1326,18 @@ function parseTaskLabel(raw?: string | null): { date: string; type: string; topi
 
 function renderAckNote(task: TaskItem): string {
   return task.acked && task.ack_note
-    ? `<div class="mini-muted" style="overflow-wrap:anywhere">Cleared: ${escapeHtml(task.ack_note)}</div>` : '';
+    ? `<div class="mini-muted" style="overflow-wrap:anywhere">${tr('Cleared')}: ${escapeHtml(task.ack_note)}</div>` : '';
 }
 
 function renderCompactDecision(task: TaskItem): string {
   if (taskBoardColumn(task) !== 'needs_decision') {
     return task.acked && task.ack_note
-      ? `<div class="mini-muted task-meta-1" title="Cleared: ${escapeHtml(task.ack_note)}">Cleared: ${escapeHtml(task.ack_note)}</div>`
+      ? `<div class="mini-muted task-meta-1" title="${tr('Cleared')}: ${escapeHtml(task.ack_note)}">${tr('Cleared')}: ${escapeHtml(task.ack_note)}</div>`
       : '';
   }
   const pending = task.report?.pending?.trim();
   if (!pending) return '';
-  return `<div class="mini-muted task-meta-1" style="color:var(--warn,#f59e0b)" title="${pendingLabel}:${escapeHtml(pending)}"><strong>${pendingLabel}: </strong>${escapeHtml(pending)}</div>`;
+  return `<div class="mini-muted task-meta-1" style="color:var(--warn,#f59e0b)" title="${tr('Needs Decision')}:${escapeHtml(pending)}"><strong>${tr('Needs Decision')}: </strong>${escapeHtml(pending)}</div>`;
 }
 
 const auditBadgeClass = { clean: 'badge-ok', changed: 'badge-danger', unverified: 'badge-warn' } as const;
@@ -1320,12 +1349,14 @@ function renderAuditBadges(t: Pick<TaskItem, 'ac_gate' | 'read_only_audit'>, com
   const gate = t.ac_gate;
   if (gate) {
     const gaps = gate.missing.length + gate.unexecuted.length;
-    const tip = `Report citations (self-reported, not verification): ${gate.cited.length}/${gate.declared} cited, ${gate.missing.length} missing, ${gate.unexecuted.length} not run`;
-    badges.push(`<span class="badge ${gaps ? 'badge-warn' : 'badge-info'}${size}" title="${escapeHtml(tip)}">AC cited ${gate.cited.length}/${gate.declared}</span>`);
+    const tip = tr('Report citations (self-reported, not verification): {count} cited, {missing} missing, {skipped} not run', {
+      count: `${gate.cited.length}/${gate.declared}`, missing: gate.missing.length, skipped: gate.unexecuted.length,
+    });
+    badges.push(`<span class="badge ${gaps ? 'badge-warn' : 'badge-info'}${size}" title="${escapeHtml(tip)}">${tr('AC cited')} ${gate.cited.length}/${gate.declared}</span>`);
   }
   const audit = t.read_only_audit;
   if (audit) {
-    badges.push(`<span class="badge ${auditBadgeClass[audit.status] ?? 'badge-warn'}${size}" title="Read-only audit: ${escapeHtml(audit.status)}">RO ${escapeHtml(audit.status)}</span>`);
+    badges.push(`<span class="badge ${auditBadgeClass[audit.status] ?? 'badge-warn'}${size}" title="${tr('Read-only audit')}: ${escapeHtml(tr(audit.status))}">${tr('RO')} ${escapeHtml(tr(audit.status))}</span>`);
   }
   return badges.join('');
 }
@@ -1337,14 +1368,14 @@ function renderAuditSection(d: Partial<TaskDetail>): string {
   const checks = gate
     ? Array.from({ length: gate.declared }, (_, i) => {
         const n = i + 1;
-        const state = gate.missing.includes(n) ? 'Missing' : gate.unexecuted.includes(n) ? 'Not run' : 'Cited';
+        const state = gate.missing.includes(n) ? tr('Missing') : gate.unexecuted.includes(n) ? tr('Not run') : tr('Cited');
         return `<li><code>[AC-${n}] ${state}</code> ${escapeHtml(d.acceptance?.[i] ?? '')}</li>`;
       }).join('')
     : '';
   const violations = (audit?.violations ?? []).map((path) => `<li><code>${escapeHtml(path)}</code></li>`).join('');
   return `
     <section class="detail-section">
-      ${checks ? `<ul class="detail-file-list">${checks}</ul><div class="mini-muted">Citations are self-reported and do not prove the checks passed.</div>` : ''}
+      ${checks ? `<ul class="detail-file-list">${checks}</ul><div class="mini-muted">${tr('Citations are self-reported and do not prove the checks passed.')}</div>` : ''}
       ${audit?.note ? `<div class="mini-muted">${escapeHtml(audit.note)}</div>` : ''}
       ${violations ? `<ul class="detail-file-list">${violations}</ul>` : ''}
     </section>
@@ -1356,26 +1387,43 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
   const parsed = parseTaskLabel(t.label || t.task_id);
   const statusBadge = renderStatusBadge(t.status, compact);
   const runtimeBadge = isRunning && t.runtime_state === 'blocked'
-    ? '<span class="badge badge-xs badge-warn">blocked</span>'
+    ? `<span class="badge badge-xs badge-warn">${tr('blocked')}</span>`
     : isRunning && t.runtime_state === 'idle'
-      ? `<span class="badge badge-xs mini-muted">idle ${Math.floor((t.stall_seconds ?? 0) / 60)}m</span>`
+      ? `<span class="badge badge-xs mini-muted">${tr('idle')} ${Math.floor((t.stall_seconds ?? 0) / 60)}m</span>`
       : '';
-  const metaParts: string[] = [];
-  if (parsed.date) metaParts.push(parsed.date);
-  const rel = formatRelativeTime(t.updated_at);
-  if (rel) metaParts.push(rel);
-  if ((t.rounds || 1) >= 2) metaParts.push(`R${t.rounds}`);
-  if (t.model) metaParts.push(t.model);
-  if (t.reasoning_effort) metaParts.push(t.reasoning_effort);
-  if (t.elapsed_seconds != null) metaParts.push(`${Math.round(t.elapsed_seconds)}s`);
-  if (t.cost_summary?.cost_usd != null) metaParts.push(`$${t.cost_summary.cost_usd.toFixed(2)}`);
-  else if (t.cost_summary?.estimated_cny != null) metaParts.push(`~¥${t.cost_summary.estimated_cny.toFixed(2)}`);
-  if (t.files_touched && t.files_touched.length > 0) metaParts.push(`files: ${t.files_touched.length}`);
+  const metaHtmlParts: string[] = [];
+  const metaTitleParts: string[] = [];
+  if (parsed.date) {
+    metaHtmlParts.push(escapeHtml(parsed.date));
+    metaTitleParts.push(parsed.date);
+  }
+  if (isRunning && t.created_at) {
+    const elapsedText = formatElapsedDuration(t.created_at);
+    metaHtmlParts.push(`<span data-live-elapsed="${escapeHtml(String(t.created_at))}">${escapeHtml(elapsedText)}</span>`);
+    metaTitleParts.push(elapsedText);
+  } else {
+    const rel = formatRelativeTime(t.updated_at);
+    if (rel) {
+      metaHtmlParts.push(escapeHtml(rel));
+      metaTitleParts.push(rel);
+    }
+  }
+  const addMeta = (value: string) => {
+    metaHtmlParts.push(escapeHtml(value));
+    metaTitleParts.push(value);
+  };
+  if ((t.rounds || 1) >= 2) addMeta(`R${t.rounds}`);
+  if (t.model) addMeta(t.model);
+  if (t.reasoning_effort) addMeta(t.reasoning_effort);
+  if (t.elapsed_seconds != null) addMeta(`${Math.round(t.elapsed_seconds)}s`);
+  if (t.cost_summary?.cost_usd != null) addMeta(`$${t.cost_summary.cost_usd.toFixed(2)}`);
+  else if (t.cost_summary?.estimated_cny != null) addMeta(`~¥${t.cost_summary.estimated_cny.toFixed(2)}`);
+  if (t.files_touched && t.files_touched.length > 0) addMeta(`${tr('files')}: ${t.files_touched.length}`);
 
   const guardBadge = t.quota_guard?.auto_downgraded
-    ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? 'Down' : 'Downgraded'}</span>`
+    ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? tr('Down') : tr('Downgraded')}</span>`
     : t.quota_guard?.level === 'warning' || t.quota_guard?.level === 'critical'
-      ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? 'Low' : 'Low quota'}</span>`
+      ? `<span class="badge badge-warn${compact ? ' badge-xs' : ''}" title="${escapeHtml(t.quota_guard.message || '')}">${compact ? tr('Low') : tr('Low quota')}</span>`
       : '';
 
   const avatarHtml = AVATARS[t.worker]
@@ -1384,8 +1432,12 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
 
   const report = t.report;
   const conclusion = report?.conclusion?.trim();
+  const conform = t.report_conform ?? report?.conform;
+  const reportBadge = t.status === 'completed' && !t.benchmark_id && conform === false
+    ? `<span class="badge badge-xs badge-info" title="${tr('Missing or invalid report conclusion or status')}">${tr('Report format')}</span>`
+    : '';
   const previewParts: string[] = [];
-  if (conclusion && (t.report_conform ?? report?.conform ?? true)) {
+  if (conclusion && conform !== false) {
     const statusIcon = report?.status ? `${report.status} ` : '';
     previewParts.push(`<div class="task-preview task-preview-out task-preview-2">${escapeHtml(statusIcon + conclusion)}</div>`);
   } else if (!t.error) {
@@ -1399,13 +1451,14 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
   if (t.error) previewParts.push(`<div class="task-err">${escapeHtml(t.error)}</div>`);
 
   const fullTitleTip = t.label ? `${t.label} (${t.task_id})` : t.task_id;
-  const metaText = metaParts.join(' · ');
+  const metaHtml = metaHtmlParts.join(' · ');
+  const metaTitle = metaTitleParts.join(' · ');
 
   const column = taskBoardColumn(t);
   const needsDecision = column === 'needs_decision';
   const ackable = needsDecision || column === 'to_review';
   const todoBadge = compact && ackable
-    ? `<span class="badge badge-xs ${needsDecision ? 'badge-warn' : 'badge-info'}">${needsDecision ? 'Decide' : 'Review'}</span>`
+    ? `<span class="badge badge-xs ${needsDecision ? 'badge-warn' : 'badge-info'}">${needsDecision ? tr('Decide') : tr('Review')}</span>`
     : '';
 
   return `
@@ -1418,29 +1471,30 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
         <div class="task-right" style="flex-wrap:wrap">
           ${parsed.type ? `<span class="type-pill">${escapeHtml(parsed.type)}</span>` : ''}
           ${todoBadge}
+          ${reportBadge}
           ${guardBadge}
           ${renderAuditBadges(t, compact)}
           ${runtimeBadge}
           ${statusBadge}
           ${
             ackable
-              ? `<button class="btn-ghost btn-xs" data-ack-id="${escapeHtml(t.task_id)}" title="${needsDecision ? decisionAckLabel : 'Sign off'}" ${ackInFlight.has(t.task_id) ? 'disabled' : ''}>${needsDecision ? 'Clear' : 'Sign off'}</button>`
+              ? `<button class="btn-ghost btn-xs" data-ack-id="${escapeHtml(t.task_id)}" title="${needsDecision ? tr('Resolve & sign off') : tr('Sign off')}" ${ackInFlight.has(t.task_id) ? 'disabled' : ''}>${needsDecision ? tr('Clear') : tr('Sign off')}</button>`
               : ''
           }
-          ${isRunning ? `<button class="btn-cancel btn-cancel-xs" data-cancel-id="${escapeHtml(t.task_id)}">${compact ? 'Stop' : 'Terminate'}</button>` : ''}
+          ${isRunning ? `<button class="btn-cancel btn-cancel-xs" data-cancel-id="${escapeHtml(t.task_id)}">${compact ? tr('Stop') : tr('Terminate')}</button>` : ''}
         </div>
       </div>
-      ${metaText ? `<div class="task-meta task-meta-1" title="${escapeHtml(metaText)}">${escapeHtml(metaText)}</div>` : ''}
+      ${metaHtml ? `<div class="task-meta task-meta-1" title="${escapeHtml(metaTitle)}">${metaHtml}</div>` : ''}
       ${previewParts.join('')}
     </div>
   `;
 }
 
 const boardColumns = {
-  running: 'Running',
-  needs_decision: 'Needs Decision',
-  to_review: 'To Review',
-  done: 'Done',
+  get running() { return tr('Running'); },
+  get needs_decision() { return tr('Needs Decision'); },
+  get to_review() { return tr('To Review'); },
+  get done() { return tr('Done'); },
 } as const;
 
 function taskBoardColumn(task: TaskItem): keyof typeof boardColumns {
@@ -1460,7 +1514,7 @@ function renderTasksSection(
 ): string {
   const renderRows = (items: TaskItem[]) => items.length
     ? items.map((t) => renderBoardTaskCard(t, false)).join('')
-    : '<div class="empty-tasks">No tasks</div>';
+    : `<div class="empty-tasks">${tr('No tasks')}</div>`;
 
   const rows = `<div id="task-board" style="display:grid;grid-template-columns:repeat(4,minmax(230px,1fr));gap:10px;overflow-x:auto;align-items:start">
       ${Object.entries(boardColumns).map(([key, title]) => {
@@ -1502,12 +1556,12 @@ function renderCompactRow(
     const tone = !win ? 'muted' : rem <= 10 ? 'danger' : rem < 20 ? 'warn' : '';
     const fillClass = tone ? `tone-${tone}` : `bar-${theme}`;
     const warnFlag = tone === 'danger' || tone === 'warn'
-      ? `<span class="quota-flag quota-flag-${tone}">${tone === 'danger' ? 'Critical' : 'Low'}</span>`
+      ? `<span class="quota-flag quota-flag-${tone}">${tone === 'danger' ? tr('Critical') : tr('Low')}</span>`
       : '';
     const rightMeta = win
       ? `<strong class="accent-${theme}">${rem.toFixed(0)}%</strong><span class="mini-reset">${escapeHtml(formatShortCountdown(win.resets_at))}</span>`
-      : `<span class="mini-muted">${escapeHtml(fallbackText || status || '...')}</span>`;
-    const tip = win ? `${name} ${label} ${rem.toFixed(0)}% left${progress ? ' · ' + windowTimeHint(progress) : ''}` : '';
+      : `<span class="mini-muted">${escapeHtml(providerStatus(fallbackText || status || '...'))}</span>`;
+    const tip = win ? `${name} ${label} ${rem.toFixed(0)}% ${tr('left')}${progress ? ' · ' + windowTimeHint(progress) : ''}` : '';
     const html = `
       <div class="mini-window">
         <div class="mini-head">
@@ -1541,12 +1595,12 @@ function renderCompactDeepSeekRow(ds: DeepSeekQuota | undefined): string {
     (a, b) => Number(b.total_balance || 0) - Number(a.total_balance || 0),
   );
   const top = balances[0];
-  let valHtml = `<span class="mini-muted">${escapeHtml(ds?.status || '...')}</span>`;
-  let tip = 'DeepSeek API balance';
+  let valHtml = `<span class="mini-muted">${escapeHtml(providerStatus(ds?.status || '...'))}</span>`;
+  let tip = tr('DeepSeek API balance');
   if (ok && top) {
     const symbol = top.currency === 'CNY' ? '¥' : top.currency === 'USD' ? '$' : '';
     valHtml = `<strong class="accent-deepseek">${symbol}${escapeHtml(top.total_balance)}</strong><span class="mini-reset">${escapeHtml(top.currency)}</span>`;
-    tip = `Total ${symbol}${top.total_balance} ${top.currency} (topped up ${symbol}${top.topped_up_balance ?? '0'} / granted ${symbol}${top.granted_balance ?? '0'})`;
+    tip = `${tr('Total')} ${symbol}${top.total_balance} ${top.currency} (${tr('Topped up')} ${symbol}${top.topped_up_balance ?? '0'} / ${tr('Granted')} ${symbol}${top.granted_balance ?? '0'})`;
   }
 
   return `
@@ -1578,20 +1632,20 @@ function renderCompactTasks(
   for (const task of tasks) grouped[taskBoardColumn(task)].push(task);
 
   const filters = [
-    { key: 'running', label: 'Run', title: boardColumns.running, items: grouped.running },
+    { key: 'running', label: tr('Run'), title: boardColumns.running, items: grouped.running },
     {
       key: 'todo',
-      label: 'Todo',
+      label: tr('Todo'),
       title: `${boardColumns.needs_decision} + ${boardColumns.to_review}`,
       items: [...grouped.needs_decision, ...grouped.to_review],
     },
-    { key: 'done', label: 'Done', title: boardColumns.done, items: grouped.done },
+    { key: 'done', label: tr('Done'), title: boardColumns.done, items: grouped.done },
   ] as const;
 
   let rows: string;
   if (compactBoardFilter === 'all') {
     rows = !tasks.length
-      ? `<div class="empty-tasks empty-tasks-sm">No tasks yet</div>`
+      ? `<div class="empty-tasks empty-tasks-sm">${tr('No tasks yet')}</div>`
       : (Object.entries(boardColumns) as [keyof typeof boardColumns, string][])
           .map(([key, title]) => {
             const items = grouped[key];
@@ -1612,7 +1666,7 @@ function renderCompactTasks(
     const active = filters.find((f) => f.key === compactBoardFilter)!;
     rows = active.items.length
       ? `<div class="task-list">${active.items.map(renderCompactBoardCard).join('')}</div>`
-      : `<div class="empty-tasks empty-tasks-sm">No ${escapeHtml(active.title)} tasks</div>`;
+      : `<div class="empty-tasks empty-tasks-sm">${escapeHtml(tr('No {filter} tasks', { filter: active.title }))}</div>`;
   }
 
   return `
@@ -1622,7 +1676,7 @@ function renderCompactTasks(
         ${
           panelTab === 'tasks'
             ? `<div class="filter-group">
-                <button class="filter-btn filter-btn-xs ${compactBoardFilter === 'all' ? 'active' : ''}" data-compact-board="all" title="All">All <span class="filter-count">${tasks.length}</span></button>
+                <button class="filter-btn filter-btn-xs ${compactBoardFilter === 'all' ? 'active' : ''}" data-compact-board="all" title="${tr('All')}">${tr('All')} <span class="filter-count">${tasks.length}</span></button>
                 ${filters
                   .map(
                     ({ key, label, title, items }) =>
@@ -1650,7 +1704,7 @@ function renderProviderList(entries: [{ status?: string } | undefined, () => str
   const visible = entries.filter(([info]) => !isProviderHidden(info));
   return visible.length
     ? visible.map(([, renderEntry]) => renderEntry()).join('')
-    : '<div class="card-note">No signed-in CLI or API key detected. Sign in, then click Refresh.</div>';
+    : `<div class="card-note">${tr('No signed-in CLI or API key detected. Sign in, then click Refresh.')}</div>`;
 }
 
 function renderCompactBody(
@@ -1680,25 +1734,25 @@ function renderCompactBody(
 function renderTaskFooter(task?: TaskItem): string {
   if (!task || task.status === 'running') return '';
   const saving = ackInFlight.has(task.task_id);
-  const label = task.acked ? '✓ Signed off · Undo' : taskBoardColumn(task) === 'needs_decision' ? decisionAckLabel : 'Sign off';
+  const label = task.acked ? tr('✓ Signed off · Undo') : taskBoardColumn(task) === 'needs_decision' ? tr('Resolve & sign off') : tr('Sign off');
   return `
     <footer class="detail-sticky-footer">
       ${renderAckNote(task)}
-      ${ackError ? `<div class="banner banner-danger" role="alert">${escapeHtml(ackError)}</div>` : ''}
-      <button id="btn-task-ack" class="${task.acked ? 'btn-ghost' : 'btn-primary'} btn-sm" ${saving ? 'disabled' : ''}>${saving ? 'Saving…' : label}</button>
+      ${ackError ? `<div class="banner banner-danger" role="alert">${escapeHtml(ackError())}</div>` : ''}
+      <button id="btn-task-ack" class="${task.acked ? 'btn-ghost' : 'btn-primary'} btn-sm" ${saving ? 'disabled' : ''}>${saving ? tr('Saving…') : label}</button>
     </footer>`;
 }
 
 function renderDiffStat(): string {
   const diff = diffState.result;
   return `
-    <button id="btn-task-diff" class="btn-ghost btn-sm" ${diffState.loading ? 'disabled' : ''}>${diffState.loading ? 'Loading diff…' : 'Diff stat'}</button>
-    ${diffState.error ? `<div class="banner" role="alert">${escapeHtml(diffState.error)}</div>` : ''}
+    <button id="btn-task-diff" class="btn-ghost btn-sm" ${diffState.loading ? 'disabled' : ''}>${diffState.loading ? tr('Loading diff…') : tr('Diff stat')}</button>
+    ${diffState.error ? `<div class="banner" role="alert">${escapeHtml(diffState.error())}</div>` : ''}
     ${diff ? `<section class="detail-section">
-      <div class="detail-sec-head"><h4>Workspace changes · files: ${escapeHtml(diff.changed_file_count)} (untracked: ${escapeHtml(diff.untracked_count)})</h4></div>
-      <div class="mini-muted">${diff.base_commit ? `Compared with dispatch baseline ${escapeHtml(diff.base_commit.slice(0, 7))}` : 'Compared with HEAD (no dispatch baseline)'}</div>
-      ${diff.preexisting_dirty_count ? `<div class="mini-muted">Already dirty at dispatch (${escapeHtml(diff.preexisting_dirty_count)}): ${escapeHtml((diff.preexisting_dirty_paths ?? []).join(', '))}</div>` : ''}
-      <pre class="detail-pre">${escapeHtml(diff.diff_stat || 'No diff stats')}</pre>
+      <div class="detail-sec-head"><h4>${tr('Workspace changes · files')}: ${escapeHtml(diff.changed_file_count)} (${tr('untracked')}: ${escapeHtml(diff.untracked_count)})</h4></div>
+      <div class="mini-muted">${diff.base_commit ? `${tr('Compared with dispatch baseline')} ${escapeHtml(diff.base_commit.slice(0, 7))}` : tr('Compared with HEAD (no dispatch baseline)')}</div>
+      ${diff.preexisting_dirty_count ? `<div class="mini-muted">${tr('Already dirty at dispatch')} (${escapeHtml(diff.preexisting_dirty_count)}): ${escapeHtml((diff.preexisting_dirty_paths ?? []).join(', '))}</div>` : ''}
+      <pre class="detail-pre">${escapeHtml(diff.diff_stat || tr('No diff stats'))}</pre>
     </section>` : ''}
   `;
 }
@@ -1725,14 +1779,14 @@ function renderTaskDetailOverlay(): string {
     d.sandbox_mode, `R${d.rounds || 1}`, duration, cost].filter(Boolean).join(' · ');
   const rows = [
     selectedTaskId,
-    `Duration ${duration || '—'} · Turns/steps ${cs?.turns_or_steps ?? '—'}`,
-    cs && `Input ${formatTokens(cs.input_tokens)} · Cache hit ${cs.cache_hit_percent ?? 0}%`,
-    cs && `Output ${formatTokens(cs.output_tokens)} · Thinking ${formatTokens(cs.thinking_tokens)}`,
-    `Cost ${cost || '—'}${cs?.five_hour_delta_percent != null ? ` · 5h quota used ${cs.five_hour_delta_percent}%` : ''}`,
-    modelFrom && `Model ${d.model || '—'} (from ${modelFrom})`,
-    effortFrom && `Effort ${d.reasoning_effort || '—'} (from ${effortFrom})`,
-    d.depends_on?.length && `Depends on ${d.depends_on.join(', ')}`,
-    d.runtime_state && `${d.runtime_state} · ${d.stall_seconds ?? 0}s since update`,
+    `${tr('Duration')} ${duration || '—'} · ${tr('Turns/steps')} ${cs?.turns_or_steps ?? '—'}`,
+    cs && `${tr('Input')} ${formatTokens(cs.input_tokens)} · ${tr('Cache hit')} ${cs.cache_hit_percent ?? 0}%`,
+    cs && `${tr('Output')} ${formatTokens(cs.output_tokens)} · ${tr('Thinking')} ${formatTokens(cs.thinking_tokens)}`,
+    `${tr('Cost')} ${cost || '—'}${cs?.five_hour_delta_percent != null ? ` · ${tr('5h quota used')} ${cs.five_hour_delta_percent}%` : ''}`,
+    modelFrom && `${tr('Model')} ${d.model || '—'} (${tr('from')} ${modelFrom})`,
+    effortFrom && `${tr('Effort')} ${d.reasoning_effort || '—'} (${tr('from')} ${effortFrom})`,
+    d.depends_on?.length && `${tr('Depends on')} ${d.depends_on.join(', ')}`,
+    d.runtime_state && `${providerStatus(d.runtime_state)} · ${d.stall_seconds ?? 0}s ${tr('since update')}`,
   ].filter(Boolean);
   const report = fallbackSummary?.report;
   const gate = d.ac_gate;
@@ -1740,21 +1794,21 @@ function renderTaskDetailOverlay(): string {
   const auditIssue = audit && audit.status !== 'clean';
   const expandReview = gate?.missing.length || gate?.unexecuted.length || auditIssue;
   const alerts = [
-    detailError, d.error,
-    /⚠|❌/.test(report?.status ?? '') && `Report ${report?.status}`,
-    !fallbackSummary?.acked && report?.pending && `Decision pending · ${report.pending}`,
-    gate?.missing.length && `AC missing ${gate.missing.join(', ')}`,
-    gate?.unexecuted.length && `AC not run ${gate.unexecuted.join(', ')}`,
-    auditIssue && `RO ${audit.status}`,
+    detailError?.(), d.error,
+    /⚠|❌/.test(report?.status ?? '') && `${tr('Report')} ${report?.status}`,
+    !fallbackSummary?.acked && report?.pending && `${tr('Decision pending')} · ${report.pending}`,
+    gate?.missing.length && `${tr('AC missing')} ${gate.missing.join(', ')}`,
+    gate?.unexecuted.length && `${tr('AC not run')} ${gate.unexecuted.join(', ')}`,
+    auditIssue && `${tr('RO')} ${tr(audit.status)}`,
     (modelFrom || effortFrom || guard?.auto_downgraded || guard?.model_downgraded || guard?.level === 'critical' || guard?.level === 'warning')
-      && (guard?.message || 'Quota downgrade'),
+      && (guard?.message || tr('Quota downgrade')),
   ].filter(Boolean).join(' · ');
   const ctx = d.context_estimate;
   const contextBar = ctx ? `
     <div class="cost-box">
-      <div class="cost-k">Estimated context ~${Math.round(ctx.percent)}% · ${formatTokens(ctx.tokens)} / ${formatTokens(ctx.window_tokens)}</div>
+      <div class="cost-k">${tr('Estimated context')} ~${Math.round(ctx.percent)}% · ${formatTokens(ctx.tokens)} / ${formatTokens(ctx.window_tokens)}</div>
       <div class="bar-track"><div class="bar-fill ${ctx.percent >= 75 ? 'tone-warn' : 'bar-codex'}" style="width:${Math.min(100, ctx.percent)}%"></div></div>
-      ${ctx.percent >= 75 ? '<div class="cost-sub">Consider manually compacting the session before the next round.</div>' : ''}
+      ${ctx.percent >= 75 ? `<div class="cost-sub">${tr('Consider manually compacting the session before the next round.')}</div>` : ''}
     </div>` : '';
 
   const outputText = (d.output || '').trim();
@@ -1770,10 +1824,11 @@ function renderTaskDetailOverlay(): string {
     <div class="detail-backdrop" id="detail-backdrop">
       <div class="detail-drawer" role="dialog" aria-modal="true">
         <header class="detail-head">
-          <button id="btn-detail-close" class="btn-ghost btn-sm" aria-label="Back">←</button>
+          <button id="btn-detail-close" class="btn-ghost btn-sm" aria-label="${tr('Back')}">←</button>
           <h2 class="detail-title" title="${escapeHtml(d.label || selectedTaskId)}">${escapeHtml(d.label || selectedTaskId)}</h2>
           ${renderStatusBadge(status, true)}
-          <button id="btn-detail-refresh" class="btn-ghost btn-sm" ${detailLoading ? 'disabled' : ''} aria-label="Refresh details">
+          ${languageSelector()}
+          <button id="btn-detail-refresh" class="btn-ghost btn-sm" ${detailLoading ? 'disabled' : ''} aria-label="${tr('Refresh details')}">
             ${detailLoading ? '…' : '↻'}
           </button>
         </header>
@@ -1783,35 +1838,35 @@ function renderTaskDetailOverlay(): string {
             <summary>${escapeHtml(summary)}</summary>
             ${rows.map(row => `<div>${escapeHtml(row)}</div>`).join('')}
             ${contextBar}
-            ${isRunning ? `<button class="btn-cancel" data-cancel-id="${escapeHtml(selectedTaskId)}">Terminate</button>` : ''}
+            ${isRunning ? `<button class="btn-cancel" data-cancel-id="${escapeHtml(selectedTaskId)}">${tr('Terminate')}</button>` : ''}
           </details>
           ${alerts ? `<div class="banner banner-sm detail-alert" role="alert">${escapeHtml(alerts)}</div>` : ''}
 
           <section class="detail-section">
             <div class="detail-sec-head">
-              <h4>Final output</h4>
+              <h4>${tr('Final output')}</h4>
               ${
                 outputText
                   ? `<div class="detail-sec-actions">
-                      <button id="btn-toggle-raw-out" class="btn-ghost btn-xs">${showRawOutput ? 'Rich view' : 'View source'}</button>
-                      <button id="btn-copy-output" class="btn-ghost btn-xs">${escapeHtml(copyFeedback || 'Copy result')}</button>
+                      <button id="btn-toggle-raw-out" class="btn-ghost btn-xs">${showRawOutput ? tr('Rich view') : tr('View source')}</button>
+                      <button id="btn-copy-output" class="btn-ghost btn-xs">${escapeHtml(tr(copyFeedback || 'Copy result'))}</button>
                     </div>`
                   : ''
               }
             </div>
             ${
               detailLoading && !selectedTaskDetail
-                ? `<div class="detail-empty">Loading full output...</div>`
+                ? `<div class="detail-empty">${tr('Loading full output...')}</div>`
                 : outputText
                   ? showRawOutput
                     ? `<pre class="detail-pre detail-output">${escapeHtml(outputText)}</pre>`
                     : `<div class="detail-md">${renderMarkdown(outputText)}</div>`
-                  : `<div class="detail-empty">${isRunning ? 'Task is running. The final summary and output appear here when it finishes; the live trace is below.' : 'This task returned no text output.'}</div>`
+                  : `<div class="detail-empty">${isRunning ? tr('Task is running. The final summary and output appear here when it finishes; the live trace is below.') : tr('This task returned no text output.')}</div>`
             }
           </section>
 
           <details class="detail-fold" data-detail-key="acceptance" ${expandReview ? 'open' : ''}>
-            <summary>Acceptance &amp; changes ${renderAuditBadges(d, true)} · changed ${diffState.result?.changed_file_count ?? files.length} files</summary>
+            <summary>${tr('Acceptance & changes · changed {n} files', { n: diffState.result?.changed_file_count ?? files.length })} ${renderAuditBadges(d, true)}</summary>
             ${renderDiffStat()}
             ${renderAuditSection(d)}
             ${files.length ? `<ul class="detail-file-list">
@@ -1820,9 +1875,9 @@ function renderTaskDetailOverlay(): string {
           </details>
 
           <details class="detail-fold" data-detail-key="trace">
-            <summary>Execution trace (${logsToDisplay.length})</summary>
+            <summary>${tr('Execution trace')} (${logsToDisplay.length})</summary>
             <div class="detail-sec-head">
-              <button id="btn-toggle-raw" class="btn-ghost btn-xs">${showRawLogs ? 'Readable view' : 'Raw JSON'}</button>
+              <button id="btn-toggle-raw" class="btn-ghost btn-xs">${showRawLogs ? tr('Readable view') : tr('Raw JSON')}</button>
             </div>
             ${
               logsToDisplay.length > 0
@@ -1834,19 +1889,19 @@ function renderTaskDetailOverlay(): string {
                       )
                       .join('')}
                   </div>`
-                : `<div class="detail-empty">No execution logs</div>`
+                : `<div class="detail-empty">${tr('No execution logs')}</div>`
             }
           </details>
 
           ${d.working_dir ? `<details class="detail-fold" data-detail-key="directory">
-            <summary>Working dir</summary><code class="detail-v">${escapeHtml(d.working_dir)}</code>
+            <summary>${tr('Working dir')}</summary><code class="detail-v">${escapeHtml(d.working_dir)}</code>
           </details>` : ''}
 
           ${
             d.prompt
               ? `
                 <details class="detail-fold" data-detail-key="prompt">
-                  <summary>Prompt</summary>
+                  <summary>${tr('Prompt')}</summary>
                   <pre class="detail-pre detail-prompt">${escapeHtml(d.prompt)}</pre>
                 </details>
               `
@@ -1857,7 +1912,7 @@ function renderTaskDetailOverlay(): string {
             d.last_feedback
               ? `
                 <details class="detail-fold" data-detail-key="feedback">
-                  <summary>Feedback</summary>
+                  <summary>${tr('Feedback')}</summary>
                   <pre class="detail-pre detail-prompt">${escapeHtml(d.last_feedback)}</pre>
                 </details>
               `
@@ -1897,11 +1952,21 @@ function bindDrawerState(): void {
   }
 }
 
+function languageSelector(): string {
+  const current = document.documentElement.lang;
+  return `<select class="btn-ghost btn-sm" data-locale aria-label="${tr('Language')}">
+    ${Object.entries({ en: 'EN', zh: '中文', ja: '日本語' }).map(([id, name]) =>
+      `<option value="${id}" lang="${id}" ${current === id ? 'selected' : ''}>${name}</option>`).join('')}
+  </select>`;
+}
+
 function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
   const snap = latestSnapshot || {};
+  document.documentElement.lang = selectLocale(snap.locale);
+  document.title = tr('Multi-Agent Monitor');
   const quotas = snap.quotas || {};
   const tasks = snap.tasks || [];
   const benchmarks = snap.benchmarks || [];
@@ -1909,22 +1974,23 @@ function render(): void {
   const defaults = snap.defaults || {};
   const compact = isCompactActive();
 
-  const updatedText = snapshotTime?.toLocaleTimeString([], { hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' }) ?? '--:--:--';
-  const updateLabel = `Updated ${escapeHtml(updatedText)}${pollTimer != null ? ' · Live' : ''}`;
-  const note = bannerNote || quotas.cooldown_note || '';
-  const toggleLabel = compact ? 'Full view' : 'Compact';
+  const hasActiveTasks = tasks.some((t) => t.status === 'running');
+  const updateLabel = hasActiveTasks ? tr('Live') : '';
+  const note = bannerNote?.() || quotaNotice(quotas.cooldown_note || '');
+  const toggleLabel = compact ? tr('Full view') : tr('Compact');
 
   const mainHtml = compact
     ? `
       <div class="shell shell-compact">
         <header class="topbar topbar-compact">
           <div class="compact-title-wrap">
-            <h1>5h Quota Left</h1>
-            <span class="subtitle">${updateLabel}</span>
+            <h1>${tr('5h Quota Left')}</h1>
+            ${updateLabel ? `<span class="subtitle">${escapeHtml(updateLabel)}</span>` : ''}
           </div>
           <div class="top-actions">
+            ${languageSelector()}
             <button id="btn-mode" class="btn-ghost">${toggleLabel}</button>
-            <button id="btn-refresh" class="btn-primary btn-sm" ${isRefreshing ? 'disabled' : ''} title="Force quota refresh">
+            <button id="btn-refresh" class="btn-primary btn-sm" ${isRefreshing ? 'disabled' : ''} title="${tr('Force quota refresh')}">
               ${isRefreshing ? '…' : '↻'}
             </button>
           </div>
@@ -1937,13 +2003,14 @@ function render(): void {
       <div class="shell">
         <header class="topbar">
           <div>
-            <h1>Multi-Agent Monitor</h1>
-            <div class="subtitle">${updateLabel}</div>
+            <h1>${tr('Multi-Agent Monitor')}</h1>
+            ${updateLabel ? `<div class="subtitle">${escapeHtml(updateLabel)}</div>` : ''}
           </div>
           <div class="top-actions">
+            ${languageSelector()}
             <button id="btn-mode" class="btn-ghost">${toggleLabel}</button>
             <button id="btn-refresh" class="btn-primary" ${isRefreshing ? 'disabled' : ''}>
-              ${isRefreshing ? 'Refreshing...' : '↻ Refresh quota'}
+              ${isRefreshing ? tr('Refreshing...') : tr('↻ Refresh quota')}
             </button>
           </div>
         </header>
@@ -1964,6 +2031,20 @@ function render(): void {
   root.querySelector('#detail-backdrop .detail-body')?.dispatchEvent(new Event('before-replace'));
   root.innerHTML = mainHtml + renderTaskDetailOverlay() + renderBenchmarkDetailOverlay();
   bindDrawerState();
+  root.querySelectorAll<HTMLSelectElement>('[data-locale]').forEach((select) => {
+    select.addEventListener('change', () => {
+      const body = root.querySelector<HTMLElement>('#bench-backdrop .detail-body');
+      const scroll = body?.scrollTop ?? 0;
+      const folds = Array.from(body?.querySelectorAll('details') ?? [], fold => fold.open);
+      saveLocale(select.value);
+      render();
+      const restored = root.querySelector<HTMLElement>('#bench-backdrop .detail-body');
+      if (restored) {
+        restored.querySelectorAll('details').forEach((fold, i) => { fold.open = folds[i]; });
+        restored.scrollTop = scroll;
+      }
+    });
+  });
   const boardElement = document.getElementById('task-board');
   if (boardElement) boardElement.scrollLeft = boardScroll;
 
@@ -2040,12 +2121,12 @@ function render(): void {
       const tid = btn.dataset.cancelId;
       if (!tid) return;
       btn.disabled = true;
-      btn.textContent = 'Stopping...';
+      btn.textContent = tr('Stopping...');
       try {
         await app.callServerTool({ name: 'monitor_cancel_task', arguments: { task_id: tid } });
         await fetchSnapshot(false);
       } catch (err) {
-        bannerNote = `Failed to cancel task:${String(err)}`;
+        bannerNote = () => `${tr('Failed to cancel task')}:${String(err)}`;
         render();
       }
     });
@@ -2146,15 +2227,15 @@ async function loadTaskDiff(taskId: string): Promise<void> {
     const diff = res.structuredContent as unknown as TaskDiff | undefined;
     const message = res.content?.find((item) => item.type === 'text')?.text;
     if (diff?.timed_out) {
-      diffState = { error: `Diff read timed out. Please retry. ${diff.error || ''}` };
+      diffState = { error: () => `${tr('Diff read timed out. Please retry.')} ${diff.error || ''}` };
     } else if (res.isError || diff?.error || !diff || diff.task_id !== taskId) {
-      diffState = { error: diff?.error || message || 'Could not read the diff.' };
+      diffState = { error: () => diff?.error || message || tr('Could not read the diff.') };
     } else {
       diffState = { result: diff };
     }
   } catch (err) {
     if (diffState !== request) return;
-    diffState = { error: `Failed to read diff:${String(err)}` };
+    diffState = { error: () => `${tr('Failed to read diff')}:${String(err)}` };
   }
   render();
 }
@@ -2163,14 +2244,14 @@ async function toggleTaskAck(task: TaskItem): Promise<void> {
   const taskId = task.task_id;
   if (ackInFlight.has(taskId) || task.status === 'running') return;
   ackInFlight.add(taskId);
-  ackError = '';
+  ackError = undefined;
   render();
   try {
     const acked = !task.acked;
     const res = await app.callServerTool({ name: 'monitor_ack_task', arguments: { task_id: taskId, round: task.rounds || 1, acked } });
     const result = res.structuredContent;
     if (res.isError || result?.task_id !== taskId || result.acked !== acked) {
-      throw new Error(res.content?.find((item) => item.type === 'text')?.text || 'No sign-off confirmation received');
+      throw new Error(res.content?.find((item) => item.type === 'text')?.text || tr('No sign-off confirmation received'));
     }
     const current = latestSnapshot?.tasks?.find((t) => t.task_id === taskId);
     const fields = { acked, acked_round: result.acked_round, ack_note: result.ack_note };
@@ -2182,7 +2263,7 @@ async function toggleTaskAck(task: TaskItem): Promise<void> {
       return;
     }
   } catch (err) {
-    const message = `Failed to update sign-off:${String(err)}`;
+    const message = () => `${tr('Failed to update sign-off')}:${String(err)}`;
     if (selectedTaskId === taskId) ackError = message;
     else bannerNote = message;
   } finally {
@@ -2193,10 +2274,10 @@ async function toggleTaskAck(task: TaskItem): Promise<void> {
 
 function closeTaskDetail(): void {
   diffState = {};
-  ackError = '';
+  ackError = undefined;
   selectedTaskId = null;
   selectedTaskDetail = null;
-  detailError = '';
+  detailError = undefined;
   detailLoading = false;
   showRawLogs = false;
   showRawOutput = false;
@@ -2206,10 +2287,10 @@ function closeTaskDetail(): void {
 
 async function openTaskDetail(taskId: string): Promise<void> {
   diffState = {};
-  ackError = '';
+  ackError = undefined;
   selectedTaskId = taskId;
   selectedTaskDetail = null;
-  detailError = '';
+  detailError = undefined;
   showRawLogs = false;
   showRawOutput = false;
   copyFeedback = '';
@@ -2220,7 +2301,7 @@ async function loadTaskDetail(taskId: string): Promise<void> {
   // A finishing snapshot can supersede an in-flight request for running output.
   const request = ++detailRequest;
   detailLoading = true;
-  detailError = '';
+  detailError = undefined;
   render();
   try {
     const res = await app.callServerTool({
@@ -2232,15 +2313,15 @@ async function loadTaskDetail(taskId: string): Promise<void> {
     if (sc) {
       selectedTaskDetail = sc;
     } else if ((res as { isError?: boolean }).isError) {
-      detailError = 'Could not read the task record.';
+      detailError = () => tr('Could not read the task record.');
     }
   } catch (err) {
     if (request !== detailRequest || selectedTaskId !== taskId) return;
     const msg = String(err);
     if (msg.includes('Unknown tool') || msg.includes('-32602')) {
-      detailError = 'The MCP process has not restarted yet, so only a summary is shown. Restart multi-agent-dispatcher in MCP Servers to see the full output and all logs.';
+      detailError = () => tr('The MCP process has not restarted yet, so only a summary is shown. Restart multi-agent-dispatcher in MCP Servers to see the full output and all logs.');
     } else {
-      detailError = `Failed to load details:${msg}`;
+      detailError = () => `${tr('Failed to load details')}:${msg}`;
     }
   } finally {
     if (request === detailRequest && selectedTaskId === taskId) {
@@ -2253,7 +2334,7 @@ async function loadTaskDetail(taskId: string): Promise<void> {
 function closeBenchmarkDetail(): void {
   selectedBenchmarkId = null;
   selectedBenchmarkDetail = null;
-  benchDetailError = '';
+  benchDetailError = undefined;
   benchDetailLoading = false;
   render();
 }
@@ -2261,14 +2342,14 @@ function closeBenchmarkDetail(): void {
 async function openBenchmarkDetail(benchmarkId: string): Promise<void> {
   selectedBenchmarkId = benchmarkId;
   selectedBenchmarkDetail = null;
-  benchDetailError = '';
+  benchDetailError = undefined;
   await loadBenchmarkDetail(benchmarkId);
 }
 
 async function loadBenchmarkDetail(benchmarkId: string): Promise<void> {
   if (benchDetailLoading) return;
   benchDetailLoading = true;
-  benchDetailError = '';
+  benchDetailError = undefined;
   render();
   try {
     const res = await app.callServerTool({
@@ -2280,11 +2361,11 @@ async function loadBenchmarkDetail(benchmarkId: string): Promise<void> {
     if (sc) {
       selectedBenchmarkDetail = sc;
     } else if ((res as { isError?: boolean }).isError) {
-      benchDetailError = 'Could not read the benchmark record.';
+      benchDetailError = () => tr('Could not read the benchmark record.');
     }
   } catch (err) {
     if (selectedBenchmarkId !== benchmarkId) return;
-    benchDetailError = `Failed to load benchmark details:${String(err)}`;
+    benchDetailError = () => `${tr('Failed to load benchmark details')}:${String(err)}`;
   } finally {
     benchDetailLoading = false;
     render();
@@ -2292,19 +2373,56 @@ async function loadBenchmarkDetail(benchmarkId: string): Promise<void> {
 }
 
 let pollTimer: number | undefined;
+let pollIntervalMs: number | undefined;
+let elapsedTimer: number | undefined;
 let snapshotTime: Date | undefined;
+
+const ACTIVE_POLL_MS = 10_000;
+const IDLE_POLL_MS = 15_000;
+
+function updateLiveElapsedDom(): void {
+  document.querySelectorAll<HTMLElement>('[data-live-elapsed]').forEach((el) => {
+    const start = Number(el.getAttribute('data-live-elapsed'));
+    if (Number.isFinite(start) && start > 0) {
+      el.textContent = formatElapsedDuration(start);
+    }
+  });
+}
+
+function syncTimers(active: boolean): void {
+  const desiredMs = active ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+  if (document.hidden) {
+    if (pollTimer != null) {
+      window.clearInterval(pollTimer);
+      pollTimer = undefined;
+      pollIntervalMs = undefined;
+    }
+  } else if (pollTimer == null || pollIntervalMs !== desiredMs) {
+    if (pollTimer != null) window.clearInterval(pollTimer);
+    pollIntervalMs = desiredMs;
+    pollTimer = window.setInterval(() => void fetchSnapshot(false), desiredMs);
+  }
+
+  if (active && !document.hidden && elapsedTimer == null) {
+    elapsedTimer = window.setInterval(updateLiveElapsedDom, 1000);
+  } else if ((!active || document.hidden) && elapsedTimer != null) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = undefined;
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  const active = Boolean(latestSnapshot?.tasks?.some((task) => task.status === 'running'));
+  syncTimers(active);
+  if (!document.hidden && latestSnapshot) void fetchSnapshot(false);
+});
 
 function applySnapshot(snapshot: MonitorSnapshot): void {
   latestSnapshot = snapshot;
   snapshotTime = new Date();
-  bannerNote = snapshot.quotas?.cooldown_note || '';
-  const active = snapshot.tasks?.some((task) => task.status === 'running');
-  if (active && pollTimer == null) {
-    pollTimer = window.setInterval(() => void fetchSnapshot(false), 15_000);
-  } else if (!active && pollTimer != null) {
-    window.clearInterval(pollTimer);
-    pollTimer = undefined;
-  }
+  bannerNote = undefined;
+  const active = Boolean(snapshot.tasks?.some((task) => task.status === 'running'));
+  syncTimers(active);
 
   // Refresh after the snapshot so the last poll also fetches the final output.
   const current = snapshot.tasks?.find(t => t.task_id === selectedTaskId);
@@ -2320,7 +2438,7 @@ function applySnapshot(snapshot: MonitorSnapshot): void {
 async function fetchSnapshot(forceRefresh: boolean): Promise<void> {
   if (isRefreshing) return;
   isRefreshing = true;
-  if (forceRefresh) bannerNote = '';
+  if (forceRefresh) bannerNote = undefined;
   render();
   try {
     const res = await app.callServerTool({
@@ -2330,7 +2448,7 @@ async function fetchSnapshot(forceRefresh: boolean): Promise<void> {
     const sc = (res as { structuredContent?: MonitorSnapshot }).structuredContent;
     if (sc) applySnapshot(sc);
   } catch (err) {
-    bannerNote = `Refresh failed:${String(err)}`;
+    bannerNote = () => `${tr('Refresh failed')}:${String(err)}`;
   } finally {
     isRefreshing = false;
     render();

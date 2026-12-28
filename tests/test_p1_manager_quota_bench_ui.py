@@ -62,12 +62,15 @@ def _extract_md_block(text: str) -> str:
     return m.group(1)
 
 
+I18N_IMPORT = f"import {{ t as tr }} from '{(APP_TS.parent / 'i18n/index.ts').as_uri()}';\n"
+
+
 class TestQuotaTime(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         ts = APP_TS.read_text(encoding="utf-8")
-        block = ts.split("// @quota-time-begin")[1].split("// @quota-time-end")[0]
-        for name in ("formatShortCountdown", "escapeHtml", "renderTimeMarker",
+        block = I18N_IMPORT + ts.split("// @quota-time-begin")[1].split("// @quota-time-end")[0]
+        for name in ("providerStatus", "formatShortCountdown", "escapeHtml", "renderTimeMarker",
                      "renderCompactRow", "renderCompactDeepSeekRow"):
             start = ts.index(f"function {name}(")
             block += ts[start:ts.index("\n}", start) + 2] + "\n"
@@ -871,7 +874,7 @@ class TestSignedOutProviders(unittest.TestCase):
 
     def test_ui_hides_only_unavailable_and_unauthenticated(self) -> None:
         ts = APP_TS.read_text(encoding="utf-8")
-        script = ""
+        script = I18N_IMPORT
         for name in ("isProviderHidden", "renderProviderList"):
             start = ts.index(f"function {name}(")
             script += ts[start:ts.index("\n}", start) + 2] + "\n"

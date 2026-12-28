@@ -12,6 +12,7 @@ from unittest import mock
 
 import server
 from dispatcher.manager import DispatchManager
+from dispatcher.report_format import REPORT_FORMAT
 from scripts import magent
 
 
@@ -77,13 +78,13 @@ class MonitorTests(TempCase):
         source = (ui / "src/app.ts").read_text(encoding="utf-8")
         bundle = (ui / "dist/monitor.html").read_text(encoding="utf-8")
         for marker in ("AC cited", "Diff stat", "detail-sticky-footer", "data-detail-key",
-                       'aria-label="Back"', "detail-alert", "Citations are self-reported"):
+                       'id="btn-detail-close"', "detail-alert", "Citations are self-reported"):
             self.assertTrue(marker in bundle, marker)
         for obsolete in ("Usage review", "View diff", "Input 8", "max-height: 460px"):
             self.assertFalse(obsolete in bundle, obsolete)
         self.assertNotIn("formatUsageSummary", source)
         self.assertNotIn("quotas.cache_age_seconds", source)
-        self.assertLess(source.index("<h4>Final output"), source.index('data-detail-key="acceptance"'))
+        self.assertLess(source.index("<h4>${tr('Final output')}"), source.index('data-detail-key="acceptance"'))
         for marker in ("drawerStates.get(selectedTaskId)", "body.scrollTop = state.scrollTop",
                        "addEventListener('toggle'", "snapshot.tasks?.some((task) => task.status === 'running')",
                        "active && pollTimer == null", "window.clearInterval(pollTimer)", "fetchSnapshot(true)"):
@@ -137,7 +138,7 @@ class DependencyTests(TempCase):
             record = self.mgr.store.get_task(args["task_id"])
             if ids is None:
                 self.assertNotIn("depends_on", record)
-                self.assertEqual(args["prompt"], "Review")
+                self.assertEqual(args["prompt"], "Review\n\n" + REPORT_FORMAT)
                 continue
             self.assertEqual(server._build_task_detail(record)["depends_on"], ids)
             self.assertTrue(args["prompt"].startswith("Upstream task context:"))

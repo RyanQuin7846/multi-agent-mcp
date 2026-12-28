@@ -10,6 +10,7 @@ import server
 from dispatcher import manager
 from dispatcher.benchmark import BenchmarkManager
 from dispatcher.credentials import _PRIVATE_KEY_LOG_LINE_LIMIT
+from dispatcher.report_format import REPORT_FORMAT, revision_reminder
 from dispatcher.workers import claude_worker, codex_worker, deepseek_worker
 from dispatcher.workers.base import WorkerResult, run_subprocess_cancellable
 
@@ -130,7 +131,7 @@ class PromptRedactionTests(unittest.TestCase):
         saved = json.loads(self.dispatch.store.tasks_file.read_text(encoding="utf-8"))[task["task_id"]]
         self.assertEqual(saved["prompt"], f"Review {self.safe_key}")
         self.assertEqual(saved["last_feedback"], "Review SERVICE_TOKEN=[REDACTED:env]")
-        self.assertEqual(worker.call_args.kwargs["prompt"], saved["last_feedback"])
+        self.assertEqual(worker.call_args.kwargs["prompt"], saved["last_feedback"] + "\n\n" + revision_reminder())
 
     def test_generated_labels_are_redacted_before_title_truncation(self):
         result = WorkerResult(ok=True, output="done")
@@ -141,7 +142,10 @@ class PromptRedactionTests(unittest.TestCase):
                         "codex", f"{self.fake_key} review", str(self.root), task_label=label, wait_seconds=5,
                     )
                     self.assertNotIn(self.fake_key[:12], task["label"])
-                    self.assertIn("REDACTED", task["label"])
+                    if label == "修复｜好":
+                        self.assertEqual(task["label"], label)
+                    else:
+                        self.assertIn("REDACTED", task["label"])
 
     def test_cli_receives_redacted_prompt_on_stdin(self):
         for worker, module, stdout in (
@@ -154,7 +158,7 @@ class PromptRedactionTests(unittest.TestCase):
                 mock.patch.object(module, "run_subprocess_cancellable", return_value=(0, stdout, "", False)) as launch,
             ):
                 self.dispatch.dispatch_task(worker, f"Review {self.fake_key}", str(self.root), wait_seconds=5)
-                self.assertEqual(launch.call_args.kwargs["stdin_text"], f"Review {self.safe_key}")
+                self.assertEqual(launch.call_args.kwargs["stdin_text"], f"Review {self.safe_key}\n\n{REPORT_FORMAT}")
                 self.assertNotIn(self.fake_key, " ".join(launch.call_args.kwargs["cmd"]))
 
     def test_cli_log_pump_redacts_before_truncating(self):

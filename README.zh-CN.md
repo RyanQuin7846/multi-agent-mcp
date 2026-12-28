@@ -83,6 +83,8 @@ DeepSeek 按余额判断：`DEEPSEEK_WARN_CNY`（默认 10）和 `DEEPSEEK_CRITI
 | `MULTI_AGENT_PRESETS_FILE` | 用于覆盖内置角色预设字段的 JSON 文件。 |
 | `MULTI_AGENT_STATE_DIR` | 任务状态目录，默认为仓库中的 `.state`。 |
 | `MULTI_AGENT_COMPACT_MODE` | 设为 `1` 时缩短工具定义，并禁用包括 `open_monitor` 在内的监控工具。 |
+| `MULTI_AGENT_LOCALE` | Agent Monitor 的默认界面语言（`en`、`zh` 或 `ja`，默认 `en`）；未单独指定报告语言时也会用于报告。 |
+| `MULTI_AGENT_REPORT_LOCALE` | 报告与盲测输出语言（`en`、`zh` 或 `ja`，两项都未设时默认 `zh`），在任务创建时锁定并在返工轮次保持不变。 |
 
 如需手动安装 Antigravity 技能，请从 [`skill/`](skill/) 将整个技能目录复制到 `~/.gemini/config/skills/`，以保留随附的参考资料。
 
@@ -175,19 +177,19 @@ Agent Monitor 另用六个应用专用工具处理快照、任务详情、变更
 
 ### 汇报格式与验收项
 
-[AGENTS.md](AGENTS.md) 为所有执行器规定了统一的汇报格式：七个字段、顺序固定、不超过 25 行，并以 `结论:` 开头。
+[AGENTS.md](AGENTS.md) 为所有执行器规定了统一的汇报格式：七个字段、顺序固定、不超过 25 行，并以 `结论:`（英文模式下为 `Conclusion:`）开头。`dispatch_task` 会自动从 [`dispatcher/report_format.py`](dispatcher/report_format.py) 向 `claude`、`codex` 和 `gemini` 注入紧凑模板（盲测自动跳过以保护评委 JSON，DeepSeek 已内置），`revise_task` 会追加一行提醒并沿用任务原报告语言。
 
 | 字段 | 内容 |
 | --- | --- |
-| `结论` | 一句话结论 |
-| `状态` | 状态、任务 ID、轮次和基线提交 |
-| `做了什么` | 完成的工作 |
-| `改动文件` | 改动的文件 |
-| `验收证据` | 实际运行的命令、退出码和范围核对 |
-| `遗留问题` | 尚未解决的问题 |
-| `待裁决` | 需要决定的事项 |
+| `结论` / `Conclusion` / `結論` | 一句话结论 |
+| `状态` / `Status` / `状態` | 状态、任务 ID、轮次和基线提交 |
+| `做了什么` / `Changes` / `実施内容` | 完成的工作（可写任务若有未指定的架构/设计/UX 选择，可追加 ≤3 条 `自主决策` 子项） |
+| `改动文件` / `Files` / `変更ファイル` | 改动的文件 |
+| `验收证据` / `Verification` / `検証結果` | 实际运行的命令、退出码和范围核对 |
+| `遗留问题` / `Open issues` / `残課題` | 尚未解决的问题 |
+| `待裁决` / `Pending` / `要判断` | 需要决定的事项 |
 
-通过 `acceptance` 最多可传入八个验收项，提示词末尾会附上编号为 `[AC-1]` 至 `[AC-n]` 的清单。`check_task` 随后返回 `ac_gate`，指出哪些编号没有在同一行注明 `exit <码>` 或 `未执行`。
+通过 `acceptance` 最多可传入八个验收项，提示词末尾会附上编号为 `[AC-1]` 至 `[AC-n]` 的清单。`check_task` 随后返回 `ac_gate`，指出哪些编号没有在同一行注明 `exit <码>` 或 `未执行` / `Not run` / `未実行`。解析器也会兼容前 25 行内常见的 Markdown 加粗和列表前缀。
 
 > [!IMPORTANT]
 > `ac_gate` 只检查汇报格式。退出码由执行器自行填写，签收前请重新运行验收命令。
@@ -204,7 +206,9 @@ Agent Monitor 另用六个应用专用工具处理快照、任务详情、变更
 ### Agent Monitor
 
 - **界面：** 遵循 Apple 人机界面指南（HIG），浮动层采用 Liquid Glass 效果，支持浅色和深色主题，并适配减弱动态效果、降低透明度和提高对比度的系统设置。
-- **任务看板：** 任务分为 Running、Needs Decision、To Review 和 Done 四列。在较窄的侧边栏中，Needs Decision 与 To Review 合并为“待办”筛选。
+- **多语言切换：** 顶部支持 `EN` / `中文` / `日本語` 即时切换（保存在 `localStorage`，不丢失抽屉状态），优先级为本地选择 > `MULTI_AGENT_LOCALE` > 浏览器语言。
+- **任务看板：** 任务分为 Running、Needs Decision、To Review 和 Done 四列。在较窄的侧边栏中，Needs Decision 与 To Review 合并为“待办”筛选。任务标题直接采用简洁短标题，不再强制分类前缀；缺少合规汇报头的已完成非盲测任务会显示格式徽标。
+- **自动轮询与累计计时：** 运行中任务每 10s 轮询，空闲时每 15s 轮询（后台标签页暂停，切回可见时立刻刷新）。运行中卡片基于 `created_at` 显示累计秒表，顶部仅在有运行中任务时显示 `Live`。
 - **一键签收：** To Review 和 Needs Decision 中的卡片带有签收按钮。任务详情还可显示工作目录的变更摘要。
 - **额度时间参考线：** 5 小时和 7 天额度条上的竖线表示该周期还剩多少时间。额度条短于竖线位置，说明额度消耗快于时间流逝。
 - **Colab 计算单元（CU）：** 安装 `colab` CLI 后，Gemini 卡片会显示余额。有活跃会话或正在消耗 CU 时会显示告警。监控面板只读取数据，不能停止会话。

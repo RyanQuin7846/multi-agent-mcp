@@ -3,13 +3,19 @@
 import re
 
 
-_FIELD = re.compile(r"^(结论|状态|待裁决)[:：](.*)$")
+_FIELD = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?"
+    r"(Conclusion|结论|結論|Status|状态|状態|Pending|待裁决|要判断)"
+    r"(?:\*\*)?\s*[:：](?:\*\*)?(.*)$",
+    re.I,
+)
 _STATUS = re.compile(r"✅|⚠️|❌")
 _INVALID_TEXT = re.compile(r"[\x00\ud800-\udfff\ufffd]")
 _AC_NUMBER = re.compile(r"\[AC-([1-9])\]")  # At most eight checks per contract.
+_UNEXECUTED = re.compile(r"未执行|未実行|\b(?:not\s+run|unexecuted)\b", re.I)
 _EXIT_CODE = re.compile(r"(?<![\w-])exit\s*[0-9]+(?![a-zA-Z0-9_])", re.I)
 _EMPTY_PENDING = re.compile(
-    r"^(?:无|暂无|none|n/a|[-—]+)(?:[。.;；,!！]|\s*[（(][^）)]*[）)][。.;；]?)?$",
+    r"^(?:无|暂无|なし|無し|none|n/a|[-—]+)(?:[。.;；,!！]|\s*[（(][^）)]*[）)][。.;；]?)?$",
     re.I,
 )
 
@@ -25,7 +31,7 @@ def parse_ac_gate(output: object, acceptance: list[str] | None) -> dict | None:
         numbers = declared.intersection(map(int, _AC_NUMBER.findall(line)))
         if not numbers:
             continue
-        if "未执行" in line:
+        if _UNEXECUTED.search(line):
             unexecuted.update(numbers)
         elif not _EXIT_CODE.search(line):
             continue
@@ -44,20 +50,21 @@ def parse_report(output: object) -> dict | None:
         return None
 
     conclusion = status = pending = None
-    for line in str.splitlines(output):
+    for line in str.splitlines(output)[:25]:
         match = _FIELD.match(line)
         if not match:
             continue
         field, value = match.groups()
+        field = field.lower()
         if _INVALID_TEXT.search(value):
             return None
         value = value.strip()
-        if field == "结论" and conclusion is None:
+        if field in ("conclusion", "结论", "結論") and conclusion is None:
             conclusion = value[:80]
-        elif field == "状态" and status is None:
+        elif field in ("status", "状态", "状態") and status is None:
             symbol = _STATUS.match(value)
             status = symbol.group() if symbol else ""
-        elif field == "待裁决":
+        elif field in ("pending", "待裁决", "要判断"):
             pending = None if (not value or _EMPTY_PENDING.match(value)) else value[:120]
 
     if not conclusion:

@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from dispatcher.manager import DispatchManager
+from dispatcher.report_format import REPORT_FORMAT, revision_reminder
 from dispatcher.presets import resolve_tier
 from dispatcher.workers.base import WorkerResult
 from dispatcher import quota as quota_mod
@@ -226,11 +227,42 @@ class TestMultiAgentMCP(unittest.TestCase):
             self.assertEqual((task["model"], task["reasoning_effort"]), resolve_tier("claude", "S2"))
             self.assertEqual(task["acceptance"], ["check", "TEST_TOKEN=[REDACTED:env]"])
             self.assertEqual(run.call_args.kwargs["prompt"],
-                             "review\n\n[Acceptance Contract]\n[AC-1] check\n[AC-2] TEST_TOKEN=[REDACTED:env]")
+                             "review\n\n[Acceptance Contract]\n[AC-1] check\n[AC-2] TEST_TOKEN=[REDACTED:env]\n\n" + REPORT_FORMAT)
             self.assertEqual(mgr.check_task(task_id=task["task_id"])["ac_gate"]["missing"], [2])
             with self.assertRaisesRegex(ValueError, "sandbox_ceiling"):
                 mgr.revise_task(task["task_id"], "retry", sandbox_mode="workspace-write")
             run.assert_called_once()
+
+    def test_worker_report_delivery(self):
+        mgr = DispatchManager(self.state_dir)
+        with (
+            mock.patch("dispatcher.manager.is_worker_enabled", return_value=True),
+            mock.patch.object(mgr, "_apply_quota_guard", return_value=(None,) * 5),
+            mock.patch.object(mgr, "_launch_round", return_value={}) as launch,
+            mock.patch("dispatcher.manager.format_task_label", return_value="Review") as label,
+            mock.patch("dispatcher.manager._SHELL_REQUEST") as shell,
+        ):
+            shell.search.return_value = None
+            for worker in ("claude", "codex", "gemini", "deepseek"):
+                mgr.dispatch_task(worker, "Review", str(self.workspace))
+                self.assertEqual(label.call_args.kwargs["prompt"], "Review")
+                expected = "Review" if worker == "deepseek" else "Review\n\n" + REPORT_FORMAT
+                self.assertEqual(launch.call_args.kwargs["prompt"], expected)
+            shell.search.assert_called_once_with("Review")
+        self.assertIn("自主决策:", REPORT_FORMAT)
+
+    def test_revision_respects_report_opt_out(self):
+        mgr = DispatchManager(self.state_dir)
+        result = WorkerResult(ok=True, output="done", session_id="test")
+        with mock.patch("dispatcher.manager.run_claude_task", return_value=result) as run:
+            for enabled in (True, False):
+                view = mgr.dispatch_task("claude", "Review", str(self.workspace), wait_seconds=10,
+                                         inject_report_format=enabled)
+                self.assertEqual(run.call_args.kwargs["prompt"], "Review" + ("\n\n" + REPORT_FORMAT if enabled else ""))
+                revised = mgr.revise_task(view["task_id"], "Retry", wait_seconds=10)
+                self.assertEqual(revised["label"], "Review")
+                self.assertEqual(run.call_args.kwargs["prompt"], "Retry" + ("\n\n" + revision_reminder() if enabled else ""))
+                self.assertEqual(len(revision_reminder().splitlines()), 1)
 
     def test_legacy_dispatch_and_acceptance_limits(self) -> None:
         mgr = DispatchManager(self.state_dir)
@@ -1046,6 +1078,12 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
                 wait_seconds=30,
             )
             self.assertEqual(r1["status"], "completed")
+            children = mgr.store.list_tasks(limit=10)
+            self.assertCountEqual([t["benchmark_role"] for t in children], ["candidate", "candidate", "judge"])
+            for child in children:
+                self.assertEqual(child["benchmark_id"], r1["benchmark_id"])
+                self.assertFalse(child["inject_report_format"])
+                self.assertNotIn(REPORT_FORMAT, child["prompt"])
             # Regardless of random A/B assignment, claude:medium must be unblinded as the winner!
             self.assertEqual(r1["winner_profile"], "claude:medium")
             self.assertEqual(len(r1["results"]), 2)
