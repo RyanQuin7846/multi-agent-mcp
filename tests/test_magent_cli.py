@@ -227,7 +227,7 @@ class TestWhy(MagentCliTestCase):
         with patch.dict(os.environ, MULTI_AGENT_STATE_DIR=""):
             result, data = run_json("stats", "--repo", str(repo), "--json")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(Path(data["state_dir"]), state)
+            self.assertEqual(Path(data["state_dir"]), state.resolve())
             self.assertEqual(data["completed"], 1)
             result, _ = run_json("--repo", str(repo), "why", "codex_x", "--json")
             self.assertEqual(result.returncode, 0, result.stderr)

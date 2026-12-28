@@ -14,7 +14,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 
@@ -183,7 +183,7 @@ def _unwrap_windows_npm_shim(name: str, resolved_path: str) -> str:
 
 def find_executable(name: str, env_var: str) -> str | None:
     """Resolve an executable on PATH, env override, or common Windows user locations."""
-    override = os.environ.get(env_var, "").strip()
+    override = os.path.expanduser(os.environ.get(env_var, "").strip())
     if override:
         override_path = Path(override)
         if override_path.exists():
@@ -375,7 +375,7 @@ def _is_cmd_wrapper(cmd: list[str]) -> bool:
     """Return True if cmd is wrapped via `cmd.exe /c ...` (which must spawn a child process)."""
     return (
         len(cmd) >= 2
-        and Path(cmd[0]).name.lower() == "cmd.exe"
+        and PureWindowsPath(cmd[0]).name.lower() == "cmd.exe"
         and cmd[1].lower() == "/c"
     )
 

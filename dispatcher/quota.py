@@ -25,6 +25,7 @@ from .usage import normalize_usage
 from .workers.base import (
     _build_windows_safe_cmd,
     _terminate_process_tree,
+    build_sanitized_subprocess_env,
     find_executable,
     is_worker_enabled,
     run_no_child_subprocess,
@@ -568,6 +569,43 @@ def _normalize_window(obj: Any) -> dict[str, Any] | None:
     }
 
 
+def _codex_windows(
+    rate_result: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Return (bucket, five_hour, weekly) for the main Codex limit.
+
+    The ``codex`` entry of ``rateLimitsByLimitId`` wins; other limit ids are separate quotas and are ignored.
+    Windows are classified by duration, falling back to primary = 5h and secondary = weekly when it is absent.
+    """
+    buckets = rate_result.get("rateLimitsByLimitId")
+    bucket = buckets.get("codex") if isinstance(buckets, dict) else None
+    if not isinstance(bucket, dict):
+        legacy = rate_result.get("rateLimits")
+        bucket = legacy if isinstance(legacy, dict) else rate_result
+
+    five_hour: dict[str, Any] | None = None
+    weekly: dict[str, Any] | None = None
+    for key, weekly_by_position in (("primary", False), ("secondary", True)):
+        window = _normalize_window(bucket.get(key))
+        if window is None:
+            continue
+        mins = window["window_mins"]
+        if mins is None:
+            if weekly_by_position:
+                if weekly is None:
+                    weekly = window
+            else:
+                if five_hour is None:
+                    five_hour = window
+        elif isinstance(mins, int) or (isinstance(mins, str) and mins.isdigit()):
+            duration = int(mins)
+            if duration == 300:
+                five_hour = window
+            elif duration == 10080:
+                weekly = window
+    return bucket, five_hour, weekly
+
+
 def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
     """Query official Codex 5h & weekly rate limits via `codex app-server --stdio`."""
     binary = find_executable("codex", "CODEX_BIN")
@@ -600,10 +638,12 @@ def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=build_sanitized_subprocess_env(),
+            start_new_session=os.name != "nt",
             **windows_no_window_kwargs(),
         )
         assert proc.stdin and proc.stdout
@@ -651,12 +691,6 @@ def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
                 proc.stdout.close()
             except (OSError, ValueError):
                 pass
-        if proc.stderr:
-            try:
-                proc.stderr.close()
-            except (OSError, ValueError):
-                pass
-
         if rpc_error:
             return _failed_quota("codex app-server", rpc_error)
         if not rate_result:
@@ -666,26 +700,14 @@ def fetch_codex_quota(timeout_seconds: int = 12) -> dict[str, Any]:
                 "error": "Timed out waiting for account/rateLimits/read response.",
             }
 
-        rl = rate_result.get("rateLimits") if isinstance(rate_result.get("rateLimits"), dict) else rate_result
-        primary = _normalize_window(rl.get("primary"))
-        secondary = _normalize_window(rl.get("secondary"))
-
-        # Check buckets if primary/secondary live under rateLimitsByLimitId
-        if not primary and isinstance(rate_result.get("rateLimitsByLimitId"), dict):
-            for bucket in rate_result["rateLimitsByLimitId"].values():
-                if isinstance(bucket, dict) and (bucket.get("primary") or bucket.get("secondary")):
-                    rl = bucket
-                    primary = _normalize_window(bucket.get("primary"))
-                    secondary = _normalize_window(bucket.get("secondary"))
-                    break
-
+        rl, five_hour, weekly = _codex_windows(rate_result)
         credits = rl.get("credits") if isinstance(rl.get("credits"), dict) else None
         return {
             "status": "ok",
             "source": "codex app-server",
             "plan_type": rl.get("planType") or rl.get("plan_type"),
-            "five_hour": primary,
-            "weekly": secondary,
+            "five_hour": five_hour,
+            "weekly": weekly,
             "credits": credits,
             "fetched_at": _now_iso(),
         }
@@ -751,9 +773,21 @@ def _claude_may_auth_without_token_file() -> bool:
     return False
 
 
+def _claude_auto_refresh_enabled() -> bool:
+    """Read MULTI_AGENT_CLAUDE_AUTO_REFRESH; unset or unrecognized means on, except on macOS."""
+    raw = os.environ.get("MULTI_AGENT_CLAUDE_AUTO_REFRESH", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return sys.platform != "darwin"
+
+
 def _refresh_claude_oauth_via_cli(timeout_seconds: int = 20) -> bool:
     """Trigger a lightweight Haiku ping via Claude Code CLI so it refreshes its own OAuth accessToken."""
     global _CLAUDE_LAST_REFRESH_ATTEMPT
+    if not _claude_auto_refresh_enabled():
+        return False
     with _CLAUDE_REFRESH_LOCK:
         now = time.monotonic()
         if _CLAUDE_LAST_REFRESH_ATTEMPT > 0 and (now - _CLAUDE_LAST_REFRESH_ATTEMPT) < _CLAUDE_REFRESH_COOLDOWN_SECONDS:
@@ -777,6 +811,7 @@ def _refresh_claude_oauth_via_cli(timeout_seconds: int = 20) -> bool:
             errors="replace",
             timeout=timeout_seconds,
             check=False,
+            env=build_sanitized_subprocess_env(),
             **windows_no_window_kwargs(),
         )
         return res.returncode == 0
@@ -1022,7 +1057,7 @@ def fetch_gemini_quota(timeout_seconds: int = 12) -> dict[str, Any]:
         return {
             "status": "unavailable",
             "source": "agy usage --json",
-            "error": "agy CLI not found. Install it with `irm https://antigravity.google/cli/install.ps1 | iex` or set AGY_BIN in mcp_config.json.",
+            "error": "agy CLI not found. Install the Antigravity CLI or set AGY_BIN in mcp_config.json.",
         }
 
     cmd = _build_windows_safe_cmd([binary, "usage", "--json"])
@@ -1142,6 +1177,7 @@ def fetch_colab_usage(timeout_seconds: float = 10) -> dict[str, Any]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            start_new_session=os.name != "nt",
             **windows_no_window_kwargs(),
         )
         try:

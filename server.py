@@ -293,6 +293,11 @@ def _slim_open_monitor_result(snap: dict[str, Any]) -> ToolResult:
     return ToolResult(text=text, structured_content=shell)
 
 
+def _format_used_percent(window: dict[str, Any] | None) -> str:
+    used = (window or {}).get("used_percent")
+    return "n/a" if used is None else f"{used}%"
+
+
 def _format_quota_summary(snapshot: dict[str, Any]) -> str:
     q = snapshot.get("quotas") or {}
     lines = ["Multi-Agent Quota & Task Snapshot:"]
@@ -307,17 +312,17 @@ def _format_quota_summary(snapshot: dict[str, Any]) -> str:
 
     codex = q.get("codex") or {}
     if codex.get("status") == "ok":
-        fh = (codex.get("five_hour") or {}).get("used_percent")
-        wk = (codex.get("weekly") or {}).get("used_percent")
-        lines.append(f"- Codex: 5h used {fh}%, weekly used {wk}% (plan={codex.get('plan_type')})")
+        fh = _format_used_percent(codex.get("five_hour"))
+        wk = _format_used_percent(codex.get("weekly"))
+        lines.append(f"- Codex: 5h used {fh}, weekly used {wk} (plan={codex.get('plan_type')})")
     else:
         lines.append(f"- Codex: {codex.get('status')} ({codex.get('error', '')})")
 
     claude = q.get("claude") or {}
     if claude.get("status") == "ok":
-        fh = (claude.get("five_hour") or {}).get("used_percent")
-        wk = (claude.get("weekly") or {}).get("used_percent")
-        lines.append(f"- Claude: 5h used {fh}%, weekly used {wk}% (plan={claude.get('plan_type')})")
+        fh = _format_used_percent(claude.get("five_hour"))
+        wk = _format_used_percent(claude.get("weekly"))
+        lines.append(f"- Claude: 5h used {fh}, weekly used {wk} (plan={claude.get('plan_type')})")
     else:
         loc = claude.get("local_usage") or {}
         lines.append(
