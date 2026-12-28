@@ -15,7 +15,12 @@ from typing import Any
 from .workers.base import build_sanitized_subprocess_env, validate_cli_arg, windows_no_window_kwargs
 
 
-_AUDIT_EXCLUDED = frozenset({".git", ".state", ".agent", "__pycache__", ".pytest_tmp"})
+# Matched by name at any depth. Only dependency, cache and tool-state directories belong here:
+# build outputs such as ``dist`` stay audited. Writes inside excluded names are not detected.
+_AUDIT_EXCLUDED = frozenset(
+    {".git", ".state", ".agent", "__pycache__", ".pytest_tmp", ".pytest_cache", "node_modules", ".venv"}
+)
+_BASELINE_MAX_DIRTY = 1_000
 _AUDIT_MAX_ENTRIES = 4_000
 _AUDIT_MAX_BYTES = 32 * 1024 * 1024
 _AUDIT_MAX_VIOLATIONS = 20
@@ -280,14 +285,47 @@ def create_worktree(
     }
 
 
+def capture_baseline(cwd: Path) -> tuple[str | None, list[str]]:
+    """Return (base commit, already-dirty repo-relative paths) for later diffs; best effort.
+
+    A repository with an unborn HEAD uses the empty tree as its base. Non-git directories yield ``(None, [])``.
+    """
+    try:
+        head = _run_git(["rev-parse", "--verify", "--quiet", "HEAD"], cwd, timeout=5)
+        if head.returncode:
+            inside = _run_git(["rev-parse", "--is-inside-work-tree"], cwd, timeout=5)
+            if inside.returncode or inside.stdout.strip() != "true":
+                return None, []
+            head = _run_git(["hash-object", "-t", "tree", "--stdin"], cwd, timeout=5)
+        base = "" if head.returncode else head.stdout.strip()
+    except Exception:  # noqa: BLE001 - a baseline probe must never fail a dispatch
+        return None, []
+    if not base:
+        return None, []
+    try:
+        status = _run_git(
+            ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+            cwd, timeout=5,
+        )
+        entries = status.stdout.split("\0") if status.returncode == 0 else []
+    except Exception:  # noqa: BLE001
+        entries = []
+    return base, [entry[3:] for entry in entries if entry][:_BASELINE_MAX_DIRTY]
+
+
 def inspect_worktree_diff(
     worktree_path: str,
     base_ref: str | None = None,
     max_diff_chars: int = 16000,
     summary_only: bool = False,
     timeout: float | None = None,
+    include_changed_files: bool = False,
 ) -> dict[str, Any]:
-    """Inspect changes with an optional shared timeout in seconds for all Git calls."""
+    """Inspect changes with an optional shared timeout in seconds for all Git calls.
+
+    When ``include_changed_files`` is true alongside ``summary_only`` and an explicit ``base_ref``,
+    the summary also lists ``changed_files`` (repo-relative), including committed ones.
+    """
     deadline = time.monotonic() + timeout if timeout is not None else None
     wt = Path(worktree_path).resolve()
     if not wt.exists():
@@ -295,7 +333,14 @@ def inspect_worktree_diff(
 
     ref = _base_ref(base_ref)
     try:
-        return _inspect_worktree_diff(wt, ref, max_diff_chars, summary_only, deadline)
+        result = _inspect_worktree_diff(wt, ref, max_diff_chars, summary_only, deadline)
+        if summary_only and base_ref is not None and include_changed_files:
+            tracked = _git_output(["diff", "--name-only", "--no-renames", "-z", ref, "--"], wt, deadline=deadline)
+            others = _git_output(
+                ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"], wt, deadline=deadline
+            )
+            result["changed_files"] = sorted({name for name in (tracked + others).split("\0") if name})
+        return result
     except subprocess.TimeoutExpired:
         return {
             "status_short": "",

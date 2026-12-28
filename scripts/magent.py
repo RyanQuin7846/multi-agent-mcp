@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -735,6 +736,84 @@ def _resolve_state_dir(args: argparse.Namespace) -> Path:
     return Path(args.state_dir or os.environ.get("MULTI_AGENT_STATE_DIR") or default_state).expanduser()
 
 
+def cmd_worktree_pr(args: argparse.Namespace, json_out: bool) -> int:
+    """Preview committed changes from the merge base and optionally hand off to gh."""
+    from dispatcher.report_parse import parse_ac_gate, parse_report
+
+    repo = _resolve_repo(args)
+    _require_git_repo(repo, "prepare a PR")
+    branch = (_git_out(repo, "branch", "--show-current") or "").strip()
+    if not branch:
+        raise CliError("cannot determine current branch; check out a branch first")
+    base = args.base
+    if base.startswith("-") or _git_out(repo, "check-ref-format", "refs/heads/" + base) is None:
+        raise CliError("invalid base branch")
+    commit = _git_out(repo, "rev-parse", "--verify", "--end-of-options", f"refs/heads/{base}^{{commit}}")
+    if not commit:
+        commit = _git_out(repo, "rev-parse", "--verify", "--end-of-options", f"refs/remotes/origin/{base}^{{commit}}")
+    if not commit:
+        raise CliError(f"base branch not found: {base}")
+    revision = commit.strip() + "...HEAD"
+    status = _git_out(repo, "status", "--porcelain", "--untracked-files=normal")
+    if status is None:
+        raise CliError("cannot inspect working tree")
+    if args.create and branch == base:
+        raise CliError("cannot create a PR from the base branch")
+    if args.create and status:
+        raise CliError("cannot create a PR with a dirty working tree")
+    names = _git_out(repo, "diff", "--name-only", "-z", revision, "--")
+    stat = _git_out(repo, "diff", "--stat", revision, "--")
+    if names is None or stat is None:
+        raise CliError(f"cannot compare {branch} with {base}; check the merge base")
+    files = names.rstrip("\0").split("\0") if names else []
+    title = _single_line(args.title or branch, "--title")
+    lines = ["## Summary", f"{title} (`{branch}` → `{base}`)", "", "## Changed files"]
+    lines.extend([f"- `{path}`" for path in files] or ["No committed changes."])
+    lines.extend(["", "## Diff stat", "```text", stat.rstrip(), "```"])
+    task_info = None
+    if args.task_id is not None:
+        if not _ID_RE.fullmatch(args.task_id):
+            raise CliError("invalid task id")
+        task = _load_stored_tasks(_resolve_state_dir(args)).get(args.task_id)
+        if task is None:
+            raise CliError(f"task not found: {args.task_id}")
+        report = parse_report(task.get("output")) or {}
+        gate = task.get("ac_gate")
+        if gate is None and task.get("status") != "running":
+            gate = parse_ac_gate(task.get("output"), task.get("acceptance"))
+        task_info = {"task_id": args.task_id, "status": task.get("status"),
+                     "verdict": task.get("verdict") or report.get("status") or None, "ac_gate": gate}
+        lines.extend(["", "## Task verification", "```json", _redact_credentials(_dump(task_info)), "```"])
+    body = "\n".join(lines)
+    result = {"ok": True, "dry_run": not args.create, "branch": branch, "base": base,
+              "dirty": bool(status), "title": title, "body": body, "changed_files": files,
+              "diff_stat": stat.rstrip(), "task": task_info, "draft": args.draft}
+    if args.create:
+        gh = shutil.which("gh")
+        if not gh:
+            raise CliError("gh not found; install GitHub CLI to create a PR")
+        command = [gh, "pr", "create", "--base", base, "--title", title, "--body", body]
+        if args.draft:
+            command.append("--draft")
+        try:
+            proc = subprocess.run(command, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace", timeout=120,
+                                  env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+        except subprocess.TimeoutExpired:
+            raise CliError("gh pr create timed out; check GitHub before retrying")
+        if proc.returncode:
+            raise CliError(f"gh pr create failed ({proc.returncode}): " + _redact_credentials(proc.stderr.strip()))
+        result["url"] = proc.stdout.strip()
+    if json_out:
+        print(_redact_credentials(_dump(result)))
+    elif args.create:
+        print(result["url"])
+    else:
+        print("Dry run" + (" (dirty working tree; uncommitted changes excluded)" if status else ""))
+        print(body)
+    return 0
+
+
 def cmd_stats(args: argparse.Namespace, json_out: bool) -> int:
     from dispatcher.usage import summarize_tasks_telemetry
 
@@ -902,7 +981,19 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
         description="magent - minimal composable CLI for multi-agent meetings (stdlib only)",
     )
     _add_common(parser, leaf=False)
+    parser.add_argument("--state-dir", metavar="PATH", help="task state directory")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    worktree = sub.add_parser("worktree", help="prepare a worktree handoff")
+    pr = worktree.add_subparsers(dest="worktree_action", required=True).add_parser(
+        "pr", help="preview a PR for committed changes, or create it with --create")
+    _add_common(pr, leaf=True)
+    pr.add_argument("--state-dir", default=argparse.SUPPRESS)
+    pr.add_argument("--base", default="main")
+    pr.add_argument("--title")
+    pr.add_argument("--task-id")
+    pr.add_argument("--draft", action="store_true")
+    pr.add_argument("--create", action="store_true", help="invoke gh pr create from a clean branch")
 
     # doctor ---------------------------------------------------------------
     p_doctor = sub.add_parser(
@@ -1027,6 +1118,8 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
 # --------------------------------------------------------------------------- #
 def _dispatch(args: argparse.Namespace, json_out: bool) -> int:
     command = args.command
+    if command == "worktree":
+        return cmd_worktree_pr(args, json_out)
     if command == "doctor":
         return cmd_doctor(args, json_out)
     if command == "preset":

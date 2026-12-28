@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from dispatcher.credentials import _redact_credentials, redact_log_lines
 from dispatcher.manager import MAX_CONTEXT_FILES, DispatchManager, clamp_limit, clamp_max_output_chars
 from dispatcher.mcp_protocol import StdioMCPServer, ToolResult
 from dispatcher.quota import QuotaService, _default_worker_effort, resolve_worker_default_model
+from dispatcher.report_parse import parse_ac_gate
 from dispatcher.usage import normalize_usage
 from dispatcher.workers.base import enabled_workers, is_worker_enabled
 from dispatcher.worktree import create_worktree, inspect_worktree_diff
@@ -233,6 +235,45 @@ def _ack_fields(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _audit_fields(t: dict[str, Any]) -> dict[str, Any]:
+    """Acceptance-citation gate (finished rounds only) and read-only audit for the Monitor."""
+    gate = None if t.get("status") == "running" else parse_ac_gate(t.get("output"), t.get("acceptance"))
+    return {"ac_gate": gate, "read_only_audit": t.get("read_only_audit") or None}
+
+
+_WAIT_PATTERN = re.compile(
+    r"(?:waiting for|awaiting|requires?) (?:user |manual )?(?:input|approval|permission|confirmation)|"
+    r"(?:approval|permission|confirmation) (?:required|needed|pending|requested)|"
+    r"do you want to (?:allow|proceed|continue)|press enter|\[y/n\]|\(y/n\)|\byes/no\b|"
+    r"rate[ _-]?limit(?:ed|\b|_exceeded)|too many requests|"
+    r"quota[ _-]?(?:exceeded|exhausted|limit|reset)|retry (?:after|in) \d+",
+    re.I,
+)
+
+
+def _derive_runtime_state(task: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
+    """Infer display hints only. Cumulative usage can overstate current occupancy."""
+    state = stall = estimate = None
+    if task.get("status") == "running":
+        now = time.time() if now_ts is None else now_ts
+        updated = task.get("updated_at")
+        stall = max(0, int(now - updated)) if isinstance(updated, (int, float)) else 0
+        tail = (task.get("logs") or [])[-3:]
+        if any(_WAIT_PATTERN.search(str(line)) for line in tail):
+            state = "blocked"
+        else:
+            state = "idle" if stall >= 180 else "working"
+
+    usage = task.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    tokens = usage.get("last_input_tokens", task.get("last_input_tokens"))
+    if type(tokens) in (int, float) and tokens > 0:
+        window = {"deepseek": 128_000}.get(task.get("worker"), 200_000)
+        estimate = {"tokens": int(tokens), "window_tokens": window,
+                    "percent": round(100 * tokens / window, 2), "estimated": True}
+    return {"runtime_state": state, "stall_seconds": stall, "context_estimate": estimate}
+
+
 def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
     raw_logs = redact_log_lines(t.get("logs") or [])
     worker = str(t.get("worker") or "")
@@ -250,6 +291,11 @@ def _build_task_detail(t: dict[str, Any]) -> dict[str, Any]:
         "requested_effort": t.get("requested_effort"),
         "sandbox_mode": t.get("sandbox_mode"),
         "working_dir": t.get("working_dir"),
+        "base_commit": t.get("base_commit"),
+        "acceptance": t.get("acceptance") or [],
+        "depends_on": t.get("depends_on") or [],
+        **_derive_runtime_state(t),
+        **_audit_fields(t),
         "session_id": t.get("session_id"),
         "elapsed_seconds": t.get("elapsed_seconds"),
         "created_at": t.get("created_at"),
@@ -517,6 +563,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                     "elapsed_seconds": t.get("elapsed_seconds"),
                     "updated_at": t.get("updated_at"),
                     "files_touched": t.get("files_touched") or [],
+                    **_derive_runtime_state(t),
+                    **_audit_fields(t),
                     "error": t.get("error"),
                     "quota_guard": t.get("quota_guard"),
                     "cost_summary": _summarize_task_cost(t),
@@ -692,8 +740,14 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             working_dir = task.get("working_dir")
             if not isinstance(working_dir, str) or not working_dir.strip():
                 return ToolResult(text="Task has no working_dir.", is_error=True)
+            base_commit = task.get("base_commit")
+            base_options = (
+                {"base_ref": base_commit, "include_changed_files": True}
+                if isinstance(base_commit, str) and base_commit
+                else {}
+            )
             try:
-                summary = inspect_worktree_diff(working_dir, summary_only=True, timeout=5.0)
+                summary = inspect_worktree_diff(working_dir, summary_only=True, timeout=5.0, **base_options)
             except (OSError, RuntimeError, ValueError) as exc:
                 summary = {"error": str(exc)}
 
@@ -703,9 +757,16 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             untracked = summary.get("untracked_files") or []
             error = _redact_credentials(summary.get("error") or "") or None
             timed_out = bool(summary.get("timed_out"))
+            # With a baseline, committed changes count too; `git status` alone would miss them.
+            changed = summary.get("changed_files")
+            dirty_before = set(task.get("base_dirty_paths") or [])
+            preexisting = [path for path in changed or [] if path in dirty_before]
             result = {
                 "task_id": task_id,
-                "changed_file_count": tracked + len(untracked),
+                "base_commit": base_options.get("base_ref"),
+                "preexisting_dirty_count": len(preexisting),
+                "preexisting_dirty_paths": [_redact_credentials(path) for path in preexisting[:20]],
+                "changed_file_count": tracked + len(untracked) if changed is None else len(changed),
                 "untracked_count": len(untracked),
                 "diff_stat": _redact_credentials(summary.get("diff_stat") or ""),
                 "error": error,
@@ -889,6 +950,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             worker=args.get("worker"),
             role=args.get("role"),
             acceptance=args.get("acceptance"),
+            depends_on=args.get("depends_on"),
+            allow_failed_deps=_strict_bool_arg(args, "dispatch_task", "allow_failed_deps", default=False),
             prompt=args["prompt"],
             working_dir=args["working_dir"],
             sandbox_mode=args.get("sandbox_mode") or None,
@@ -924,6 +987,15 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             "type": "object",
             "properties": {
                 "stage": {**stage_schema, "description": "Optional stage to record for this task."},
+                "depends_on": {
+                    "type": "array", "maxItems": 8, "uniqueItems": True,
+                    "items": {"type": "string", "minLength": 1},
+                    "description": "Check upstream task IDs immediately and include read-only summaries. Never queues.",
+                },
+                "allow_failed_deps": {
+                    "type": "boolean", "default": False,
+                    "description": "Accept unsuccessful terminal dependencies. Running tasks still block dispatch.",
+                },
                 "context_files": context_files_schema,
                 "requires_shell": {
                     "type": "boolean",
@@ -1018,6 +1090,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             sandbox_mode=args.get("sandbox_mode"),
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
+            timeout_seconds=int(args.get("timeout_seconds") or 900),
             auto_downgrade=_strict_bool_arg(args, "revise_task", "auto_downgrade", default=True),
             max_steps=int(args["max_steps"]) if args.get("max_steps") is not None else None,
             read_only_dirs=args.get("read_only_dirs"),
@@ -1047,6 +1120,7 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
                 "task_id": {"type": "string", "description": "Existing task_id returned by dispatch_task."},
                 "feedback": {"type": "string", "description": "Review comments, failing test output, or revision instructions."},
                 "wait_seconds": {"type": "integer", "description": "Seconds to wait before returning asynchronously (default 25, max 120)."},
+                "timeout_seconds": {"type": "integer", "description": "Hard worker timeout in seconds for this round (default 900)."},
                 "sandbox_mode": {
                     "type": "string",
                     "enum": ["read-only", "workspace-write", "full-access"],

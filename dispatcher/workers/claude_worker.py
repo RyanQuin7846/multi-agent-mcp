@@ -20,6 +20,7 @@ from .base import (
     validate_cli_arg,
     windows_no_window_kwargs,
 )
+from ..credentials import _redact_credentials
 from ..usage import TIMEOUT_MARKER, merge_usage, strip_lists
 
 
@@ -72,10 +73,117 @@ def check_claude_health() -> dict[str, Any]:
         return {"available": False, "binary": binary, "version": None, "hint": str(exc)}
 
 
+_STREAM_EVENT_TYPES = frozenset({"system", "assistant", "user", "result", "stream_event", "rate_limit_event"})
+_FILE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+
+def _stream_events(raw: str) -> list[dict[str, Any]]:
+    """Parse the ``stream-json`` events (one object per line) out of CLI stdout."""
+    events = (_try_json_dict(line.strip()) for line in (raw or "").removeprefix("\ufeff").splitlines())
+    return [ev for ev in events if ev is not None and ev.get("type") in _STREAM_EVENT_TYPES]
+
+
+def _content_blocks(event: dict[str, Any]) -> list[dict[str, Any]]:
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def _extract_claude_files_touched(raw: str) -> list[str]:
+    """Paths passed to file-editing tools, in first-use order; calls that returned an error are skipped."""
+    calls: list[tuple[str, str]] = []
+    failed: set[str] = set()
+    for event in _stream_events(raw):
+        for block in _content_blocks(event):
+            if block.get("type") == "tool_result" and block.get("is_error"):
+                failed.add(str(block.get("tool_use_id")))
+            elif block.get("type") == "tool_use" and block.get("name") in _FILE_TOOLS:
+                args = block.get("input")
+                if not isinstance(args, dict):
+                    continue
+                path = args.get("file_path") or args.get("notebook_path")
+                if isinstance(path, str) and path:
+                    calls.append((str(block.get("id")), path))
+    return list(dict.fromkeys(path for call_id, path in calls if call_id not in failed))
+
+
+def _partial_claude_output(raw: str) -> str:
+    """Readable output of a killed run: the result or assistant text, never the raw event stream."""
+    events = _stream_events(raw)
+    if not events:
+        return raw.strip()
+    result = (_extract_claude_payload(raw) or {}).get("result")
+    if isinstance(result, str) and result.strip():
+        return result
+    return "\n\n".join(
+        str(block["text"])
+        for event in events if event.get("type") == "assistant"
+        for block in _content_blocks(event) if block.get("type") == "text" and block.get("text")
+    )
+
+
+def _clip(value: Any) -> str:
+    # Redact before truncating so a cut credential can't slip past the filter.
+    return " ".join(_redact_credentials(str(value)).split())[:160]
+
+
+def _describe_stream_event(event: dict[str, Any]) -> list[str]:
+    """Short progress lines for one event. Tool results are omitted to keep file contents out of the trace."""
+    kind = event.get("type")
+    if kind == "system":
+        return ["Session started"] if event.get("subtype") == "init" else []
+    if kind == "result":
+        parts = []
+        if isinstance(event.get("duration_api_ms"), (int, float)):
+            parts.append(f"API {round(event['duration_api_ms'] / 1000, 1)}s")
+        if isinstance(event.get("total_cost_usd"), (int, float)):
+            parts.append(f"${event['total_cost_usd']:.2f}")
+        head = "Finished with error" if event.get("is_error") else "Completed"
+        return [f"{head} ({' · '.join(parts)})" if parts else head]
+    if kind != "assistant":
+        return []
+    lines = []
+    for block in _content_blocks(event):
+        btype = block.get("type")
+        if btype == "text" and block.get("text"):
+            lines.append(f"💬 {_clip(block['text'])}")
+        elif btype == "thinking":
+            lines.append("💭 Reasoning...")
+        elif btype == "tool_use":
+            args = block.get("input") if isinstance(block.get("input"), dict) else {}
+            target = next(
+                (args[key] for key in ("command", "file_path", "notebook_path", "pattern", "description") if args.get(key)),
+                "",
+            )
+            lines.append(f"⚙️ {block.get('name')} {_clip(target)}".rstrip())
+    return lines
+
+
+def _stream_logger(on_log: LogCallback) -> LogCallback:
+    """Replace raw stdout events with progress lines; long JSON would otherwise be cut off in the task log."""
+    def _log(line: str) -> None:
+        event = _try_json_dict(line[6:].strip()) if line.startswith("[out] ") else None
+        if event is None or event.get("type") not in _STREAM_EVENT_TYPES:
+            on_log(line)
+            return
+        for text in _describe_stream_event(event):
+            on_log(f"[claude] {text}")
+
+    return _log
+
+
 def _extract_claude_payload(raw: str) -> dict[str, Any] | None:
     text = raw.removeprefix("\ufeff").strip()
     if not text:
         return None
+    events = _stream_events(text)
+    if events:
+        for event in reversed(events):
+            if event.get("type") == "result":
+                return event
+        # Killed before the final event: only the session id is trustworthy.
+        session = next((ev["session_id"] for ev in events if ev.get("session_id")), None)
+        return {"session_id": session} if session else {}
     try:
         data = json.loads(text)
         return data if isinstance(data, dict) else None
@@ -193,14 +301,15 @@ def run_claude_task(
         )
 
     perm_mode = PERMISSION_MAP.get(sandbox_mode, "acceptEdits")
-    # `--output-format json` prints nothing until the run ends, so a killed run never reports its session id.
+    # A run killed early may not have printed its session id yet.
     # Choose it up front for new sessions so a timed-out or cancelled task can still be resumed.
     effective_session_id = session_id or str(uuid.uuid4())
     cmd: list[str] = [
         binary,
         "-p",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",  # required by the CLI for stream-json with -p
         "--permission-mode",
         perm_mode,
         "--resume" if session_id else "--session-id",
@@ -223,16 +332,18 @@ def run_claude_task(
         cwd=working_dir,
         stdin_text=prompt,
         cancel_event=cancel_event,
-        on_log=on_log,
+        on_log=_stream_logger(on_log) if on_log else None,
         timeout_seconds=timeout_seconds,
         env=child_env_for_worker("claude", build_sanitized_subprocess_env()),
     )
+    files_touched = _extract_claude_files_touched(stdout_text)
 
     if cancelled:
         partial = _extract_partial_claude_usage(stdout_text)
         return WorkerResult(
             ok=False,
-            output=stdout_text.strip(),
+            output=_partial_claude_output(stdout_text),
+            files_touched=files_touched,
             session_id=(_extract_claude_payload(stdout_text) or {}).get("session_id") or effective_session_id,
             error="Task cancelled by user/orchestrator.",
             usage=partial,
@@ -266,4 +377,5 @@ def run_claude_task(
         usage=usage,
         usage_partial=usage_partial,
         raw_exit_code=exit_code,
+        files_touched=files_touched,
     )

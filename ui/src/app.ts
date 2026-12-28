@@ -103,7 +103,28 @@ interface CostSummary {
   five_hour_delta_percent?: number | null;
 }
 
-interface TaskItem {
+interface AcGate {
+  declared: number;
+  cited: number[];
+  missing: number[];
+  unexecuted: number[];
+}
+
+interface ReadOnlyAudit {
+  status: 'clean' | 'changed' | 'unverified';
+  violations?: string[];
+  note?: string;
+}
+
+interface RuntimeHints {
+  runtime_state?: 'working' | 'blocked' | 'idle' | null;
+  stall_seconds?: number | null;
+  context_estimate?: { tokens: number; window_tokens: number; percent: number; estimated: true } | null;
+}
+
+interface TaskItem extends RuntimeHints {
+  ac_gate?: AcGate | null;
+  read_only_audit?: ReadOnlyAudit | null;
   task_id: string;
   worker: string;
   label: string;
@@ -134,7 +155,8 @@ interface TaskItem {
   recent_logs?: string[];
 }
 
-interface TaskDetail extends Pick<TaskItem, 'acked' | 'acked_round' | 'ack_note'> {
+interface TaskDetail extends RuntimeHints, Pick<TaskItem, 'acked' | 'acked_round' | 'ack_note'> {
+  depends_on?: string[];
   task_id: string;
   worker: string;
   label: string;
@@ -157,6 +179,10 @@ interface TaskDetail extends Pick<TaskItem, 'acked' | 'acked_round' | 'ack_note'
   quota_guard?: QuotaGuard | null;
   files_touched?: string[];
   git_status?: string[];
+  base_commit?: string | null;
+  acceptance?: string[];
+  ac_gate?: AcGate | null;
+  read_only_audit?: ReadOnlyAudit | null;
   formatted_logs?: string[];
   raw_logs?: string[];
 }
@@ -273,12 +299,16 @@ let bannerNote = '';
 let selectedTaskId: string | null = null;
 let selectedTaskDetail: TaskDetail | null = null;
 let detailLoading = false;
+let detailRequest = 0;
 let detailError = '';
 interface TaskDiff {
   task_id: string;
   changed_file_count: number;
   untracked_count: number;
   diff_stat: string;
+  base_commit?: string | null;
+  preexisting_dirty_count?: number;
+  preexisting_dirty_paths?: string[];
   timed_out?: boolean;
   error?: string | null;
 }
@@ -673,26 +703,6 @@ function getTaskPreviewText(t: TaskItem): { text: string; isOutput: boolean } {
     if (h) return { text: h, isOutput: false };
   }
   return { text: '', isOutput: false };
-}
-
-function formatUsageSummary(usage: Record<string, unknown> | undefined): string[] {
-  if (!usage || typeof usage !== 'object') return [];
-  const chips: string[] = [];
-  const u = usage as Record<string, unknown>;
-  const inTok = Number(u.input_tokens ?? u.prompt_tokens ?? 0);
-  const outTok = Number(u.output_tokens ?? u.completion_tokens ?? 0);
-  const cacheRead = Number(u.cached_input_tokens ?? u.cache_read_input_tokens ?? 0);
-  const reasoning = Number(
-    u.reasoning_output_tokens ??
-      ((u.output_tokens_details as Record<string, unknown> | undefined)?.thinking_tokens ?? 0),
-  );
-  const cost = typeof u.total_cost_usd === 'number' ? u.total_cost_usd : null;
-  if (inTok > 0) chips.push(`Input ${formatTokens(inTok)}`);
-  if (cacheRead > 0) chips.push(`Cache hit ${formatTokens(cacheRead)}`);
-  if (outTok > 0) chips.push(`Output ${formatTokens(outTok)}`);
-  if (reasoning > 0) chips.push(`Thinking ${formatTokens(reasoning)}`);
-  if (cost != null) chips.push(`$${cost.toFixed(3)}`);
-  return chips;
 }
 
 // @quota-time-begin
@@ -1301,10 +1311,55 @@ function renderCompactDecision(task: TaskItem): string {
   return `<div class="mini-muted task-meta-1" style="color:var(--warn,#f59e0b)" title="${pendingLabel}:${escapeHtml(pending)}"><strong>${pendingLabel}: </strong>${escapeHtml(pending)}</div>`;
 }
 
+const auditBadgeClass = { clean: 'badge-ok', changed: 'badge-danger', unverified: 'badge-warn' } as const;
+
+// The AC gate only checks that the report cites each check, so it never renders as a success.
+function renderAuditBadges(t: Pick<TaskItem, 'ac_gate' | 'read_only_audit'>, compact: boolean): string {
+  const size = compact ? ' badge-xs' : '';
+  const badges: string[] = [];
+  const gate = t.ac_gate;
+  if (gate) {
+    const gaps = gate.missing.length + gate.unexecuted.length;
+    const tip = `Report citations (self-reported, not verification): ${gate.cited.length}/${gate.declared} cited, ${gate.missing.length} missing, ${gate.unexecuted.length} not run`;
+    badges.push(`<span class="badge ${gaps ? 'badge-warn' : 'badge-info'}${size}" title="${escapeHtml(tip)}">AC cited ${gate.cited.length}/${gate.declared}</span>`);
+  }
+  const audit = t.read_only_audit;
+  if (audit) {
+    badges.push(`<span class="badge ${auditBadgeClass[audit.status] ?? 'badge-warn'}${size}" title="Read-only audit: ${escapeHtml(audit.status)}">RO ${escapeHtml(audit.status)}</span>`);
+  }
+  return badges.join('');
+}
+
+function renderAuditSection(d: Partial<TaskDetail>): string {
+  const gate = d.ac_gate;
+  const audit = d.read_only_audit;
+  if (!gate && !audit) return '';
+  const checks = gate
+    ? Array.from({ length: gate.declared }, (_, i) => {
+        const n = i + 1;
+        const state = gate.missing.includes(n) ? 'Missing' : gate.unexecuted.includes(n) ? 'Not run' : 'Cited';
+        return `<li><code>[AC-${n}] ${state}</code> ${escapeHtml(d.acceptance?.[i] ?? '')}</li>`;
+      }).join('')
+    : '';
+  const violations = (audit?.violations ?? []).map((path) => `<li><code>${escapeHtml(path)}</code></li>`).join('');
+  return `
+    <section class="detail-section">
+      ${checks ? `<ul class="detail-file-list">${checks}</ul><div class="mini-muted">Citations are self-reported and do not prove the checks passed.</div>` : ''}
+      ${audit?.note ? `<div class="mini-muted">${escapeHtml(audit.note)}</div>` : ''}
+      ${violations ? `<ul class="detail-file-list">${violations}</ul>` : ''}
+    </section>
+  `;
+}
+
 function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
   const isRunning = t.status === 'running';
   const parsed = parseTaskLabel(t.label || t.task_id);
   const statusBadge = renderStatusBadge(t.status, compact);
+  const runtimeBadge = isRunning && t.runtime_state === 'blocked'
+    ? '<span class="badge badge-xs badge-warn">blocked</span>'
+    : isRunning && t.runtime_state === 'idle'
+      ? `<span class="badge badge-xs mini-muted">idle ${Math.floor((t.stall_seconds ?? 0) / 60)}m</span>`
+      : '';
   const metaParts: string[] = [];
   if (parsed.date) metaParts.push(parsed.date);
   const rel = formatRelativeTime(t.updated_at);
@@ -1364,6 +1419,8 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
           ${parsed.type ? `<span class="type-pill">${escapeHtml(parsed.type)}</span>` : ''}
           ${todoBadge}
           ${guardBadge}
+          ${renderAuditBadges(t, compact)}
+          ${runtimeBadge}
           ${statusBadge}
           ${
             ackable
@@ -1620,79 +1677,27 @@ function renderCompactBody(
   `;
 }
 
-function renderCostReviewSection(d: Partial<TaskDetail>): string {
-  const cs = d.cost_summary;
-  const hasTokens = Boolean(cs && ((cs.input_tokens || 0) > 0 || (cs.output_tokens || 0) > 0));
-  const hasCost = Boolean(
-    cs && (cs.cost_usd != null || cs.estimated_cny != null || cs.five_hour_delta_percent != null),
-  );
-  if (!hasTokens && !hasCost && d.elapsed_seconds == null) return '';
-
-  const boxes: string[] = [];
-  if (d.elapsed_seconds != null) {
-    const sub = cs?.turns_or_steps ? `Steps/turns: ${cs.turns_or_steps}` : `Round ${d.rounds || 1}`;
-    boxes.push(
-      `<div class="cost-box"><div class="cost-k">Duration</div><div class="cost-v">${escapeHtml(String(d.elapsed_seconds))}s</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
-    );
-  }
-  if (cs && (cs.input_tokens || 0) > 0) {
-    const sub =
-      cs.cache_hit_percent != null
-        ? `Cache hit ${cs.cache_hit_percent.toFixed(1)}%`
-        : cs.cache_read_tokens
-          ? `Cached ${formatTokens(cs.cache_read_tokens)}`
-          : 'No cache hits';
-    boxes.push(
-      `<div class="cost-box"><div class="cost-k">Input tokens</div><div class="cost-v">${formatTokens(cs.input_tokens)}</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
-    );
-  }
-  if (cs && (cs.output_tokens || 0) > 0) {
-    const sub = cs.thinking_tokens ? `Thinking ${formatTokens(cs.thinking_tokens)}` : 'Text and tool output';
-    boxes.push(
-      `<div class="cost-box"><div class="cost-k">Output tokens</div><div class="cost-v">${formatTokens(cs.output_tokens)}</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
-    );
-  }
-  if (cs?.cost_usd != null) {
-    const sub =
-      cs.five_hour_delta_percent != null ? `5h window -${cs.five_hour_delta_percent.toFixed(1)}%` : 'Reported by CLI';
-    boxes.push(
-      `<div class="cost-box"><div class="cost-k">Task cost</div><div class="cost-v accent-claude">$${cs.cost_usd.toFixed(3)}</div><div class="cost-sub">${escapeHtml(sub)}</div></div>`,
-    );
-  } else if (cs?.estimated_cny != null) {
-    boxes.push(
-      `<div class="cost-box"><div class="cost-k">Est. cost</div><div class="cost-v accent-deepseek">~¥${cs.estimated_cny.toFixed(3)}</div><div class="cost-sub">At official list price</div></div>`,
-    );
-  } else if (cs?.five_hour_delta_percent != null) {
-    boxes.push(
-      `<div class="cost-box"><div class="cost-k">5h quota used</div><div class="cost-v">-${cs.five_hour_delta_percent.toFixed(1)}%</div><div class="cost-sub">Before/after delta</div></div>`,
-    );
-  }
-
-  if (boxes.length === 0) return '';
+function renderTaskFooter(task?: TaskItem): string {
+  if (!task || task.status === 'running') return '';
+  const saving = ackInFlight.has(task.task_id);
+  const label = task.acked ? '✓ Signed off · Undo' : taskBoardColumn(task) === 'needs_decision' ? decisionAckLabel : 'Sign off';
   return `
-    <section class="detail-section">
-      <div class="detail-sec-head"><h4>Usage review</h4></div>
-      <div class="cost-grid">${boxes.join('')}</div>
-    </section>
-  `;
+    <footer class="detail-sticky-footer">
+      ${renderAckNote(task)}
+      ${ackError ? `<div class="banner banner-danger" role="alert">${escapeHtml(ackError)}</div>` : ''}
+      <button id="btn-task-ack" class="${task.acked ? 'btn-ghost' : 'btn-primary'} btn-sm" ${saving ? 'disabled' : ''}>${saving ? 'Saving…' : label}</button>
+    </footer>`;
 }
 
-function renderTaskActions(task?: TaskItem): string {
+function renderDiffStat(): string {
   const diff = diffState.result;
-  const saving = task && ackInFlight.has(task.task_id);
   return `
-    <div class="detail-chips">
-      <button id="btn-task-diff" class="btn-ghost btn-sm" ${diffState.loading ? 'disabled' : ''}>${diffState.loading ? 'Loading diff…' : 'View diff'}</button>
-      ${task && task.status !== 'running' ? `
-        ${task.acked ? '<span class="badge badge-ok">Signed off</span>' : ''}
-        <button id="btn-task-ack" class="btn-ghost btn-sm" ${saving ? 'disabled' : ''}>${saving ? 'Saving…' : task.acked ? 'Undo sign-off' : taskBoardColumn(task) === 'needs_decision' ? decisionAckLabel : 'Sign off'}</button>
-      ` : ''}
-    </div>
-    ${task ? renderAckNote(task) : ''}
-    ${ackError ? `<div class="banner banner-danger" role="alert">${escapeHtml(ackError)}</div>` : ''}
+    <button id="btn-task-diff" class="btn-ghost btn-sm" ${diffState.loading ? 'disabled' : ''}>${diffState.loading ? 'Loading diff…' : 'Diff stat'}</button>
     ${diffState.error ? `<div class="banner" role="alert">${escapeHtml(diffState.error)}</div>` : ''}
     ${diff ? `<section class="detail-section">
       <div class="detail-sec-head"><h4>Workspace changes · files: ${escapeHtml(diff.changed_file_count)} (untracked: ${escapeHtml(diff.untracked_count)})</h4></div>
+      <div class="mini-muted">${diff.base_commit ? `Compared with dispatch baseline ${escapeHtml(diff.base_commit.slice(0, 7))}` : 'Compared with HEAD (no dispatch baseline)'}</div>
+      ${diff.preexisting_dirty_count ? `<div class="mini-muted">Already dirty at dispatch (${escapeHtml(diff.preexisting_dirty_count)}): ${escapeHtml((diff.preexisting_dirty_paths ?? []).join(', '))}</div>` : ''}
       <pre class="detail-pre">${escapeHtml(diff.diff_stat || 'No diff stats')}</pre>
     </section>` : ''}
   `;
@@ -1709,26 +1714,48 @@ function renderTaskDetailOverlay(): string {
   const worker = d.worker || '';
   const status = d.status || 'unknown';
   const isRunning = status === 'running';
-  const statusBadge = renderStatusBadge(status, false);
-
-  const avatarHtml = AVATARS[worker]
-    ? `<img class="avatar-mini avatar-${escapeHtml(worker)}" src="${AVATARS[worker]}" alt="" />`
-    : '';
-
-  const metaChips: string[] = [];
-  if (worker) metaChips.push(worker.toUpperCase());
-  metaChips.push(`Round ${d.rounds || 1}`);
-  if (d.model) {
-    const mFrom = d.quota_guard?.model_downgraded_from;
-    metaChips.push(mFrom && mFrom !== d.model ? `Model: ${d.model} (from ${mFrom})` : `Model: ${d.model}`);
-  }
-  if (d.reasoning_effort) {
-    const eFrom = d.quota_guard?.downgraded_from;
-    metaChips.push(eFrom && eFrom !== d.reasoning_effort ? `Effort: ${d.reasoning_effort} (from ${eFrom})` : `Effort: ${d.reasoning_effort}`);
-  }
-  if (d.sandbox_mode) metaChips.push(`Sandbox: ${d.sandbox_mode}`);
-  if (d.elapsed_seconds != null) metaChips.push(`Time ${d.elapsed_seconds}s`);
-  const usageChips = formatUsageSummary(d.usage);
+  const cs = d.cost_summary;
+  const guard = d.quota_guard;
+  const modelFrom = guard?.model_downgraded_from;
+  const effortFrom = guard?.downgraded_from;
+  const duration = d.elapsed_seconds != null ? `${d.elapsed_seconds}s` : '';
+  const cost = cs?.cost_usd != null ? `$${cs.cost_usd.toFixed(3)}`
+    : cs?.estimated_cny != null ? `~¥${cs.estimated_cny.toFixed(3)}` : '';
+  const summary = [worker.charAt(0).toUpperCase() + worker.slice(1), d.model, d.reasoning_effort,
+    d.sandbox_mode, `R${d.rounds || 1}`, duration, cost].filter(Boolean).join(' · ');
+  const rows = [
+    selectedTaskId,
+    `Duration ${duration || '—'} · Turns/steps ${cs?.turns_or_steps ?? '—'}`,
+    cs && `Input ${formatTokens(cs.input_tokens)} · Cache hit ${cs.cache_hit_percent ?? 0}%`,
+    cs && `Output ${formatTokens(cs.output_tokens)} · Thinking ${formatTokens(cs.thinking_tokens)}`,
+    `Cost ${cost || '—'}${cs?.five_hour_delta_percent != null ? ` · 5h quota used ${cs.five_hour_delta_percent}%` : ''}`,
+    modelFrom && `Model ${d.model || '—'} (from ${modelFrom})`,
+    effortFrom && `Effort ${d.reasoning_effort || '—'} (from ${effortFrom})`,
+    d.depends_on?.length && `Depends on ${d.depends_on.join(', ')}`,
+    d.runtime_state && `${d.runtime_state} · ${d.stall_seconds ?? 0}s since update`,
+  ].filter(Boolean);
+  const report = fallbackSummary?.report;
+  const gate = d.ac_gate;
+  const audit = d.read_only_audit;
+  const auditIssue = audit && audit.status !== 'clean';
+  const expandReview = gate?.missing.length || gate?.unexecuted.length || auditIssue;
+  const alerts = [
+    detailError, d.error,
+    /⚠|❌/.test(report?.status ?? '') && `Report ${report?.status}`,
+    !fallbackSummary?.acked && report?.pending && `Decision pending · ${report.pending}`,
+    gate?.missing.length && `AC missing ${gate.missing.join(', ')}`,
+    gate?.unexecuted.length && `AC not run ${gate.unexecuted.join(', ')}`,
+    auditIssue && `RO ${audit.status}`,
+    (modelFrom || effortFrom || guard?.auto_downgraded || guard?.model_downgraded || guard?.level === 'critical' || guard?.level === 'warning')
+      && (guard?.message || 'Quota downgrade'),
+  ].filter(Boolean).join(' · ');
+  const ctx = d.context_estimate;
+  const contextBar = ctx ? `
+    <div class="cost-box">
+      <div class="cost-k">Estimated context ~${Math.round(ctx.percent)}% · ${formatTokens(ctx.tokens)} / ${formatTokens(ctx.window_tokens)}</div>
+      <div class="bar-track"><div class="bar-fill ${ctx.percent >= 75 ? 'tone-warn' : 'bar-codex'}" style="width:${Math.min(100, ctx.percent)}%"></div></div>
+      ${ctx.percent >= 75 ? '<div class="cost-sub">Consider manually compacting the session before the next round.</div>' : ''}
+    </div>` : '';
 
   const outputText = (d.output || '').trim();
   const files = (d.files_touched && d.files_touched.length > 0 ? d.files_touched : d.git_status) || [];
@@ -1743,56 +1770,22 @@ function renderTaskDetailOverlay(): string {
     <div class="detail-backdrop" id="detail-backdrop">
       <div class="detail-drawer" role="dialog" aria-modal="true">
         <header class="detail-head">
-          <div class="detail-head-left">
-            <button id="btn-detail-close" class="btn-ghost btn-sm" title="Back to list">← Back</button>
-            ${avatarHtml}
-            <div class="detail-title-wrap">
-              <h2 class="detail-title" title="${escapeHtml(d.label || selectedTaskId)}">${escapeHtml(d.label || selectedTaskId)}</h2>
-              <div class="detail-sub">${escapeHtml(selectedTaskId)}${d.updated_at ? ` · ${escapeHtml(formatRelativeTime(d.updated_at))}` : ''}</div>
-            </div>
-          </div>
-          <div class="detail-head-right">
-            ${statusBadge}
-            ${isRunning ? `<button class="btn-cancel" data-cancel-id="${escapeHtml(selectedTaskId)}">Terminate</button>` : ''}
-            <button id="btn-detail-refresh" class="btn-ghost btn-sm" ${detailLoading ? 'disabled' : ''} title="Refresh details">
-              ${detailLoading ? '…' : '↻'}
-            </button>
-          </div>
+          <button id="btn-detail-close" class="btn-ghost btn-sm" aria-label="Back">←</button>
+          <h2 class="detail-title" title="${escapeHtml(d.label || selectedTaskId)}">${escapeHtml(d.label || selectedTaskId)}</h2>
+          ${renderStatusBadge(status, true)}
+          <button id="btn-detail-refresh" class="btn-ghost btn-sm" ${detailLoading ? 'disabled' : ''} aria-label="Refresh details">
+            ${detailLoading ? '…' : '↻'}
+          </button>
         </header>
 
         <div class="detail-body">
-          ${detailError ? `<div class="banner banner-sm">${escapeHtml(detailError)}</div>` : ''}
-          ${renderTaskActions(fallbackSummary)}
-
-          ${
-            d.quota_guard?.message
-              ? `<div class="banner banner-sm ${d.quota_guard.level === 'critical' ? 'banner-danger' : ''}">⚡ ${escapeHtml(d.quota_guard.message)}</div>`
-              : ''
-          }
-
-          <div class="detail-chips">
-            ${metaChips.map((c) => `<span class="pill">${escapeHtml(c)}</span>`).join('')}
-            ${usageChips.map((c) => `<span class="pill pill-usage">${escapeHtml(c)}</span>`).join('')}
-          </div>
-
-          ${renderCostReviewSection(d)}
-
-          ${
-            d.working_dir
-              ? `<div class="detail-kv"><span class="detail-k">Working dir</span><code class="detail-v">${escapeHtml(d.working_dir)}</code></div>`
-              : ''
-          }
-
-          ${
-            d.error
-              ? `
-                <section class="detail-section detail-section-err">
-                  <div class="detail-sec-head"><h4>Error</h4></div>
-                  <pre class="detail-pre detail-pre-err">${escapeHtml(d.error)}</pre>
-                </section>
-              `
-              : ''
-          }
+          <details class="detail-fold detail-meta" data-detail-key="metadata">
+            <summary>${escapeHtml(summary)}</summary>
+            ${rows.map(row => `<div>${escapeHtml(row)}</div>`).join('')}
+            ${contextBar}
+            ${isRunning ? `<button class="btn-cancel" data-cancel-id="${escapeHtml(selectedTaskId)}">Terminate</button>` : ''}
+          </details>
+          ${alerts ? `<div class="banner banner-sm detail-alert" role="alert">${escapeHtml(alerts)}</div>` : ''}
 
           <section class="detail-section">
             <div class="detail-sec-head">
@@ -1817,22 +1810,18 @@ function renderTaskDetailOverlay(): string {
             }
           </section>
 
-          ${
-            files.length > 0
-              ? `
-                <section class="detail-section">
-                  <div class="detail-sec-head"><h4>Files touched (${files.length})</h4></div>
-                  <ul class="detail-file-list">
-                    ${files.map((f) => `<li><code>${escapeHtml(f)}</code></li>`).join('')}
-                  </ul>
-                </section>
-              `
-              : ''
-          }
+          <details class="detail-fold" data-detail-key="acceptance" ${expandReview ? 'open' : ''}>
+            <summary>Acceptance &amp; changes ${renderAuditBadges(d, true)} · changed ${diffState.result?.changed_file_count ?? files.length} files</summary>
+            ${renderDiffStat()}
+            ${renderAuditSection(d)}
+            ${files.length ? `<ul class="detail-file-list">
+              ${files.map((f) => `<li><code>${escapeHtml(f)}</code></li>`).join('')}
+            </ul>` : ''}
+          </details>
 
-          <section class="detail-section">
+          <details class="detail-fold" data-detail-key="trace">
+            <summary>Execution trace (${logsToDisplay.length})</summary>
             <div class="detail-sec-head">
-              <h4>Execution trace (${logsToDisplay.length})</h4>
               <button id="btn-toggle-raw" class="btn-ghost btn-xs">${showRawLogs ? 'Readable view' : 'Raw JSON'}</button>
             </div>
             ${
@@ -1847,13 +1836,17 @@ function renderTaskDetailOverlay(): string {
                   </div>`
                 : `<div class="detail-empty">No execution logs</div>`
             }
-          </section>
+          </details>
+
+          ${d.working_dir ? `<details class="detail-fold" data-detail-key="directory">
+            <summary>Working dir</summary><code class="detail-v">${escapeHtml(d.working_dir)}</code>
+          </details>` : ''}
 
           ${
             d.prompt
               ? `
-                <details class="detail-fold">
-                  <summary>View dispatch prompt</summary>
+                <details class="detail-fold" data-detail-key="prompt">
+                  <summary>Prompt</summary>
                   <pre class="detail-pre detail-prompt">${escapeHtml(d.prompt)}</pre>
                 </details>
               `
@@ -1863,17 +1856,45 @@ function renderTaskDetailOverlay(): string {
           ${
             d.last_feedback
               ? `
-                <details class="detail-fold">
-                  <summary>View latest revision feedback</summary>
+                <details class="detail-fold" data-detail-key="feedback">
+                  <summary>Feedback</summary>
                   <pre class="detail-pre detail-prompt">${escapeHtml(d.last_feedback)}</pre>
                 </details>
               `
               : ''
           }
         </div>
+        ${renderTaskFooter(fallbackSummary)}
       </div>
     </div>
   `;
+}
+
+const drawerStates = new Map<string, { scrollTop: number; choices: Map<string, boolean> }>();
+
+function bindDrawerState(): void {
+  const body = document.querySelector<HTMLElement>('#detail-backdrop .detail-body');
+  if (!body || !selectedTaskId) return;
+  const state = drawerStates.get(selectedTaskId) ?? { scrollTop: 0, choices: new Map<string, boolean>() };
+  drawerStates.set(selectedTaskId, state);
+  body.querySelectorAll<HTMLDetailsElement>('details[data-detail-key]').forEach((fold) => {
+    const key = fold.dataset.detailKey!;
+    fold.open = state.choices.get(key) ?? fold.open;
+    let previous = fold.open;
+    const remember = () => {
+      if (fold.open !== previous) {
+        previous = fold.open;
+        state.choices.set(key, previous);
+      }
+    };
+    fold.addEventListener('toggle', remember);
+    // Capture changes even if render runs before the queued toggle event.
+    body.addEventListener('before-replace', remember);
+  });
+  if (selectedTaskDetail) {
+    body.scrollTop = state.scrollTop;
+    body.addEventListener('before-replace', () => { state.scrollTop = body.scrollTop; });
+  }
 }
 
 function render(): void {
@@ -1888,10 +1909,8 @@ function render(): void {
   const defaults = snap.defaults || {};
   const compact = isCompactActive();
 
-  const updatedText = quotas.updated_at
-    ? new Date(quotas.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-    : '--:--:--';
-  const cacheTag = quotas.cached ? `(cached ${Math.round(quotas.cache_age_seconds || 0)}s)` : '(live)';
+  const updatedText = snapshotTime?.toLocaleTimeString([], { hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' }) ?? '--:--:--';
+  const updateLabel = `Updated ${escapeHtml(updatedText)}${pollTimer != null ? ' · Live' : ''}`;
   const note = bannerNote || quotas.cooldown_note || '';
   const toggleLabel = compact ? 'Full view' : 'Compact';
 
@@ -1901,7 +1920,7 @@ function render(): void {
         <header class="topbar topbar-compact">
           <div class="compact-title-wrap">
             <h1>5h Quota Left</h1>
-            <span class="subtitle">${escapeHtml(updatedText)}</span>
+            <span class="subtitle">${updateLabel}</span>
           </div>
           <div class="top-actions">
             <button id="btn-mode" class="btn-ghost">${toggleLabel}</button>
@@ -1919,7 +1938,7 @@ function render(): void {
         <header class="topbar">
           <div>
             <h1>Multi-Agent Monitor</h1>
-            <div class="subtitle">Updated ${escapeHtml(updatedText)} ${escapeHtml(cacheTag)} · Refresh uses no Gemini tokens</div>
+            <div class="subtitle">${updateLabel}</div>
           </div>
           <div class="top-actions">
             <button id="btn-mode" class="btn-ghost">${toggleLabel}</button>
@@ -1942,7 +1961,9 @@ function render(): void {
     `;
 
   const boardScroll = document.getElementById('task-board')?.scrollLeft ?? 0;
+  root.querySelector('#detail-backdrop .detail-body')?.dispatchEvent(new Event('before-replace'));
   root.innerHTML = mainHtml + renderTaskDetailOverlay() + renderBenchmarkDetailOverlay();
+  bindDrawerState();
   const boardElement = document.getElementById('task-board');
   if (boardElement) boardElement.scrollLeft = boardScroll;
 
@@ -2023,9 +2044,6 @@ function render(): void {
       try {
         await app.callServerTool({ name: 'monitor_cancel_task', arguments: { task_id: tid } });
         await fetchSnapshot(false);
-        if (selectedTaskId === tid) {
-          await loadTaskDetail(tid);
-        }
       } catch (err) {
         bannerNote = `Failed to cancel task:${String(err)}`;
         render();
@@ -2159,6 +2177,10 @@ async function toggleTaskAck(task: TaskItem): Promise<void> {
     for (const item of [current, selectedTaskDetail]) {
       if (item?.task_id === taskId && (item.rounds || 1) === (task.rounds || 1)) Object.assign(item, fields);
     }
+    if (acked && selectedTaskId === taskId) {
+      closeTaskDetail();
+      return;
+    }
   } catch (err) {
     const message = `Failed to update sign-off:${String(err)}`;
     if (selectedTaskId === taskId) ackError = message;
@@ -2195,7 +2217,8 @@ async function openTaskDetail(taskId: string): Promise<void> {
 }
 
 async function loadTaskDetail(taskId: string): Promise<void> {
-  if (detailLoading) return;
+  // A finishing snapshot can supersede an in-flight request for running output.
+  const request = ++detailRequest;
   detailLoading = true;
   detailError = '';
   render();
@@ -2204,7 +2227,7 @@ async function loadTaskDetail(taskId: string): Promise<void> {
       name: 'monitor_task_detail',
       arguments: { task_id: taskId },
     });
-    if (selectedTaskId !== taskId) return;
+    if (request !== detailRequest || selectedTaskId !== taskId) return;
     const sc = (res as { structuredContent?: TaskDetail }).structuredContent;
     if (sc) {
       selectedTaskDetail = sc;
@@ -2212,7 +2235,7 @@ async function loadTaskDetail(taskId: string): Promise<void> {
       detailError = 'Could not read the task record.';
     }
   } catch (err) {
-    if (selectedTaskId !== taskId) return;
+    if (request !== detailRequest || selectedTaskId !== taskId) return;
     const msg = String(err);
     if (msg.includes('Unknown tool') || msg.includes('-32602')) {
       detailError = 'The MCP process has not restarted yet, so only a summary is shown. Restart multi-agent-dispatcher in MCP Servers to see the full output and all logs.';
@@ -2220,8 +2243,10 @@ async function loadTaskDetail(taskId: string): Promise<void> {
       detailError = `Failed to load details:${msg}`;
     }
   } finally {
-    detailLoading = false;
-    render();
+    if (request === detailRequest && selectedTaskId === taskId) {
+      detailLoading = false;
+      render();
+    }
   }
 }
 
@@ -2266,6 +2291,32 @@ async function loadBenchmarkDetail(benchmarkId: string): Promise<void> {
   }
 }
 
+let pollTimer: number | undefined;
+let snapshotTime: Date | undefined;
+
+function applySnapshot(snapshot: MonitorSnapshot): void {
+  latestSnapshot = snapshot;
+  snapshotTime = new Date();
+  bannerNote = snapshot.quotas?.cooldown_note || '';
+  const active = snapshot.tasks?.some((task) => task.status === 'running');
+  if (active && pollTimer == null) {
+    pollTimer = window.setInterval(() => void fetchSnapshot(false), 15_000);
+  } else if (!active && pollTimer != null) {
+    window.clearInterval(pollTimer);
+    pollTimer = undefined;
+  }
+
+  // Refresh after the snapshot so the last poll also fetches the final output.
+  const current = snapshot.tasks?.find(t => t.task_id === selectedTaskId);
+  if (selectedTaskId && (!selectedTaskDetail || selectedTaskDetail.status === 'running' ||
+      (current && (current.rounds !== selectedTaskDetail.rounds || current.status !== selectedTaskDetail.status)))) {
+    void loadTaskDetail(selectedTaskId);
+  }
+  if (selectedBenchmarkId && (!selectedBenchmarkDetail || ['running', 'judging'].includes(selectedBenchmarkDetail.status))) {
+    void loadBenchmarkDetail(selectedBenchmarkId);
+  }
+}
+
 async function fetchSnapshot(forceRefresh: boolean): Promise<void> {
   if (isRefreshing) return;
   isRefreshing = true;
@@ -2277,10 +2328,7 @@ async function fetchSnapshot(forceRefresh: boolean): Promise<void> {
       arguments: { force_refresh: forceRefresh },
     });
     const sc = (res as { structuredContent?: MonitorSnapshot }).structuredContent;
-    if (sc) {
-      latestSnapshot = sc;
-      bannerNote = sc.quotas?.cooldown_note || '';
-    }
+    if (sc) applySnapshot(sc);
   } catch (err) {
     bannerNote = `Refresh failed:${String(err)}`;
   } finally {
@@ -2308,14 +2356,11 @@ app.ontoolresult = (result) => {
     ) {
       viewMode = sc.preferred_view_mode;
     }
-    latestSnapshot = sc;
-    bannerNote = sc.quotas?.cooldown_note || '';
+    // The open_monitor shell has no timestamp and carries an empty task list.
+    if (sc.tasks && sc.quotas?.updated_at) applySnapshot(sc);
     render();
-    // If open_monitor returned fast with an empty quota cache, fetch live quotas immediately in background.
-    if (!sc.quotas?.updated_at) {
-      void fetchSnapshot(false);
-    }
   }
+  if (!sc?.tasks || !sc.quotas?.updated_at) void fetchSnapshot(false);
 };
 
 app.onhostcontextchanged = (ctx) => {
@@ -2334,20 +2379,6 @@ async function boot(): Promise<void> {
   if (!latestSnapshot) {
     await fetchSnapshot(false);
   }
-
-  // Zero-token periodic polling for tasks & cached quotas (every 15s).
-  window.setInterval(() => {
-    void fetchSnapshot(false);
-    if (selectedTaskId && (selectedTaskDetail?.status === 'running' || !selectedTaskDetail)) {
-      void loadTaskDetail(selectedTaskId);
-    }
-    if (
-      selectedBenchmarkId &&
-      (!selectedBenchmarkDetail || selectedBenchmarkDetail.status === 'running' || selectedBenchmarkDetail.status === 'judging')
-    ) {
-      void loadBenchmarkDetail(selectedBenchmarkId);
-    }
-  }, 15_000);
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {

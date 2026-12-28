@@ -994,10 +994,54 @@ const html = `<!doctype html>
     gap: 4px;
   }
 
+  #detail-backdrop .detail-title {
+    flex: 1;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  #detail-backdrop .detail-head { padding: 9px 12px; gap: 6px; }
+  #detail-backdrop .detail-body { padding: 10px 12px; gap: 8px; min-height: 0; overflow-wrap: anywhere; }
+  #detail-backdrop .detail-body > * { flex-shrink: 0; }
+  #detail-backdrop .detail-sec-head { flex-wrap: wrap; }
+  #detail-backdrop .detail-output { max-height: none; }
+  #detail-backdrop .detail-fold > * + * { margin-top: 6px; }
+  .detail-meta {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0 2px;
+    color: var(--text-2);
+    font-size: 11px;
+    line-height: 1.5;
+  }
+  .detail-meta summary { font-size: 11px; }
+  .detail-alert { margin: 0; white-space: normal; }
+  .detail-sticky-footer {
+    position: sticky;
+    bottom: 0;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 12px;
+    border-top: 1px solid var(--glass-border);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(24px) saturate(1.4);
+    backdrop-filter: blur(24px) saturate(1.4);
+  }
+  .detail-sticky-footer button { flex: none; }
+  @media (max-width: 420px) {
+    #detail-backdrop .detail-section, #detail-backdrop .detail-md { padding: 8px; }
+    #detail-backdrop .detail-sec-head { gap: 4px; }
+  }
+
   /* Rich Markdown output renderer */
   .detail-md {
-    max-height: 460px;
-    overflow-y: auto;
     padding: 12px;
     font-size: 13px;
     line-height: 1.6;
@@ -1081,11 +1125,6 @@ const html = `<!doctype html>
     background: var(--color-background-danger, color-mix(in srgb, var(--red) 14%, transparent));
     color: var(--danger);
     border-color: var(--color-border-danger, color-mix(in srgb, var(--red) 32%, transparent));
-  }
-  .cost-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
-    gap: 8px;
   }
   .cost-box {
     background: var(--well);
