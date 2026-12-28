@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -192,6 +193,9 @@ def run_claude_task(
         )
 
     perm_mode = PERMISSION_MAP.get(sandbox_mode, "acceptEdits")
+    # `--output-format json` prints nothing until the run ends, so a killed run never reports its session id.
+    # Choose it up front for new sessions so a timed-out or cancelled task can still be resumed.
+    effective_session_id = session_id or str(uuid.uuid4())
     cmd: list[str] = [
         binary,
         "-p",
@@ -199,16 +203,16 @@ def run_claude_task(
         "json",
         "--permission-mode",
         perm_mode,
+        "--resume" if session_id else "--session-id",
+        effective_session_id,
     ]
-    if session_id:
-        cmd.extend(["--resume", session_id])
     if effective_model:
         cmd.extend(["--model", effective_model])
     if effective_effort:
         cmd.extend(["--effort", effective_effort])
 
     if on_log:
-        mode_note = f"resume={session_id}" if session_id else "new-session"
+        mode_note = f"resume={session_id}" if session_id else f"new-session={effective_session_id}"
         on_log(
             f"[claude] launching ({mode_note}, permission={perm_mode}, "
             f"model={effective_model or 'default'}, effort={effective_effort or 'default'})"
@@ -229,7 +233,7 @@ def run_claude_task(
         return WorkerResult(
             ok=False,
             output=stdout_text.strip(),
-            session_id=session_id,
+            session_id=(_extract_claude_payload(stdout_text) or {}).get("session_id") or effective_session_id,
             error="Task cancelled by user/orchestrator.",
             usage=partial,
             usage_partial=bool(partial),
@@ -257,7 +261,7 @@ def run_claude_task(
     return WorkerResult(
         ok=error is None,
         output=result_text,
-        session_id=payload.get("session_id") or session_id,
+        session_id=payload.get("session_id") or effective_session_id,
         error=error,
         usage=usage,
         usage_partial=usage_partial,

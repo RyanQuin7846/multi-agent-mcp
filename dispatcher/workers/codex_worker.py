@@ -340,6 +340,9 @@ def run_codex_task(
         # On interruption, keep any flushed usage as a lower bound. Empty usage
         # remains missing, in line with the other workers.
         usage_partial |= bool(usage) and (cancelled or TIMEOUT_MARKER in stderr_text)
+        # Codex 0.177.1 assigns the ID itself. exec --json emits thread.started
+        # before turn.started, potentially before any rollout exists. If killed
+        # earlier, only an existing resume ID is safe; --last can cross tasks.
         resolved_session = parsed_thread_id or session_id
         if cancelled:
             return WorkerResult(

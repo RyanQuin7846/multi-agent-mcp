@@ -130,6 +130,8 @@ def run_gemini_task(
     ]
     if sandbox_mode == "full-access":
         cmd.append("--dangerously-skip-permissions")
+    # agy 1.6.3 documents --conversation for resume only. Its stream-json
+    # option alone does not guarantee an early ID or the same final JSON schema.
     if session_id:
         cmd.extend(["--conversation", session_id])
 

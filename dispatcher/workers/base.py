@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import queue
 import re
 import shutil
 import signal
@@ -507,14 +508,28 @@ def run_subprocess_cancellable(
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
 
+    # A slow log sink can outlast the reader join deadline and hide already
+    # flushed session events. Queue references to lines retained for the result.
+    logs: queue.SimpleQueue[tuple[str, str] | None] = queue.SimpleQueue()
+    stop_logging = threading.Event()
+
+    def _forward_logs() -> None:
+        assert on_log is not None
+        while (entry := logs.get()) is not None and not stop_logging.is_set():
+            label, line = entry
+            try:
+                on_log(f"[{label}] {line.rstrip()}")
+            except Exception:  # Logging is best effort, independent of capture.
+                continue
+
     def _reader(stream: Any, bucket: list[str], label: str) -> None:
         if stream is None:
             return
         try:
             for line in stream:
                 bucket.append(line)
-                if on_log and line.strip():
-                    on_log(f"[{label}] {line.rstrip()}")
+                if on_log is not None and line.strip():
+                    logs.put((label, line))
         finally:
             try:
                 stream.close()
@@ -534,6 +549,9 @@ def run_subprocess_cancellable(
     t_in = threading.Thread(target=_writer, daemon=True)
     t_out = threading.Thread(target=_reader, args=(proc.stdout, stdout_chunks, "out"), daemon=True)
     t_err = threading.Thread(target=_reader, args=(proc.stderr, stderr_chunks, "err"), daemon=True)
+    if on_log is not None:
+        t_log = threading.Thread(target=_forward_logs, daemon=True)
+        t_log.start()
     t_out.start()
     t_err.start()
 
@@ -556,6 +574,10 @@ def run_subprocess_cancellable(
     t_in.join(timeout=0.5)
     t_out.join(timeout=3.0)
     t_err.join(timeout=3.0)
+    if on_log is not None:
+        logs.put(None)
+        t_log.join(timeout=3.0)
+        stop_logging.set()
 
     exit_code = proc.returncode if proc.returncode is not None else -1
     stderr_text = "".join(stderr_chunks)

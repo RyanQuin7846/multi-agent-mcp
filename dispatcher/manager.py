@@ -28,7 +28,7 @@ from .quota import (
 )
 from .report_parse import parse_ac_gate
 from .store import TaskStore, interprocess_lock
-from .usage import merge_usage, normalize_usage, strip_lists, usage_is_empty
+from .usage import TIMEOUT_MARKER, merge_usage, normalize_usage, strip_lists, usage_is_empty
 from .workers.base import (
     ALL_WORKERS,
     WorkerResult,
@@ -66,8 +66,19 @@ GEMINI_WEEKLY_LOW_PERCENT = 25.0
 GEMINI_WEEKLY_HINT = "Gemini weekly <25%: run /compact now, avoid local heavy reads, batch small tasks."
 BYPASS_HINT = "auto_downgrade=false bypassed quota downgrade; use only when user-requested or weekly >30%."
 INTERRUPTED_RESUME_HINT = (
-    "Task was interrupted (MCP server restarted or owner exited). Inspect git status in working_dir/worktree first: "
-    "if partial outputs should be continued, resume this thread via revise_task(task_id=...); otherwise dispatch a fresh task."
+    "Task was interrupted (MCP server restarted or owner exited). Do NOT blindly dispatch a fresh task (MAYBE_SENT: "
+    "duplicate work and double billing risk). Inspect `git status --short` in working_dir/worktree for partial edits, "
+    "then call revise_task(task_id=...) on the same task to continue or close out in the same session."
+)
+TIMEOUT_RESUME_HINT = (
+    "Task timed out but has a resumable session_id. Do NOT blindly dispatch a fresh task (MAYBE_SENT: duplicate work "
+    "and double billing risk). Inspect `git status --short` in working_dir/worktree for partial edits, then call "
+    "revise_task(task_id=...) on the same task to continue or close out in the same session."
+)
+TIMEOUT_FRESH_HINT = (
+    "Task timed out before a resumable session_id was recorded. MAYBE_SENT: do NOT blindly re-dispatch, the worker may "
+    "already have done (and billed) work. Inspect `git status --short` in working_dir/worktree for partial edits first, "
+    "then dispatch a fresh task only for the remaining work."
 )
 INTERRUPTED_FRESH_HINT = (
     "Task was interrupted before a resumable session_id was recorded. Inspect git status in working_dir/worktree for any "
@@ -88,6 +99,12 @@ DEFAULT_LIST_LIMIT = 20
 MAX_LIST_LIMIT = 100
 MAX_TASK_IDS = 50
 CLI_LOG_LINE_MAX_CHARS = 306  # 300 characters plus the stream prefix.
+
+
+def _is_timeout_error(error: Any) -> bool:
+    """Workers word timeouts differently (process marker, DeepSeek / Gemini messages); match them all."""
+    text = str(error or "")
+    return TIMEOUT_MARKER in text or "timed out" in text.lower()
 
 
 def _coerce_int(value: Any) -> int | None:
@@ -1422,6 +1439,8 @@ class DispatchManager:
             extra_hints.append(
                 INTERRUPTED_RESUME_HINT if task.get("session_id") else INTERRUPTED_FRESH_HINT
             )
+        elif status == "failed" and _is_timeout_error(task.get("error")):
+            extra_hints.append(TIMEOUT_RESUME_HINT if task.get("session_id") else TIMEOUT_FRESH_HINT)
         if extra_hints:
             view["hint"] = " ".join(extra_hints)
         if status != "completed":
