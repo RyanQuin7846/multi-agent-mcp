@@ -38,7 +38,7 @@ const html = `<!doctype html>
 <style>
   /* Apple semantic tokens: dark (default when the host sets no theme) */
   :root {
-    color-scheme: light dark;
+    color-scheme: dark;
 
     --bg-grouped: #000000;
     --bg-cell: #1c1c1e;
@@ -125,6 +125,7 @@ const html = `<!doctype html>
   }
 
   :root[data-theme="light"] {
+    color-scheme: light;
     --bg-grouped: #f2f2f7;
     --bg-cell: #ffffff;
     --bg-elevated: #f2f2f7;
@@ -256,6 +257,12 @@ const html = `<!doctype html>
   .btn-primary:hover:not(:disabled) { filter: brightness(0.92); }
   :is(.btn-ghost, .btn-primary, .btn-cancel):active:not(:disabled) { transform: scale(0.96); }
   .btn-ghost:disabled, .btn-primary:disabled { opacity: 0.45; cursor: default; }
+  select[data-locale] { color-scheme: dark; }
+  :root[data-theme="light"] select[data-locale] { color-scheme: light; }
+  select[data-locale] option {
+    background: var(--bg-cell);
+    color: var(--text);
+  }
 
   .banner {
     background: var(--color-background-warning, color-mix(in srgb, var(--orange) 14%, transparent));
