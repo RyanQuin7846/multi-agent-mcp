@@ -87,7 +87,7 @@ class MonitorTests(TempCase):
         self.assertLess(source.index("<h4>${tr('Final output')}"), source.index('data-detail-key="acceptance"'))
         for marker in ("drawerStates.get(selectedTaskId)", "body.scrollTop = state.scrollTop",
                        "addEventListener('toggle'", "snapshot.tasks?.some((task) => task.status === 'running')",
-                       "active && pollTimer == null", "window.clearInterval(pollTimer)", "fetchSnapshot(true)"):
+                       "pollTimer == null || pollIntervalMs !== desiredMs", "window.clearInterval(pollTimer)", "fetchSnapshot(true)"):
             self.assertIn(marker, source)
         self.assertRegex(source, r"if \(acked && selectedTaskId === taskId\) \{\s*closeTaskDetail\(\);\s*return;")
 

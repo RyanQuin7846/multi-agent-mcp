@@ -118,6 +118,8 @@ class TestMultiAgentMCP(unittest.TestCase):
                 "ack_task",
                 "monitor_benchmark_detail",
                 "monitor_cancel_task",
+                "review_tasks",
+                "monitor_review_submit",
                 "worktree_create",
                 "worktree_diff",
                 "worktree_cleanup",
@@ -146,8 +148,8 @@ class TestMultiAgentMCP(unittest.TestCase):
 
             # 4. resources/list & 5. resources/read
             res_list = by_id[4]["result"]["resources"]
-            self.assertEqual(len(res_list), 1)
-            self.assertEqual(res_list[0]["mimeType"], "text/html;profile=mcp-app")
+            self.assertEqual(len(res_list), 2)
+            self.assertEqual({r["mimeType"] for r in res_list}, {"text/html;profile=mcp-app"})
             read_item = by_id[5]["result"]["contents"][0]
             self.assertEqual(read_item["mimeType"], "text/html;profile=mcp-app")
             self.assertIn("Multi-Agent Monitor", read_item["text"])
@@ -1432,6 +1434,7 @@ print(json.dumps({
         for ui_tool in (
             "open_monitor", "monitor_snapshot", "monitor_task_detail", "monitor_benchmark_detail",
             "monitor_cancel_task", "monitor_task_diff", "monitor_ack_task",
+            "review_tasks", "monitor_review_submit",
         ):
             self.assertIn(ui_tool, full_names)
             self.assertNotIn(ui_tool, compact_names)

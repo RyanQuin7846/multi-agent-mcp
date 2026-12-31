@@ -27,7 +27,7 @@ from dispatcher.i18n import get_locale, get_report_locale
 from dispatcher.manager import MAX_CONTEXT_FILES, DispatchManager, _format_iso_ts, clamp_limit, clamp_max_output_chars
 from dispatcher.mcp_protocol import StdioMCPServer, ToolResult
 from dispatcher.quota import QuotaService, _default_worker_effort, resolve_worker_default_model
-from dispatcher.report_parse import parse_ac_gate
+from dispatcher.report_parse import parse_ac_gate, parse_report
 from dispatcher.usage import normalize_usage
 from dispatcher.workers.base import enabled_workers, is_worker_enabled
 from dispatcher.worktree import create_worktree, inspect_worktree_diff
@@ -35,6 +35,10 @@ from dispatcher.worktree import create_worktree, inspect_worktree_diff
 
 MONITOR_APP_URI = "ui://multi-agent-dispatcher/monitor.html"
 DEFAULT_MONITOR_HTML = ROOT_DIR / "ui" / "dist" / "monitor.html"
+REVIEW_APP_URI = "ui://multi-agent-dispatcher/review.html"
+DEFAULT_REVIEW_HTML = ROOT_DIR / "ui" / "dist" / "review.html"
+REVIEW_MAX_TASKS = 20
+REVIEW_DECISIONS = {"approve": "Approve", "reject": "Reject", "discuss": "Discuss", "hold": "Hold"}
 
 
 def _load_monitor_html() -> str:
@@ -48,6 +52,52 @@ def _load_monitor_html() -> str:
         f"<p>Expected bundle at: <code>{path}</code></p>"
         "</body></html>"
     )
+
+
+def _load_review_html() -> str:
+    if DEFAULT_REVIEW_HTML.is_file():
+        return DEFAULT_REVIEW_HTML.read_text(encoding="utf-8")
+    return "<!doctype html><html><body><p>Review UI not built yet. Run: npm --prefix ui run build</p></body></html>"
+
+
+def _one_line(value: Any, max_chars: int) -> str:
+    """Redact, collapse whitespace and truncate a free-text value for compact display."""
+    text = " ".join(_redact_credentials(str(value or "")).split())
+    return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
+
+
+def _review_item(task: dict[str, Any]) -> dict[str, Any] | None:
+    """Describe a task that needs human attention, or return None when it does not."""
+    status = str(task.get("status") or "")
+    if _ack_fields(task)["acked"]:
+        return None
+    output = task.get("output")
+    safe_output = _redact_credentials(output) if isinstance(output, str) else ""
+    report = parse_report(safe_output) or {}
+    flagged = bool(report.get("pending")) or any(mark in (report.get("status") or "") for mark in ("⚠", "❌"))
+    blocked = status == "running" and _derive_runtime_state(task)["runtime_state"] == "blocked"
+    if status == "cancelled":
+        if not (flagged or task.get("files_touched")):
+            return None
+    elif status not in ("completed", "failed", "interrupted") and not blocked:
+        return None
+    if blocked:
+        logs = redact_log_lines(task.get("logs") or [])
+        preview = next((line for line in map(_humanize_log_line, reversed(logs[-3:])) if line), "")
+    else:
+        preview = task.get("error") or report.get("conclusion") or _make_output_preview(safe_output)
+    title = _one_line(task.get("label") or task.get("task_id"), 120)
+    return {
+        "task_id": task.get("task_id"),
+        "task_label": title,
+        "title": title,
+        "worker": task.get("worker"),
+        "status": "blocked" if blocked else status,
+        "round": task.get("rounds", 1),
+        "preview": _one_line(preview, 200),
+        "needs_decision": blocked or flagged or status != "completed",
+        "acked": False,
+    }
 
 
 def _humanize_log_line(line: str) -> str:
@@ -491,25 +541,8 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
         schema = _compact_schema_node(input_schema) if is_compact else input_schema
         server.register_tool(name=name, description=desc, input_schema=schema, handler=handler)
 
-    def _build_snapshot(
-        force_refresh: bool = False,
-        fast_cached: bool = False,
-        preferred_view_mode: str | None = None,
-    ) -> dict[str, Any]:
-        from dispatcher.report_parse import parse_report
-
-        if fast_cached and not force_refresh:
-            cached = quota_service.get_cached_quotas()
-            if cached is not None:
-                if float(cached.get("cache_age_seconds") or 0) >= quota_service.ttl_seconds:
-                    quota_service.trigger_background_refresh()
-                quotas = cached
-            else:
-                quota_service.trigger_background_refresh()
-                quotas = {"updated_at": None, "cached": True, "cache_age_seconds": 0.0}
-        else:
-            quotas = quota_service.get_quotas(force_refresh=force_refresh)
-        all_benchmarks = benchmark_manager.store.list_recent(limit=1000)
+    def _visible_tasks(all_benchmarks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Recent tasks without blind-benchmark children."""
         benchmark_task_ids: set[str] = set()
         for b in all_benchmarks:
             for cand in b.get("candidates") or []:
@@ -534,10 +567,26 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             label = str(t.get("label") or "")
             return "[盲测候选" in label or "[盲测评委]" in label
 
-        recent = [
-            t for t in manager.store.list_tasks(limit=100)
-            if not _is_benchmark_subtask(t)
-        ][:25]
+        return [t for t in manager.store.list_tasks(limit=100) if not _is_benchmark_subtask(t)]
+
+    def _build_snapshot(
+        force_refresh: bool = False,
+        fast_cached: bool = False,
+        preferred_view_mode: str | None = None,
+    ) -> dict[str, Any]:
+        if fast_cached and not force_refresh:
+            cached = quota_service.get_cached_quotas()
+            if cached is not None:
+                if float(cached.get("cache_age_seconds") or 0) >= quota_service.ttl_seconds:
+                    quota_service.trigger_background_refresh()
+                quotas = cached
+            else:
+                quota_service.trigger_background_refresh()
+                quotas = {"updated_at": None, "cached": True, "cache_age_seconds": 0.0}
+        else:
+            quotas = quota_service.get_quotas(force_refresh=force_refresh)
+        all_benchmarks = benchmark_manager.store.list_recent(limit=1000)
+        recent = _visible_tasks(all_benchmarks)[:25]
         tasks_view = []
         for t in recent:
             raw_logs = redact_log_lines(t.get("logs") or [])
@@ -842,6 +891,114 @@ def build_server(state_dir: Path | None = None, compact_mode: bool | None = None
             handler=lambda args: (
                 lambda res: ToolResult(text="cancelled", structured_content=res)
             )(manager.cancel_task(task_id=args["task_id"])),
+        )
+
+        # --- Inline review mini-app ---
+        server.register_resource(
+            uri=REVIEW_APP_URI,
+            name="Multi-Agent Task Review",
+            description="Compact inline review cards for tasks that need a human decision.",
+            mime_type="text/html;profile=mcp-app",
+            meta={"ui": {"prefersBorder": True}},
+            handler=_load_review_html,
+        )
+
+        def _handle_review_tasks(_args: dict[str, Any]) -> ToolResult:
+            all_benchmarks = benchmark_manager.store.list_recent(limit=1000)
+            items = [item for item in map(_review_item, _visible_tasks(all_benchmarks)) if item]
+            shown = items[:REVIEW_MAX_TASKS]
+            lines = [f"{len(items)} task(s) need human attention." if items else "No tasks need human attention."]
+            lines += [
+                f"- {i['task_id']} [{i['worker']} · {i['status']} · R{i['round']}] {_one_line(i['title'], 60)}"
+                for i in shown
+            ]
+            if len(items) > len(shown):
+                lines.append(f"(+{len(items) - len(shown)} more)")
+            return ToolResult(
+                text="\n".join(lines),
+                structured_content={"tasks": shown, "total": len(items), "locale": get_locale()},
+            )
+
+        server.register_tool(
+            name="review_tasks",
+            title="Review Agent Tasks",
+            description=(
+                "Show inline review cards for tasks that need a human decision (finished but not signed off, "
+                "failed, or blocked). The user's decisions come back as a chat message."
+            ),
+            input_schema={"type": "object", "properties": {}},
+            meta={"ui": {"resourceUri": REVIEW_APP_URI}},
+            handler=_handle_review_tasks,
+        )
+
+        def _handle_review_submit(args: dict[str, Any]) -> ToolResult:
+            decisions = args.get("decisions")
+            if not isinstance(decisions, list) or not 0 < len(decisions) <= REVIEW_MAX_TASKS:
+                raise ValueError(f"decisions must be a list of 1-{REVIEW_MAX_TASKS} items.")
+            # Validate the whole batch before persisting any sign-off.
+            for d in decisions:
+                if not (
+                    isinstance(d, dict)
+                    and isinstance(d.get("task_id"), str)
+                    and isinstance(d.get("decision"), str)
+                    and d["decision"] in REVIEW_DECISIONS
+                    and type(d.get("round")) is int
+                ):
+                    raise ValueError("Each decision needs task_id, integer round, and approve/reject/discuss/hold.")
+            results = []
+            lines = ["Task review decisions:"]
+            for d in decisions:
+                task_id, decision, round_no = d["task_id"], d["decision"], d["round"]
+                task = manager.store.get_task(task_id)
+                reason = _one_line(d.get("reason"), 200) if decision != "approve" else ""
+                acked, error = False, None
+                if not task:
+                    error = "Task not found."
+                elif decision == "approve":
+                    try:
+                        manager.ack_task(task_id, round_no, True, "Approved in task review")
+                        acked = True
+                    except (OSError, ValueError) as exc:
+                        error = _one_line(exc, 200)
+                title = _one_line((task or {}).get("label"), 60)
+                line = f"- {REVIEW_DECISIONS[decision]}: {_one_line(task_id, 80)} (R{round_no}) {title}".rstrip()
+                if reason:
+                    line += f" — {reason}"
+                if acked:
+                    line += " [signed off]"
+                elif error:
+                    line += f" [not recorded: {error}]"
+                lines.append(line)
+                results.append({"task_id": task_id, "decision": decision, "acked": acked, "error": error})
+            summary = "\n".join(lines)
+            return ToolResult(text=summary, structured_content={"summary": summary, "results": results})
+
+        server.register_tool(
+            name="monitor_review_submit",
+            title="Submit Task Review",
+            description="Internal app-only tool: sign off approved tasks and summarize review decisions.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "decisions": {
+                        "type": "array",
+                        "maxItems": REVIEW_MAX_TASKS,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task_id": {"type": "string"},
+                                "round": {"type": "integer", "minimum": 1},
+                                "decision": {"type": "string", "enum": list(REVIEW_DECISIONS)},
+                                "reason": {"type": "string"},
+                            },
+                            "required": ["task_id", "round", "decision"],
+                        },
+                    },
+                },
+                "required": ["decisions"],
+            },
+            meta={"ui": {"visibility": ["app"]}},
+            handler=_handle_review_submit,
         )
 
     # --- Standard Orchestration Tools ---

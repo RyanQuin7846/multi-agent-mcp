@@ -1,4 +1,5 @@
 import { saveLocale, selectLocale, t as tr, type Message } from './i18n';
+import { deliver, deliveryMessage, formatTaskBundle, type Delivery } from './bridge';
 import {
   App,
   applyDocumentTheme,
@@ -327,6 +328,11 @@ let ackError: Notice | undefined;
 let showRawLogs = false;
 let showRawOutput = false;
 let copyFeedback: Message | '' = '';
+
+// Agent Dock multi-select; survives re-renders and polling.
+const selectedIds = new Set<string>();
+let dockBusy = false;
+let dockResult: { delivery: Delivery; text: string } | undefined;
 
 let selectedBenchmarkId: string | null = null;
 let selectedBenchmarkDetail: BenchmarkDetail | null = null;
@@ -1465,6 +1471,7 @@ function renderBoardTaskCard(t: TaskItem, compact: boolean): string {
     <div class="task-row task-clickable" data-open-task="${escapeHtml(t.task_id)}" role="button" tabindex="0" title="${escapeHtml(fullTitleTip)}">
       <div class="task-top" style="flex-direction:column;align-items:stretch;gap:4px">
         <div class="task-left" style="align-items:flex-start">
+          <input type="checkbox" class="task-select" data-select-id="${escapeHtml(t.task_id)}" aria-label="${tr('Select task')}" ${selectedIds.has(t.task_id) ? 'checked' : ''} />
           ${avatarHtml}
           <span class="task-title-2">${escapeHtml(parsed.topic || t.task_id)}</span>
         </div>
@@ -1960,6 +1967,33 @@ function languageSelector(): string {
   </select>`;
 }
 
+function renderDock(tasks: TaskItem[]): string {
+  const count = tasks.filter((t) => selectedIds.has(t.task_id)).length;
+  if (!count || panelTab !== 'tasks') return '';
+  const disabled = dockBusy ? 'disabled' : '';
+  return `
+    <div class="agent-dock" role="toolbar" aria-label="${tr('Agent Dock')}">
+      <span class="dock-count">${tr('{n} selected', { n: count })}</span>
+      <button id="btn-dock-clear" class="btn-ghost btn-sm">${tr('Clear selection')}</button>
+      <button id="btn-dock-attach" class="btn-ghost btn-sm" ${disabled}>${tr('Attach')}</button>
+      <button id="btn-dock-send" class="btn-primary btn-sm" ${disabled}>${tr('Send')}</button>
+      ${dockResult ? `<div class="dock-note" role="status">${escapeHtml(deliveryMessage(dockResult.delivery))}</div>` : ''}
+      ${dockResult?.delivery === 'failed' ? `<pre class="dock-manual">${escapeHtml(dockResult.text)}</pre>` : ''}
+    </div>`;
+}
+
+async function sendSelection(mode: 'attach' | 'send'): Promise<void> {
+  const picked = (latestSnapshot?.tasks || []).filter((t) => selectedIds.has(t.task_id));
+  if (dockBusy || !picked.length) return;
+  dockBusy = true;
+  dockResult = undefined;
+  render();
+  const text = formatTaskBundle(picked);
+  dockResult = { delivery: await deliver(app, mode, text), text };
+  dockBusy = false;
+  render();
+}
+
 function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
@@ -1997,6 +2031,7 @@ function render(): void {
         </header>
         ${note ? `<div class="banner banner-sm">${escapeHtml(note)}</div>` : ''}
         ${renderCompactBody(quotas, tasks, benchmarks, leaderboard)}
+        ${renderDock(tasks)}
       </div>
     `
     : `
@@ -2024,6 +2059,7 @@ function render(): void {
           ])}
         </div>
         ${renderTasksSection(tasks, benchmarks, leaderboard)}
+        ${renderDock(tasks)}
       </div>
     `;
 
@@ -2099,6 +2135,25 @@ function render(): void {
       if (task && !task.acked) void toggleTaskAck(task);
     });
   });
+
+  root.querySelectorAll<HTMLInputElement>('[data-select-id]').forEach((box) => {
+    // Keep the card's click-to-open behavior from firing.
+    box.addEventListener('click', (e) => e.stopPropagation());
+    box.addEventListener('change', () => {
+      const id = box.dataset.selectId!;
+      if (box.checked) selectedIds.add(id);
+      else selectedIds.delete(id);
+      dockResult = undefined;
+      render();
+    });
+  });
+  document.getElementById('btn-dock-clear')?.addEventListener('click', () => {
+    selectedIds.clear();
+    dockResult = undefined;
+    render();
+  });
+  document.getElementById('btn-dock-attach')?.addEventListener('click', () => void sendSelection('attach'));
+  document.getElementById('btn-dock-send')?.addEventListener('click', () => void sendSelection('send'));
 
   root.querySelectorAll<HTMLElement>('[data-open-task]').forEach((card) => {
     const open = () => {
@@ -2421,6 +2476,9 @@ function applySnapshot(snapshot: MonitorSnapshot): void {
   latestSnapshot = snapshot;
   snapshotTime = new Date();
   bannerNote = undefined;
+  // Drop selections for tasks that left the snapshot window.
+  const listed = new Set(snapshot.tasks?.map((t) => t.task_id));
+  for (const id of selectedIds) if (!listed.has(id)) selectedIds.delete(id);
   const active = Boolean(snapshot.tasks?.some((task) => task.status === 'running'));
   syncTimers(active);
 

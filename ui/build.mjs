@@ -1228,6 +1228,43 @@ const html = `<!doctype html>
   .bench-pros { color: var(--success); }
   .bench-cons { color: var(--warn); }
 
+  /* Multi-select and Agent Dock */
+  .task-select {
+    width: 16px;
+    height: 16px;
+    margin: 2px 0 0;
+    flex-shrink: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .agent-dock {
+    position: sticky;
+    bottom: 0;
+    z-index: 15;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(24px) saturate(1.4);
+    backdrop-filter: blur(24px) saturate(1.4);
+    border: 1px solid var(--line);
+    border-radius: var(--r-group);
+  }
+  .dock-count { margin-right: auto; font-weight: 600; font-size: 12px; }
+  .dock-note { flex: 0 0 100%; font-size: 11px; color: var(--text-2); }
+  .dock-manual {
+    flex: 0 0 100%;
+    max-height: 120px;
+    overflow: auto;
+    margin: 0;
+    white-space: pre-wrap;
+    font-size: 11px;
+    user-select: all;
+  }
+
   /* Accessibility preferences */
   @media (prefers-contrast: more) {
     :root, :root[data-theme="light"] {
@@ -1264,3 +1301,72 @@ const html = `<!doctype html>
 mkdirSync(dirname(outFile), { recursive: true });
 writeFileSync(outFile, html, 'utf-8');
 console.log(`Built ${outFile} (${(Buffer.byteLength(html, 'utf-8') / 1024).toFixed(1)} KiB)`);
+
+// Inline chat review mini-app: same tokens, buttons and badges as the Monitor, no avatars.
+const cssSection = (from, to) => {
+  const start = html.indexOf(from);
+  const end = html.indexOf(to, start);
+  if (start < 0 || end < 0) throw new Error(`Shared CSS section not found: ${from}`);
+  return html.slice(start, end);
+};
+const sharedCss = [
+  cssSection('  /* Apple semantic tokens', '  .shell {'),
+  cssSection('  /* Buttons: neutral by default', '  .banner {'),
+  cssSection('  /* Badges */', '  .accent-gemini {'),
+].join('');
+const reviewOut = resolve(__dirname, 'dist', 'review.html');
+const reviewResult = await build({
+  entryPoints: [resolve(__dirname, 'src', 'review.ts')],
+  bundle: true,
+  minify: true,
+  format: 'iife',
+  target: ['es2022'],
+  write: false,
+});
+const reviewBundle = reviewResult.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
+const reviewHtml = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Multi-Agent Review</title>
+<style>
+${sharedCss}
+  .review { display: flex; flex-direction: column; gap: 8px; padding: 12px; }
+  .review h1 { margin: 0; font-size: 14px; font-weight: 600; }
+  .review-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    background: var(--surface);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-inner);
+    overflow-wrap: anywhere;
+  }
+  .review-title { font-weight: 600; }
+  .review-meta, .review-preview, .review-note { font-size: 11px; color: var(--text-2); }
+  .review-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .review-pills button[aria-pressed="true"] { background: var(--accent-fill); color: #ffffff; }
+  .review-reason {
+    width: 100%;
+    padding: 6px 8px;
+    font: inherit;
+    color: var(--text);
+    background: var(--page);
+    border: 1px solid var(--line);
+    border-radius: var(--r-segment);
+  }
+  .review-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+  .review-footer .review-note { margin-right: auto; }
+  .review-manual { margin: 0; white-space: pre-wrap; font-size: 11px; user-select: all; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>${reviewBundle}</script>
+</body>
+</html>
+`;
+writeFileSync(reviewOut, reviewHtml, 'utf-8');
+console.log(`Built ${reviewOut} (${(Buffer.byteLength(reviewHtml, 'utf-8') / 1024).toFixed(1)} KiB)`);
